@@ -1,0 +1,39 @@
+import { createHash, createHmac } from 'node:crypto';
+
+export const MAX_DEPTH = 20;
+export const MAX_BYTES = 256 * 1024;
+
+/**
+ * Deterministic JSON: sorted object keys, no whitespace, rejects values that
+ * JSON cannot represent faithfully. Same input → same bytes, always.
+ */
+export function canonicalize(value: unknown, depth = 0): string {
+  if (depth > MAX_DEPTH) throw new Error('canonicalize: max depth exceeded');
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'boolean': return value ? 'true' : 'false';
+    case 'number':
+      if (!Number.isFinite(value)) throw new Error('canonicalize: non-finite number');
+      return JSON.stringify(value);
+    case 'string': return JSON.stringify(value);
+    case 'object': {
+      if (Array.isArray(value)) return '[' + value.map(v => canonicalize(v, depth + 1)).join(',') + ']';
+      if (value instanceof Date) return JSON.stringify(value.toISOString());
+      const obj = value as Record<string, unknown>;
+      const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
+      return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalize(obj[k], depth + 1)).join(',') + '}';
+    }
+    default:
+      throw new Error(`canonicalize: unsupported type ${typeof value}`);
+  }
+}
+
+export function payloadHash(payload: unknown): string {
+  const s = canonicalize(payload);
+  if (Buffer.byteLength(s) > MAX_BYTES) throw new Error('payload too large');
+  return createHash('sha256').update(s).digest('hex');
+}
+
+export function hmacHex(key: string, data: string): string {
+  return createHmac('sha256', key).update(data).digest('hex');
+}

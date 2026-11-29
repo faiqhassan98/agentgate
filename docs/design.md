@@ -1,0 +1,140 @@
+# agentgate — locked design (v0.1)
+
+Runtime execution control for tool-using AI agents: deterministic policy gates, human approval
+bound to the exact payload, idempotent execution, tamper-evident audit trail.
+
+## 1. Scope
+
+**Solves:** unchecked tool calls, stale/modified approvals, duplicate side effects on retry,
+missing audit trail, runaway agents (rate caps, circuit breakers), PII in audit logs.
+
+**Does NOT solve:** prompt injection / tool-output injection (read results are untrusted),
+semantic intent of payloads (schema shape only), multi-tenant RBAC / IAM, legal GDPR compliance,
+observability platform, a compromised DB superuser (detectable via HMAC chain, not preventable).
+
+**Stack:** TypeScript, Node.js, Express, PostgreSQL 16, Next.js (approval UI only), Docker Compose,
+GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
+
+## 2. Security invariants
+
+1. Deterministic rules are the only path to auto-execute. The LLM/advisory signal can only escalate.
+2. Two credentials: **agent** (propose, poll) and **approver** (approve, reject). Agent credentials
+   can never hit approve/reject routes.
+3. `actor_id` and `approved_by` come only from the authenticated identity, never the request body.
+4. No self-approval: `approved_by <> actor_id` (enforced in machine + DB CHECK).
+5. Execution uses the **stored** payload (`payload_encrypted`), re-hashed and compared with the
+   approved `payload_hash`. Never a payload resubmitted by the agent.
+6. Hashes are over canonical JSON (sorted keys). Depth ≤ 20, size ≤ 256 KB, `additionalProperties: false`.
+7. Every state transition is a compare-and-set on `current_state`. A concurrent loser gets
+   `STATE_CONFLICT` (or `INVALID_TRANSITION` if it reads the state after the winner committed).
+8. `audit_events` is append-only: triggers block UPDATE/DELETE/TRUNCATE; gateway_role is INSERT-only.
+9. Audit chain: `event_hash = HMAC-SHA256(key, canonical(event incl. prev_event_hash))`. Key lives
+   outside the DB. Appends serialised by `SELECT ... FOR UPDATE` on `audit_chain_head`. `seq_no`
+   comes from the head (not a sequence), so any gap = tampering.
+10. Redaction uses HMAC-SHA256 with a secret key (not plain salted sha256). Applied recursively before
+    anything is logged or written to `audit_events`.
+11. Approval UI renders agent-controlled text as plain text only (no markdown, no `dangerouslySetInnerHTML`).
+12. Token comparison: hash both values to fixed length, then `timingSafeEqual`. Refuse to boot without tokens.
+
+## 3. Data model (implemented in `migrations/001_init.sql`)
+
+- `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
+- `pending_approval` — live queue only; row deleted in the same transaction that resolves the run.
+- `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
+- `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`.
+- `circuit_breaker`, `rate_cap` — safety-control state.
+
+GDPR: retention job deletes `action_runs` only. `audit_events` is never deleted; if erasure is legally
+required, pseudonymise `actor_id`. README states this is a technical hook, not legal compliance.
+
+## 4. State machine (implemented in `src/state-machine/machine.ts`)
+
+```
+proposed ──allow──▶ executing ──▶ executed | failed
+    │ escalate
+    ▼
+pending_approval ──approve (TTL ok, hash ok, not self)──▶ approved ──start (hash ok)──▶ executing
+    │                                                          └── start (hash mismatch) ──▶ failed
+    ├── approve by actor itself ──▶ refused, state unchanged (SELF_APPROVAL_FORBIDDEN)
+    ├── reject ─────────▶ rejected
+    ├── TTL elapsed ────▶ expired
+    └── hash mismatch ──▶ rejected (PAYLOAD_HASH_MISMATCH)
+proposed ──block──▶ blocked
+```
+Terminal: executed, failed, blocked, rejected, expired.
+
+## 5. Idempotency
+
+- Agent **must** send `idempotency_key`; missing → `IDEMPOTENCY_KEY_REQUIRED`.
+- Same key + same payload hash, run pending → return `{status: pending_approval, correlation_id, ttl_expires_at}`.
+- Same key + same payload hash, run terminal → return the terminal result. No re-execution.
+- Same key + different payload hash → `409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH` + audit event.
+- New attempt = new key = full policy check again.
+
+## 6. Policy engine
+
+Run **all** rules, recording each verdict. Then: any `block` → blocked (first block's reason);
+else any `escalate` → pending_approval (all escalate reasons recorded); else → auto-execute.
+Do NOT return on the first escalate — a write with a bad schema must be blocked, not escalated.
+Order matters only for which reason is reported first and for short-circuiting cheap blocks.
+
+1. `circuitBreakerRule` — tool tripped → block `BLOCKED_CIRCUIT_OPEN`
+2. `actionClassRule` — destructive → block `BLOCKED_DESTRUCTIVE` (unless allowlisted); write → escalate
+3. `parameterSchemaRule` — invalid → block `BLOCKED_SCHEMA_INVALID`
+4. `resourceAllowlistRule` — target not allowed → block `BLOCKED_RESOURCE_NOT_ALLOWED`
+5. `escalationCapRule` — ≥10 escalations / actor / 5 min → block `BLOCKED_ESCALATION_CAP`;
+   >50 new idempotency keys / actor / 10 min → block `BLOCKED_IDEMPOTENCY_GRIND`
+6. `rateCapRule` — over cap → escalate `ESCALATED_RATE_CAP`
+   (read 100/min, write 20/min, destructive 5/min)
+   Atomic: `INSERT ... ON CONFLICT DO UPDATE SET action_count = rate_cap.action_count + 1 RETURNING action_count`
+7. `piiFieldCheckRule` — PII to out-of-scope tool → escalate `ESCALATED_PII_OUT_OF_SCOPE`.
+   Key match is normalised + substring (`userEmail`, `e_mail`). Free-text fields (`description`, PR body)
+   are pattern-scanned, not flagged by key name. Heuristic only — documented as such.
+8. `advisorySignalRule` — confidence < threshold → escalate `ESCALATED_ADVISORY_SIGNAL`. Never allows.
+
+All rule verdicts are stored in `audit_events.metadata.policy` on the event that leaves `proposed`
+(`executing`, `escalated` or `blocked`). Weekend 2: also add a `proposed` audit event when the run
+is created (extend `AuditEventType`).
+
+## 7. Approval contract
+
+- Gateway returns immediately with `correlation_id` + `ttl_expires_at`; never holds the connection.
+- Agent polls `GET /approval/:correlation_id`. **No webhooks in v0.1** (SSRF risk).
+- Approver detail view shows the real (decrypted) payload to authenticated approvers only;
+  audit log stores only redacted values.
+
+## 8. Circuit breaker
+
+5 errors in 60 s → trip; tripped → structured block; reset via admin API or cooldown.
+Note: an agent can trip it deliberately (DoS on that tool) — accepted and documented.
+
+## 9. Milestones
+
+### Weekend 1 — DONE
+Schema + triggers + roles + chain head; pure state machine; CAS repository; queue cleanup;
+canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property and integration tests; CI.
+
+### Weekend 2 — Approval + safety controls
+- [ ] Express app; auth middleware with separate agent/approver tokens (invariants 2, 3, 12)
+- [ ] `POST /actions` (propose), `GET /approval/:id` (poll), `POST /approval/:id/approve|reject`
+- [ ] Idempotency rules (§5)
+- [ ] Encrypted payload storage (AES-256-GCM, key from env) + re-hash before execution
+- [ ] Policy engine with all 8 rules (§6) + rate cap atomic upsert + escalation cap + grind cap
+- [ ] Recursive HMAC redaction (§2.10)
+- [ ] TTL expiry job (applies `expire` via `applyEvent`)
+- [ ] Chain-head export (write head hash to an external file/artifact periodically)
+- [ ] `verify-chain` CLI command
+- [ ] Integration tests for each endpoint
+
+### Weekend 3 — GitHub connector + failure injection
+- [ ] GitHub connector: `get_issue` (read), `create_pull_request` (write), `close_issue` (destructive)
+- [ ] Least-privilege token; precondition re-check before execution
+- [ ] Circuit breaker wired to connector failures
+- [ ] Failure-injection tests (all mocked in CI): timeout, bad schema, PII escalation, TTL expiry,
+      duplicate idempotency key, circuit trip, payload swap, self-approval attempt
+
+### Weekend 4 — UI + demo + README
+- [ ] Next.js: pending queue (TTL countdown), action detail (plain-text payload), audit log view
+- [ ] `docker compose up` full demo
+- [ ] README: real-world failure story at top, Mermaid sequence diagram, trade-offs section
+- [ ] 60-second demo GIF: PII escalation → TTL expiry → retry → approve → 500s trip breaker → chain verifies

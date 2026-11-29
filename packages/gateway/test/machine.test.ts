@@ -1,0 +1,52 @@
+import { transition, RunSnapshot } from '../src/state-machine/machine';
+import { ReasonCode } from '../src/errors/codes';
+
+const T0 = new Date('2026-01-01T00:00:00Z');
+const TTL = new Date('2026-01-01T00:05:00Z');
+const pending = (p: Partial<RunSnapshot> = {}): RunSnapshot => ({
+  state: 'pending_approval', actorId: 'agent-1', payloadHash: 'h1',
+  ttlExpiresAt: TTL, approvedBy: null, autoAllowed: false, ...p,
+});
+
+describe('state machine', () => {
+  it('policy outcomes from proposed', () => {
+    const p = pending({ state: 'proposed' });
+    expect(transition(p, { type: 'policy_allow' })).toMatchObject({ ok: true, next: { state: 'executing', autoAllowed: true } });
+    expect(transition(p, { type: 'policy_escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION })).toMatchObject({ ok: true, next: { state: 'pending_approval' } });
+    expect(transition(p, { type: 'policy_block', reason: ReasonCode.BLOCKED_DESTRUCTIVE })).toMatchObject({ ok: true, next: { state: 'blocked' }, reason: ReasonCode.BLOCKED_DESTRUCTIVE });
+  });
+
+  it('approves within TTL with matching hash', () => {
+    const r = transition(pending(), { type: 'approve', approverId: 'human-1', payloadHash: 'h1', now: T0 });
+    expect(r).toMatchObject({ ok: true, next: { state: 'approved', approvedBy: 'human-1' } });
+  });
+
+  it('forbids self-approval', () => {
+    expect(transition(pending(), { type: 'approve', approverId: 'agent-1', payloadHash: 'h1', now: T0 }))
+      .toEqual({ ok: false, reason: ReasonCode.SELF_APPROVAL_FORBIDDEN });
+  });
+
+  it('approval after TTL expires the run', () => {
+    expect(transition(pending(), { type: 'approve', approverId: 'human-1', payloadHash: 'h1', now: TTL }))
+      .toMatchObject({ ok: true, next: { state: 'expired' }, reason: ReasonCode.APPROVAL_EXPIRED });
+  });
+
+  it('payload hash mismatch rejects', () => {
+    expect(transition(pending(), { type: 'approve', approverId: 'human-1', payloadHash: 'h2', now: T0 }))
+      .toMatchObject({ ok: true, next: { state: 'rejected' }, reason: ReasonCode.PAYLOAD_HASH_MISMATCH });
+  });
+
+  it('expire before TTL is refused', () => {
+    expect(transition(pending(), { type: 'expire', now: T0 }).ok).toBe(false);
+  });
+
+  it('execution refuses a swapped payload', () => {
+    expect(transition(pending({ state: 'approved', approvedBy: 'human-1' }), { type: 'start_execution', payloadHash: 'evil' }))
+      .toMatchObject({ ok: true, next: { state: 'failed' }, reason: ReasonCode.PAYLOAD_HASH_MISMATCH });
+  });
+
+  it.each(['executed', 'failed', 'blocked', 'rejected', 'expired'] as const)('terminal %s never transitions', s => {
+    expect(transition(pending({ state: s }), { type: 'execution_succeeded' }))
+      .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
+  });
+});
