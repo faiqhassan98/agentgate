@@ -57,10 +57,19 @@ beforeAll(async () => {
     await pool.query(readFileSync(join(MIGRATIONS, file), 'utf8'));
   }
 
-  // Register tools for tests
-  registerTool('test_read',        { actionClass: 'read',        riskTier: 1 });
-  registerTool('test_write',       { actionClass: 'write',       riskTier: 2 });
-  registerTool('test_destructive', { actionClass: 'destructive', riskTier: 3 });
+  // Register tools for tests (each has a schema; additionalProperties: true for flexibility in tests)
+  registerTool('test_read', {
+    actionClass: 'read', riskTier: 1,
+    schema: { type: 'object', additionalProperties: true },
+  });
+  registerTool('test_write', {
+    actionClass: 'write', riskTier: 2,
+    schema: { type: 'object', additionalProperties: true },
+  });
+  registerTool('test_destructive', {
+    actionClass: 'destructive', riskTier: 3,
+    schema: { type: 'object', additionalProperties: true },
+  });
 });
 
 afterAll(async () => {
@@ -117,7 +126,10 @@ describe('POST /actions — happy path (escalate policy)', () => {
 });
 
 describe('POST /actions — allow policy', () => {
-  const allowPolicy: PolicyFn = () => ({ type: 'policy_allow' });
+  const allowPolicy: PolicyFn = async () => ({
+    event: { type: 'policy_allow' },
+    verdicts: [{ rule: 'test', outcome: 'allow' }],
+  });
 
   it('returns 200 with status executing', async () => {
     const app = makeApp(allowPolicy);
@@ -132,7 +144,10 @@ describe('POST /actions — allow policy', () => {
 });
 
 describe('POST /actions — block policy', () => {
-  const blockPolicy: PolicyFn = () => ({ type: 'policy_block', reason: ReasonCode.BLOCKED_DESTRUCTIVE });
+  const blockPolicy: PolicyFn = async () => ({
+    event: { type: 'policy_block', reason: ReasonCode.BLOCKED_DESTRUCTIVE },
+    verdicts: [{ rule: 'actionClass', outcome: 'block', reason: ReasonCode.BLOCKED_DESTRUCTIVE }],
+  });
 
   it('returns 200 with status blocked', async () => {
     const app = makeApp(blockPolicy);
@@ -180,7 +195,10 @@ describe('POST /actions — idempotency', () => {
 
   it('same key + same payload + terminal run → 200 with terminal status, no new run', async () => {
     // Use allow policy so the run lands in executing immediately
-    const allowPolicy: PolicyFn = () => ({ type: 'policy_allow' });
+    const allowPolicy: PolicyFn = async () => ({
+      event: { type: 'policy_allow' },
+      verdicts: [{ rule: 'test', outcome: 'allow' }],
+    });
     const app = makeApp(allowPolicy);
     const key = uniqueKey();
     const body = { idempotency_key: key, tool_name: 'test_read', payload: { t: 1 } };
@@ -238,6 +256,28 @@ describe('POST /actions — validation', () => {
       .send({ tool_name: 'test_write', payload: {} });
     expect(res.status).toBe(400);
     expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_REQUIRED);
+  });
+
+  it('idempotency_key with spaces → 400 (charset guard)', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: 'has spaces!', tool_name: 'test_write', payload: {} });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_REQUIRED);
+  });
+
+  it('idempotency_key with newline → 400 (charset guard)', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: 'bad\nkey', tool_name: 'test_write', payload: {} });
+    expect(res.status).toBe(400);
+  });
+
+  it('idempotency_key with valid chars (alphanum + . _ : -) → passes validation', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: 'run-2024.01:v1_x', tool_name: 'test_write', payload: { v: 1 } });
+    expect(res.status).toBe(202);
   });
 
   it('missing tool_name → 400', async () => {

@@ -9,6 +9,8 @@ export interface GatewayConfig {
   payloadEncryptionKey: Buffer; // 32 bytes
   databaseUrl: string;
   defaultTtlSeconds: number;
+  /** Confidence threshold below which advisorySignalRule escalates. Default 0.8. */
+  advisoryThreshold: number;
 }
 
 function hashToken(token: string): Buffer {
@@ -42,6 +44,8 @@ export function loadConfig(): GatewayConfig {
   if (auditHmacKey.length < 32) throw new Error('AUDIT_HMAC_KEY must be at least 32 characters');
   if (agentToken === approverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
   if (agentId === approverId) throw new Error('AGENT_ID and APPROVER_ID must differ');
+  if (/[\x00-\x1f\x7f]/.test(agentId)) throw new Error('AGENT_ID must not contain control characters');
+  if (/[\x00-\x1f\x7f]/.test(approverId)) throw new Error('APPROVER_ID must not contain control characters');
   if (!/^[0-9a-fA-F]{64}$/.test(encKeyHex)) throw new Error('PAYLOAD_ENCRYPTION_KEY must be 64 hex chars (32 bytes)');
 
   const ttlRaw = get('TTL_DEFAULT_SECONDS');
@@ -50,11 +54,17 @@ export function loadConfig(): GatewayConfig {
     throw new Error('TTL_DEFAULT_SECONDS must be a positive integer');
   }
 
+  const advRaw = get('ADVISORY_THRESHOLD');
+  const advisoryThreshold = advRaw ? Number(advRaw) : 0.8;
+  if (!Number.isFinite(advisoryThreshold) || advisoryThreshold < 0 || advisoryThreshold > 1) {
+    throw new Error('ADVISORY_THRESHOLD must be a number in [0, 1]');
+  }
+
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
     auditHmacKey, payloadEncryptionKey: Buffer.from(encKeyHex, 'hex'),
-    databaseUrl, defaultTtlSeconds,
+    databaseUrl, defaultTtlSeconds, advisoryThreshold,
   };
 }
 

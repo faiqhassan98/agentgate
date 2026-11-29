@@ -10,17 +10,14 @@ import { applyEventTx } from '../state-machine/repository';
 import { lookupTool } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
 import { TERMINAL_STATES } from '../state-machine/machine';
-import type { Event, State } from '../state-machine/machine';
+import type { State } from '../state-machine/machine';
+import { createPolicyEngine } from '../policy/engine';
+import type { PolicyFn } from '../policy/types';
 
-export type PolicyFn = (params: { toolName: string; actionClass: string; riskTier: number }) => Event;
-
-/** Default stub: escalates everything. Replaced by the full policy engine in item 5. */
-function defaultPolicy(): Event {
-  return { type: 'policy_escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION };
-}
+export type { PolicyFn };
 
 export function actionsRouter(
-  pool: Pool, config: GatewayConfig, policy: PolicyFn = defaultPolicy,
+  pool: Pool, config: GatewayConfig, policy: PolicyFn = createPolicyEngine(config),
 ): express.Router {
   const router = express.Router();
 
@@ -30,10 +27,11 @@ export function actionsRouter(
       const idempotency_key = body?.idempotency_key;
       const tool_name = body?.tool_name;
       const payload = body?.payload;
+      const advisory_signal_raw = body?.advisory_signal;
 
       if (
         !idempotency_key || typeof idempotency_key !== 'string' ||
-        idempotency_key.trim().length === 0 || idempotency_key.length > 128
+        !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotency_key)
       ) {
         res.status(400).json({ error: ReasonCode.IDEMPOTENCY_KEY_REQUIRED, field: 'idempotency_key' });
         return;
@@ -45,6 +43,30 @@ export function actionsRouter(
       if (payload === undefined || payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
         res.status(400).json({ error: 'MISSING_FIELD', field: 'payload' });
         return;
+      }
+
+      // Validate advisory_signal if present: must be {confidence: finite number in [0,1]}
+      let advisorySignal: { confidence: number } | undefined;
+      if (advisory_signal_raw !== undefined) {
+        if (
+          !advisory_signal_raw ||
+          typeof advisory_signal_raw !== 'object' ||
+          Array.isArray(advisory_signal_raw)
+        ) {
+          res.status(400).json({ error: 'INVALID_FIELD', field: 'advisory_signal' });
+          return;
+        }
+        const conf = (advisory_signal_raw as Record<string, unknown>).confidence;
+        if (
+          typeof conf !== 'number' ||
+          !Number.isFinite(conf) ||
+          conf < 0 ||
+          conf > 1
+        ) {
+          res.status(400).json({ error: 'INVALID_FIELD', field: 'advisory_signal.confidence' });
+          return;
+        }
+        advisorySignal = { confidence: conf };
       }
 
       const toolDef = lookupTool(tool_name);
@@ -72,7 +94,8 @@ export function actionsRouter(
       const encrypted = encryptPayload(config.payloadEncryptionKey, canonical, aad);
 
       const correlationId = randomUUID();
-      const ttlExpiresAt = new Date(Date.now() + config.defaultTtlSeconds * 1000);
+      const now = new Date();
+      const ttlExpiresAt = new Date(now.getTime() + config.defaultTtlSeconds * 1000);
 
       const client = await pool.connect();
       try {
@@ -92,14 +115,13 @@ export function actionsRouter(
         );
 
         if (inserted.length === 0) {
-          // Existing run for this actor + idempotency_key
           await handleIdempotentConflict(client, pool, config, actorId, idempotency_key, hash, res);
           return;
         }
 
         const run = inserted[0];
 
-        // Proposed audit event in the same transaction (§6, design.md)
+        // Proposed audit event in the same transaction (§6)
         await appendAuditEvent(client, {
           actionRunId: run.id,
           eventType: 'proposed',
@@ -110,9 +132,21 @@ export function actionsRouter(
           metadata: { idempotency_key, action_class: toolDef.actionClass, risk_tier: toolDef.riskTier },
         }, config.auditHmacKey);
 
-        // Policy decision + state transition in same transaction (item 5)
-        const policyEvent = policy({ toolName: tool_name, actionClass: toolDef.actionClass, riskTier: toolDef.riskTier });
-        const result = await applyEventTx(client, run.id, policyEvent, config.auditHmacKey);
+        // Policy evaluation + state transition in same transaction
+        const policyOutput = await policy({
+          toolName: tool_name,
+          actionClass: toolDef.actionClass,
+          riskTier: toolDef.riskTier,
+          actorId,
+          idempotencyKey: idempotency_key,
+          payload,
+          advisorySignal,
+          now,
+        }, client);
+
+        const result = await applyEventTx(client, run.id, policyOutput.event, config.auditHmacKey, {
+          policy: policyOutput.verdicts,
+        });
 
         if (!result.ok) {
           await client.query('ROLLBACK');
@@ -170,7 +204,6 @@ async function handleIdempotentConflict(
   );
 
   if (!rows[0]) {
-    // Race: should not happen, but handle gracefully
     await client.query('ROLLBACK');
     res.status(500).json({ error: 'internal' });
     return;
@@ -181,7 +214,7 @@ async function handleIdempotentConflict(
   if (ex.payload_hash !== incomingHash) {
     await client.query('ROLLBACK');
 
-    // Write mismatch audit in a fresh, committed transaction (item 3 + item 17)
+    // Write mismatch audit in a fresh, committed transaction (§5 — idempotency mismatch)
     const auditClient = await pool.connect();
     try {
       await auditClient.query('BEGIN');

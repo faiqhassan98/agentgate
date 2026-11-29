@@ -48,6 +48,26 @@ describe('encryptPayload / decryptPayload', () => {
   });
 });
 
+describe('makeAad collision resistance', () => {
+  it('("ab","c") and ("a","bc") produce different AAD strings', () => {
+    expect(makeAad('ab', 'c')).not.toBe(makeAad('a', 'bc'));
+  });
+
+  it('("a\\nb","c") and ("a","b\\nc") produce different AAD strings (newline in actorId)', () => {
+    expect(makeAad('a\nb', 'c')).not.toBe(makeAad('a', 'b\nc'));
+  });
+
+  it('ciphertext from ("ab","c") fails to decrypt under ("a","bc")', () => {
+    const ct = encryptPayload(KEY, '"test"', makeAad('ab', 'c'));
+    expect(() => decryptPayload(KEY, ct, makeAad('a', 'bc'))).toThrow();
+  });
+
+  it('ciphertext from ("a\\nb","c") fails to decrypt under ("a","b\\nc")', () => {
+    const ct = encryptPayload(KEY, '"test"', makeAad('a\nb', 'c'));
+    expect(() => decryptPayload(KEY, ct, makeAad('a', 'b\nc'))).toThrow();
+  });
+});
+
 describe('rehashStoredPayload', () => {
   it('returns the same hash as payloadHash on the original object', () => {
     const original = { z: 1, a: 'hello' };

@@ -124,6 +124,24 @@ describe('loadConfig', () => {
     });
   });
 
+  it('throws when AGENT_ID contains a control character', () => {
+    withFull({ AGENT_ID: 'agent\x01id' }, () => {
+      expect(() => loadConfig()).toThrow(/control character/);
+    });
+  });
+
+  it('throws when AGENT_ID contains a newline', () => {
+    withFull({ AGENT_ID: 'agent\nid' }, () => {
+      expect(() => loadConfig()).toThrow(/control character/);
+    });
+  });
+
+  it('throws when APPROVER_ID contains a control character', () => {
+    withFull({ APPROVER_ID: 'approver\x00id' }, () => {
+      expect(() => loadConfig()).toThrow(/control character/);
+    });
+  });
+
   it('succeeds with valid config', () => {
     withFull({}, () => {
       expect(() => loadConfig()).not.toThrow();

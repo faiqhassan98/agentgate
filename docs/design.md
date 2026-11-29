@@ -121,7 +121,7 @@ canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property an
 - [x] Encrypted payload storage (AES-256-GCM + AAD, key from env) + rehash helper; tool registry (tool_name → actionClass, riskTier)
 - [ ] Policy engine with all 8 rules (§6) + rate cap atomic upsert + escalation cap + grind cap
 - [ ] Recursive HMAC redaction (§2.10)
-- [ ] TTL expiry job (applies `expire` via `applyEvent`)
+- [ ] TTL expiry job (applies `expire` via `applyEvent`; also purges `rate_cap` rows older than 1 hour)
 - [ ] Chain-head export (write head hash to an external file/artifact periodically)
 - [ ] `verify-chain` CLI command — must load all rows from `audit_events`, compute the chain head via `verifyChain`, then compare it against both the live `audit_chain_head.event_hash` row AND the exported head file; a mismatch in either is a verification failure
 - [ ] Integration tests for each endpoint — route handlers must return 409 (not 500) for `STATE_CONFLICT` and `INVALID_TRANSITION` reason codes

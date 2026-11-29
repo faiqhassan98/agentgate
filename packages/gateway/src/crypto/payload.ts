@@ -4,9 +4,13 @@ import { payloadHash } from '../audit/canonical';
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 
-/** AAD binds ciphertext to its run: a swapped ciphertext fails authentication. */
+/**
+ * Length-prefixed AAD: collision-resistant by construction.
+ * "2:ab1:c" parses as (actorId="ab", idempotencyKey="c") only;
+ * "1:a2:bc" is a distinct string even though both contain the same bytes.
+ */
 export function makeAad(actorId: string, idempotencyKey: string): string {
-  return `${actorId}\n${idempotencyKey}`;
+  return `${actorId.length}:${actorId}${idempotencyKey.length}:${idempotencyKey}`;
 }
 
 /**

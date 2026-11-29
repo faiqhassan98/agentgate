@@ -21,9 +21,11 @@ export type ApplyResult =
 /**
  * Low-level: applies one event inside the caller's already-open transaction.
  * Does NOT call BEGIN / COMMIT / ROLLBACK — the caller owns those.
+ * extraMetadata is merged into the audit event's metadata (e.g. policy verdicts).
  */
 export async function applyEventTx(
   client: PoolClient, runId: string, ev: Event, auditKey: string,
+  extraMetadata?: Record<string, unknown>,
 ): Promise<ApplyResult> {
   const { rows } = await client.query<Row>(
     'SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by FROM action_runs WHERE id = $1',
@@ -48,7 +50,7 @@ export async function applyEventTx(
   await appendAuditEvent(client, {
     actionRunId: runId, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
     toolName: run.tool_name, payloadHash: run.payload_hash,
-    metadata: { from: run.current_state, to: res.next.state, reason: res.reason ?? null },
+    metadata: { from: run.current_state, to: res.next.state, reason: res.reason ?? null, ...extraMetadata },
   }, auditKey);
 
   return { ok: true, state: res.next.state, reason: res.reason };

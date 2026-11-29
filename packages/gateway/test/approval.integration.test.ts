@@ -31,7 +31,10 @@ function approverHeaders() { return { Authorization: `Bearer ${APPROVER_TOKEN}` 
 function uniqueKey()       { return `key-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 
 // Shared app: escalate policy
-const escalatePolicy: PolicyFn = () => ({ type: 'policy_escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION });
+const escalatePolicy: PolicyFn = async () => ({
+  event: { type: 'policy_escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION },
+  verdicts: [{ rule: 'actionClass', outcome: 'escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION }],
+});
 
 function makeApp(policy: PolicyFn = escalatePolicy) {
   return createApp(config, pool, policy);
@@ -89,8 +92,8 @@ beforeAll(async () => {
   for (const file of ['001_init.sql', '002_idempotency_per_actor.sql']) {
     await pool.query(readFileSync(join(MIGRATIONS, file), 'utf8'));
   }
-  registerTool('test_write', { actionClass: 'write', riskTier: 2 });
-  registerTool('test_read',  { actionClass: 'read',  riskTier: 1 });
+  registerTool('test_write', { actionClass: 'write', riskTier: 2, schema: { type: 'object', additionalProperties: true } });
+  registerTool('test_read',  { actionClass: 'read',  riskTier: 1, schema: { type: 'object', additionalProperties: true } });
 });
 
 afterAll(async () => { await pool.end(); });

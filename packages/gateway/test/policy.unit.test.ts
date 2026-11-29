@@ -1,0 +1,355 @@
+import fc from 'fast-check';
+import { combineVerdicts } from '../src/policy/engine';
+import { actionClassRule } from '../src/policy/rules/actionClass';
+import { parameterSchemaRule } from '../src/policy/rules/parameterSchema';
+import { resourceAllowlistRule } from '../src/policy/rules/resourceAllowlist';
+import { piiFieldCheckRule } from '../src/policy/rules/piiFieldCheck';
+import { advisorySignalRule } from '../src/policy/rules/advisorySignal';
+import { registerTool } from '../src/tools/registry';
+import { ReasonCode } from '../src/errors/codes';
+import type { PolicyVerdict } from '../src/policy/types';
+
+// ---------------------------------------------------------------------------
+// Tool registration for schema tests
+// ---------------------------------------------------------------------------
+beforeAll(() => {
+  registerTool('schema_test_strict', {
+    actionClass: 'write',
+    riskTier: 2,
+    schema: {
+      type: 'object',
+      properties: { x: { type: 'number' } },
+      required: ['x'],
+      additionalProperties: false,
+    },
+  });
+  registerTool('resource_test', {
+    actionClass: 'write',
+    riskTier: 2,
+    schema: { type: 'object', properties: { repo: { type: 'string' } }, additionalProperties: false },
+    resourceField: 'repo',
+    resourceAllowlist: ['org/allowed-repo'],
+  });
+  registerTool('pii_allowed_tool', {
+    actionClass: 'read',
+    riskTier: 1,
+    schema: { type: 'object', additionalProperties: true },
+    piiAllowed: true,
+  });
+  registerTool('no_pii_tool', {
+    actionClass: 'read',
+    riskTier: 1,
+    schema: { type: 'object', additionalProperties: true },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// actionClassRule
+// ---------------------------------------------------------------------------
+describe('actionClassRule', () => {
+  it('read → allow', () => {
+    expect(actionClassRule('read').outcome).toBe('allow');
+  });
+  it('write → escalate ESCALATED_WRITE_ACTION', () => {
+    const v = actionClassRule('write');
+    expect(v.outcome).toBe('escalate');
+    expect(v.reason).toBe(ReasonCode.ESCALATED_WRITE_ACTION);
+  });
+  it('destructive → block BLOCKED_DESTRUCTIVE', () => {
+    const v = actionClassRule('destructive');
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_DESTRUCTIVE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parameterSchemaRule
+// ---------------------------------------------------------------------------
+describe('parameterSchemaRule', () => {
+  it('valid payload → allow', () => {
+    expect(parameterSchemaRule('schema_test_strict', { x: 42 }).outcome).toBe('allow');
+  });
+  it('missing required field → block BLOCKED_SCHEMA_INVALID', () => {
+    const v = parameterSchemaRule('schema_test_strict', {});
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
+  });
+  it('additional property → block BLOCKED_SCHEMA_INVALID', () => {
+    const v = parameterSchemaRule('schema_test_strict', { x: 1, extra: true });
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
+  });
+  it('wrong type → block BLOCKED_SCHEMA_INVALID', () => {
+    const v = parameterSchemaRule('schema_test_strict', { x: 'not-a-number' });
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
+  });
+  it('unregistered tool → block BLOCKED_SCHEMA_INVALID (fails closed)', () => {
+    const v = parameterSchemaRule('no_such_tool_xyz', { x: 1 });
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resourceAllowlistRule
+// ---------------------------------------------------------------------------
+describe('resourceAllowlistRule', () => {
+  it('allowed resource value → allow', () => {
+    expect(resourceAllowlistRule('resource_test', { repo: 'org/allowed-repo' }).outcome).toBe('allow');
+  });
+  it('disallowed resource value → block BLOCKED_RESOURCE_NOT_ALLOWED', () => {
+    const v = resourceAllowlistRule('resource_test', { repo: 'org/other-repo' });
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+  });
+  it('missing resource field → block BLOCKED_RESOURCE_NOT_ALLOWED', () => {
+    const v = resourceAllowlistRule('resource_test', {});
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+  });
+  it('tool with no resourceField → allow', () => {
+    expect(resourceAllowlistRule('schema_test_strict', { x: 1 }).outcome).toBe('allow');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// piiFieldCheckRule — key-name detection
+// ---------------------------------------------------------------------------
+describe('piiFieldCheckRule — key-name scan', () => {
+  const check = (payload: unknown) => piiFieldCheckRule('no_pii_tool', payload, false);
+
+  it('user_email key → escalate', () => {
+    expect(check({ user_email: 'x' }).outcome).toBe('escalate');
+  });
+  it('contactPhone key → escalate', () => {
+    expect(check({ contactPhone: '555-1234' }).outcome).toBe('escalate');
+  });
+  it('home_address key → escalate', () => {
+    expect(check({ home_address: '123 Main' }).outcome).toBe('escalate');
+  });
+  it('password → escalate', () => {
+    expect(check({ password: 'secret' }).outcome).toBe('escalate');
+  });
+  it('dob → escalate (exact match)', () => {
+    expect(check({ dob: '1990-01-01' }).outcome).toBe('escalate');
+  });
+  it('ssn → escalate (exact match)', () => {
+    expect(check({ ssn: '123-45-6789' }).outcome).toBe('escalate');
+  });
+
+  // Explicitly excluded keys
+  it('iphone_model → allow', () => {
+    expect(check({ iphone_model: 'iPhone 15' }).outcome).toBe('allow');
+  });
+  it('iphone → allow', () => {
+    expect(check({ iphone: 'iPhone 15' }).outcome).toBe('allow');
+  });
+  it('ip_address → allow', () => {
+    expect(check({ ip_address: '1.2.3.4' }).outcome).toBe('allow');
+  });
+  it('mac_address → allow', () => {
+    expect(check({ mac_address: 'aa:bb:cc' }).outcome).toBe('allow');
+  });
+
+  // Benign keys that must not be flagged
+  it('repo_name → allow', () => {
+    expect(check({ repo_name: 'my-repo' }).outcome).toBe('allow');
+  });
+  it('tool_name → allow', () => {
+    expect(check({ tool_name: 'do_thing' }).outcome).toBe('allow');
+  });
+  it('adobe → allow', () => {
+    expect(check({ adobe: 'creative cloud' }).outcome).toBe('allow');
+  });
+
+  it('nested PII key → escalate', () => {
+    expect(check({ user: { user_email: 'x@x.com' } }).outcome).toBe('escalate');
+  });
+
+  it('piiAllowed=true → allow even with PII key', () => {
+    expect(piiFieldCheckRule('pii_allowed_tool', { user_email: 'x' }, true).outcome).toBe('allow');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// piiFieldCheckRule — free-text value scan
+// ---------------------------------------------------------------------------
+describe('piiFieldCheckRule — free-text value scan', () => {
+  const check = (payload: unknown) => piiFieldCheckRule('no_pii_tool', payload, false);
+
+  it('email in description → escalate', () => {
+    expect(check({ description: 'Contact me at user@example.com please' }).outcome).toBe('escalate');
+  });
+  it('SSN in description → escalate', () => {
+    expect(check({ description: 'SSN: 123-45-6789' }).outcome).toBe('escalate');
+  });
+  it('phone in description → escalate (+1-555-234-5678)', () => {
+    expect(check({ description: 'Call +1-555-234-5678' }).outcome).toBe('escalate');
+  });
+  it('phone in description → escalate ((555) 234-5678)', () => {
+    expect(check({ description: 'Call (555) 234-5678' }).outcome).toBe('escalate');
+  });
+
+  // Values that must NOT be flagged
+  it('v1.2.3-456 → allow', () => {
+    expect(check({ description: 'Version v1.2.3-456 released' }).outcome).toBe('allow');
+  });
+  it('ISO timestamp → allow', () => {
+    expect(check({ description: '2024-01-15T10:30:00Z' }).outcome).toBe('allow');
+  });
+  it('long numeric ID → allow', () => {
+    expect(check({ description: 'Job ID: 1234567890123456' }).outcome).toBe('allow');
+  });
+  it('plain text without PII → allow', () => {
+    expect(check({ description: 'Deploy the new feature to production' }).outcome).toBe('allow');
+  });
+
+  it('email in array item in description → allow (array items scanned)', () => {
+    // Array items in a PII-keyed array field are scanned
+    expect(check({ description: ['user@example.com'] }).outcome).toBe('escalate');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// advisorySignalRule
+// ---------------------------------------------------------------------------
+describe('advisorySignalRule', () => {
+  it('absent signal → allow', () => {
+    expect(advisorySignalRule(undefined, 0.8).outcome).toBe('allow');
+  });
+  it('confidence >= threshold → allow', () => {
+    expect(advisorySignalRule({ confidence: 0.8 }, 0.8).outcome).toBe('allow');
+    expect(advisorySignalRule({ confidence: 1.0 }, 0.8).outcome).toBe('allow');
+  });
+  it('confidence < threshold → escalate ESCALATED_ADVISORY_SIGNAL', () => {
+    const v = advisorySignalRule({ confidence: 0.5 }, 0.8);
+    expect(v.outcome).toBe('escalate');
+    expect(v.reason).toBe(ReasonCode.ESCALATED_ADVISORY_SIGNAL);
+  });
+  it('advisory signal can never produce block outcome', () => {
+    const v = advisorySignalRule({ confidence: 0 }, 0.8);
+    expect(v.outcome).not.toBe('block');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// combineVerdicts
+// ---------------------------------------------------------------------------
+describe('combineVerdicts', () => {
+  it('all allow → policy_allow', () => {
+    const result = combineVerdicts([
+      { rule: 'a', outcome: 'allow' },
+      { rule: 'b', outcome: 'allow' },
+    ]);
+    expect(result.type).toBe('policy_allow');
+  });
+
+  it('single escalate → policy_escalate', () => {
+    const result = combineVerdicts([
+      { rule: 'a', outcome: 'escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION },
+    ]);
+    expect(result.type).toBe('policy_escalate');
+  });
+
+  it('single block → policy_block', () => {
+    const result = combineVerdicts([
+      { rule: 'a', outcome: 'block', reason: ReasonCode.BLOCKED_DESTRUCTIVE },
+    ]);
+    expect(result.type).toBe('policy_block');
+  });
+
+  it('block + escalate → block wins', () => {
+    const result = combineVerdicts([
+      { rule: 'a', outcome: 'escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION },
+      { rule: 'b', outcome: 'block', reason: ReasonCode.BLOCKED_DESTRUCTIVE },
+    ]);
+    expect(result.type).toBe('policy_block');
+  });
+
+  it('first block reason is reported', () => {
+    const result = combineVerdicts([
+      { rule: 'a', outcome: 'block', reason: ReasonCode.BLOCKED_CIRCUIT_OPEN },
+      { rule: 'b', outcome: 'block', reason: ReasonCode.BLOCKED_DESTRUCTIVE },
+    ]);
+    expect(result.type).toBe('policy_block');
+    if (result.type === 'policy_block') {
+      expect(result.reason).toBe(ReasonCode.BLOCKED_CIRCUIT_OPEN);
+    }
+  });
+
+  it('advisory escalate + deterministic block → block still wins', () => {
+    const result = combineVerdicts([
+      { rule: 'advisorySignal', outcome: 'escalate', reason: ReasonCode.ESCALATED_ADVISORY_SIGNAL },
+      { rule: 'actionClass', outcome: 'block', reason: ReasonCode.BLOCKED_DESTRUCTIVE },
+    ]);
+    expect(result.type).toBe('policy_block');
+  });
+
+  it('empty verdicts → policy_allow', () => {
+    expect(combineVerdicts([]).type).toBe('policy_allow');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Property test: combineVerdicts invariants
+// ---------------------------------------------------------------------------
+describe('combineVerdicts — property tests', () => {
+  const reasonArb = fc.constantFrom(
+    ReasonCode.BLOCKED_CIRCUIT_OPEN,
+    ReasonCode.BLOCKED_DESTRUCTIVE,
+    ReasonCode.ESCALATED_WRITE_ACTION,
+    ReasonCode.ESCALATED_ADVISORY_SIGNAL,
+  );
+
+  const verdictArb: fc.Arbitrary<PolicyVerdict> = fc.oneof(
+    fc.constant({ rule: 'x', outcome: 'allow' as const }),
+    reasonArb.map(r => ({ rule: 'x', outcome: 'escalate' as const, reason: r })),
+    reasonArb.map(r => ({ rule: 'x', outcome: 'block' as const, reason: r })),
+  );
+
+  it('if any verdict is block, result is policy_block', () => {
+    fc.assert(fc.property(
+      fc.array(verdictArb, { minLength: 1 }),
+      (verdicts) => {
+        const hasBlock = verdicts.some(v => v.outcome === 'block');
+        if (!hasBlock) return true;
+        return combineVerdicts(verdicts).type === 'policy_block';
+      },
+    ));
+  });
+
+  it('if no block but any escalate, result is policy_escalate', () => {
+    fc.assert(fc.property(
+      fc.array(verdictArb, { minLength: 1 }),
+      (verdicts) => {
+        const hasBlock = verdicts.some(v => v.outcome === 'block');
+        const hasEscalate = verdicts.some(v => v.outcome === 'escalate');
+        if (hasBlock || !hasEscalate) return true;
+        return combineVerdicts(verdicts).type === 'policy_escalate';
+      },
+    ));
+  });
+
+  it('result is never policy_allow when any verdict is block or escalate', () => {
+    fc.assert(fc.property(
+      fc.array(verdictArb, { minLength: 1 }),
+      (verdicts) => {
+        const hasBlockOrEscalate = verdicts.some(v => v.outcome !== 'allow');
+        if (!hasBlockOrEscalate) return true;
+        return combineVerdicts(verdicts).type !== 'policy_allow';
+      },
+    ));
+  });
+
+  it('advisory-only escalate cannot turn into policy_allow when deterministic block present', () => {
+    fc.assert(fc.property(
+      fc.array(verdictArb.filter(v => v.outcome === 'block'), { minLength: 1 }),
+      fc.array(fc.constant({ rule: 'advisorySignal', outcome: 'escalate' as const, reason: ReasonCode.ESCALATED_ADVISORY_SIGNAL })),
+      (blocks, advisoryEscalates) => {
+        const verdicts = [...blocks, ...advisoryEscalates];
+        return combineVerdicts(verdicts).type === 'policy_block';
+      },
+    ));
+  });
+});
