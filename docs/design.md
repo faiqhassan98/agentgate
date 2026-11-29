@@ -115,7 +115,7 @@ Schema + triggers + roles + chain head; pure state machine; CAS repository; queu
 canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property and integration tests; CI.
 
 ### Weekend 2 — Approval + safety controls
-- [ ] Express app; auth middleware with separate agent/approver tokens (invariants 2, 3, 12)
+- [x] Express app; auth middleware with separate agent/approver tokens (invariants 2, 3, 12)
 - [ ] `POST /actions` (propose), `GET /approval/:id` (poll), `POST /approval/:id/approve|reject`
 - [ ] Idempotency rules (§5)
 - [ ] Encrypted payload storage (AES-256-GCM, key from env) + re-hash before execution
@@ -123,8 +123,8 @@ canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property an
 - [ ] Recursive HMAC redaction (§2.10)
 - [ ] TTL expiry job (applies `expire` via `applyEvent`)
 - [ ] Chain-head export (write head hash to an external file/artifact periodically)
-- [ ] `verify-chain` CLI command
-- [ ] Integration tests for each endpoint
+- [ ] `verify-chain` CLI command — must load all rows from `audit_events`, compute the chain head via `verifyChain`, then compare it against both the live `audit_chain_head.event_hash` row AND the exported head file; a mismatch in either is a verification failure
+- [ ] Integration tests for each endpoint — route handlers must return 409 (not 500) for `STATE_CONFLICT` and `INVALID_TRANSITION` reason codes
 
 ### Weekend 3 — GitHub connector + failure injection
 - [ ] GitHub connector: `get_issue` (read), `create_pull_request` (write), `close_issue` (destructive)
