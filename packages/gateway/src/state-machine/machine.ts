@@ -41,7 +41,7 @@ export type TransitionResult =
   | { ok: false; reason: ReasonCode };
 
 export type AuditEventType =
-  | 'executing' | 'escalated' | 'blocked' | 'approved' | 'rejected'
+  | 'proposed' | 'executing' | 'escalated' | 'blocked' | 'approved' | 'rejected'
   | 'expired' | 'executed' | 'failed';
 
 const fail = (reason: ReasonCode): TransitionResult => ({ ok: false, reason });

@@ -1,3 +1,4 @@
+import { Pool } from 'pg';
 import { loadConfig } from './config';
 import { createApp } from './app';
 
@@ -9,7 +10,8 @@ try {
   process.exit(1);
 }
 
-const app = createApp(config);
+const pool = new Pool({ connectionString: config.databaseUrl });
+const app = createApp(config, pool);
 const port = Number(process.env.PORT ?? 3000);
 
 app.listen(port, () => {

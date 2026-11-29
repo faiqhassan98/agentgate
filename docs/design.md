@@ -116,9 +116,9 @@ canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property an
 
 ### Weekend 2 — Approval + safety controls
 - [x] Express app; auth middleware with separate agent/approver tokens (invariants 2, 3, 12)
-- [ ] `POST /actions` (propose), `GET /approval/:id` (poll), `POST /approval/:id/approve|reject`
-- [ ] Idempotency rules (§5)
-- [ ] Encrypted payload storage (AES-256-GCM, key from env) + re-hash before execution
+- [x] `POST /actions` (propose), `GET /approval/:id` (poll), `POST /approval/:id/approve|reject`; `GET /approval/:id/detail` (approver)
+- [x] Idempotency rules (§5): per-actor unique constraint, ON CONFLICT DO NOTHING, mismatch audit event
+- [x] Encrypted payload storage (AES-256-GCM + AAD, key from env) + rehash helper; tool registry (tool_name → actionClass, riskTier)
 - [ ] Policy engine with all 8 rules (§6) + rate cap atomic upsert + escalation cap + grind cap
 - [ ] Recursive HMAC redaction (§2.10)
 - [ ] TTL expiry job (applies `expire` via `applyEvent`)

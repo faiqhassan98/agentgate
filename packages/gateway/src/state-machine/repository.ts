@@ -1,4 +1,4 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { ReasonCode } from '../errors/codes';
 import { appendAuditEvent } from '../audit/writer';
 import { Event, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
@@ -19,39 +19,58 @@ export type ApplyResult =
   | { ok: false; reason: ReasonCode };
 
 /**
- * Applies one event to one run: pure transition → compare-and-set UPDATE →
- * audit append → queue cleanup, all in one transaction. If another caller
- * changed the state first, the CAS matches zero rows and we return STATE_CONFLICT.
+ * Low-level: applies one event inside the caller's already-open transaction.
+ * Does NOT call BEGIN / COMMIT / ROLLBACK — the caller owns those.
  */
-export async function applyEvent(pool: Pool, runId: string, ev: Event, auditKey: string): Promise<ApplyResult> {
+export async function applyEventTx(
+  client: PoolClient, runId: string, ev: Event, auditKey: string,
+): Promise<ApplyResult> {
+  const { rows } = await client.query<Row>(
+    'SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by FROM action_runs WHERE id = $1',
+    [runId],
+  );
+  if (!rows[0]) return { ok: false, reason: ReasonCode.INVALID_TRANSITION };
+  const run = rows[0];
+
+  const res = transition(snapshot(run), ev);
+  if (!res.ok) return res;
+
+  const upd = await client.query(
+    `UPDATE action_runs SET current_state = $1, approved_by = $2, updated_at = NOW()
+      WHERE id = $3 AND current_state = $4 RETURNING id`,
+    [res.next.state, res.next.approvedBy, runId, run.current_state]);
+  if (upd.rowCount !== 1) return { ok: false, reason: ReasonCode.STATE_CONFLICT };
+
+  if (run.current_state === 'pending_approval') {
+    await client.query('DELETE FROM pending_approval WHERE action_run_id = $1', [runId]);
+  }
+
+  await appendAuditEvent(client, {
+    actionRunId: runId, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
+    toolName: run.tool_name, payloadHash: run.payload_hash,
+    metadata: { from: run.current_state, to: res.next.state, reason: res.reason ?? null },
+  }, auditKey);
+
+  return { ok: true, state: res.next.state, reason: res.reason };
+}
+
+/**
+ * High-level wrapper: opens its own transaction, calls applyEventTx, then
+ * commits on success or rolls back on failure / error.
+ */
+export async function applyEvent(
+  pool: Pool, runId: string, ev: Event, auditKey: string,
+): Promise<ApplyResult> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { rows } = await client.query<Row>('SELECT * FROM action_runs WHERE id = $1', [runId]);
-    if (!rows[0]) throw new Error(`run ${runId} not found`);
-    const run = rows[0];
-
-    const res = transition(snapshot(run), ev);
-    if (!res.ok) { await client.query('ROLLBACK'); return res; }
-
-    const upd = await client.query(
-      `UPDATE action_runs SET current_state = $1, approved_by = $2, updated_at = NOW()
-        WHERE id = $3 AND current_state = $4 RETURNING id`,
-      [res.next.state, res.next.approvedBy, runId, run.current_state]);
-    if (upd.rowCount !== 1) { await client.query('ROLLBACK'); return { ok: false, reason: ReasonCode.STATE_CONFLICT }; }
-
-    if (run.current_state === 'pending_approval') {
-      await client.query('DELETE FROM pending_approval WHERE action_run_id = $1', [runId]);
+    const result = await applyEventTx(client, runId, ev, auditKey);
+    if (result.ok) {
+      await client.query('COMMIT');
+    } else {
+      await client.query('ROLLBACK');
     }
-
-    await appendAuditEvent(client, {
-      actionRunId: runId, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
-      toolName: run.tool_name, payloadHash: run.payload_hash,
-      metadata: { from: run.current_state, to: res.next.state, reason: res.reason ?? null },
-    }, auditKey);
-
-    await client.query('COMMIT');
-    return { ok: true, state: res.next.state, reason: res.reason };
+    return result;
   } catch (e) {
     await client.query('ROLLBACK');
     throw e;

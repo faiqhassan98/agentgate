@@ -1,0 +1,282 @@
+import { Pool } from 'pg';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import request from 'supertest';
+import { createApp } from '../src/app';
+import { loadConfig, GatewayConfig } from '../src/config';
+import { registerTool } from '../src/tools/registry';
+import type { PolicyFn } from '../src/routes/actions';
+import { ReasonCode } from '../src/errors/codes';
+
+// ---------------------------------------------------------------------------
+// Config + pool
+// ---------------------------------------------------------------------------
+const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const MIGRATIONS = join(__dirname, '../../../migrations');
+
+const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
+const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';
+const AGENT_ID       = 'agent-001';
+const APPROVER_ID    = 'approver-001';
+const ENC_KEY_HEX    = 'a'.repeat(64);
+const AUDIT_KEY      = 'test-audit-key-that-is-32-chars!!';
+
+let pool: Pool;
+let config: GatewayConfig;
+
+function makeApp(policy?: PolicyFn) {
+  return createApp(config, pool, policy);
+}
+
+function agentHeaders() {
+  return { Authorization: `Bearer ${AGENT_TOKEN}` };
+}
+function approverHeaders() {
+  return { Authorization: `Bearer ${APPROVER_TOKEN}` };
+}
+
+function uniqueKey() {
+  return `key-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+beforeAll(async () => {
+  process.env.DATABASE_URL   = DB_URL;
+  process.env.AGENT_ID       = AGENT_ID;
+  process.env.AGENT_TOKEN    = AGENT_TOKEN;
+  process.env.APPROVER_ID    = APPROVER_ID;
+  process.env.APPROVER_TOKEN = APPROVER_TOKEN;
+  process.env.AUDIT_HMAC_KEY = AUDIT_KEY;
+  process.env.PAYLOAD_ENCRYPTION_KEY = ENC_KEY_HEX;
+
+  config = loadConfig();
+  pool   = new Pool({ connectionString: DB_URL });
+
+  // Apply migrations in order
+  await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  for (const file of ['001_init.sql', '002_idempotency_per_actor.sql']) {
+    await pool.query(readFileSync(join(MIGRATIONS, file), 'utf8'));
+  }
+
+  // Register tools for tests
+  registerTool('test_read',        { actionClass: 'read',        riskTier: 1 });
+  registerTool('test_write',       { actionClass: 'write',       riskTier: 2 });
+  registerTool('test_destructive', { actionClass: 'destructive', riskTier: 3 });
+});
+
+afterAll(async () => {
+  await pool.end();
+});
+
+// ---------------------------------------------------------------------------
+// Happy path
+// ---------------------------------------------------------------------------
+describe('POST /actions — happy path (escalate policy)', () => {
+  it('creates a pending_approval run and returns 202', async () => {
+    const app = makeApp();
+    const res = await request(app)
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { x: 1 } });
+
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ status: 'pending_approval' });
+    expect(res.body.correlation_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(res.body.ttl_expires_at).toBeTruthy();
+  });
+
+  it('writes a proposed audit event and an escalated event in the same transaction', async () => {
+    const key = uniqueKey();
+    const app = makeApp();
+    await request(app)
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: key, tool_name: 'test_write', payload: { y: 2 } });
+
+    const { rows } = await pool.query(
+      `SELECT event_type FROM audit_events ORDER BY seq_no`,
+    );
+    const types = rows.map((r: { event_type: string }) => r.event_type);
+    expect(types).toContain('proposed');
+    expect(types).toContain('escalated');
+  });
+
+  it('runs in pending_approval state in the DB', async () => {
+    const key = uniqueKey();
+    const app = makeApp();
+    const res = await request(app)
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: key, tool_name: 'test_write', payload: { z: 3 } });
+
+    const { rows } = await pool.query(
+      'SELECT current_state FROM action_runs WHERE correlation_id = $1',
+      [res.body.correlation_id],
+    );
+    expect(rows[0].current_state).toBe('pending_approval');
+  });
+});
+
+describe('POST /actions — allow policy', () => {
+  const allowPolicy: PolicyFn = () => ({ type: 'policy_allow' });
+
+  it('returns 200 with status executing', async () => {
+    const app = makeApp(allowPolicy);
+    const res = await request(app)
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_read', payload: { q: 1 } });
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('executing');
+  });
+});
+
+describe('POST /actions — block policy', () => {
+  const blockPolicy: PolicyFn = () => ({ type: 'policy_block', reason: ReasonCode.BLOCKED_DESTRUCTIVE });
+
+  it('returns 200 with status blocked', async () => {
+    const app = makeApp(blockPolicy);
+    const res = await request(app)
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_destructive', payload: { d: 1 } });
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('blocked');
+    expect(res.body.reason).toBe(ReasonCode.BLOCKED_DESTRUCTIVE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Idempotency
+// ---------------------------------------------------------------------------
+describe('POST /actions — idempotency', () => {
+  it('same key + same payload → 200 with same correlation_id (non-terminal)', async () => {
+    const app = makeApp();
+    const key = uniqueKey();
+    const body = { idempotency_key: key, tool_name: 'test_write', payload: { v: 99 } };
+
+    const r1 = await request(app).post('/actions').set(agentHeaders()).send(body);
+    const r2 = await request(app).post('/actions').set(agentHeaders()).send(body);
+
+    expect(r1.status).toBe(202);
+    expect(r2.status).toBe(200);
+    expect(r2.body.correlation_id).toBe(r1.body.correlation_id);
+    expect(r2.body.status).toBe('pending_approval');
+  });
+
+  it('same key + different payload → 409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH', async () => {
+    const app = makeApp();
+    const key = uniqueKey();
+    await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: key, tool_name: 'test_write', payload: { original: true } });
+
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: key, tool_name: 'test_write', payload: { tampered: true } });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH);
+  });
+
+  it('same key + same payload + terminal run → 200 with terminal status, no new run', async () => {
+    // Use allow policy so the run lands in executing immediately
+    const allowPolicy: PolicyFn = () => ({ type: 'policy_allow' });
+    const app = makeApp(allowPolicy);
+    const key = uniqueKey();
+    const body = { idempotency_key: key, tool_name: 'test_read', payload: { t: 1 } };
+
+    // First request → executing (non-terminal but we'll force terminal via DB)
+    const r1 = await request(app).post('/actions').set(agentHeaders()).send(body);
+    expect(r1.status).toBe(200);
+
+    // Manually advance to executed via DB (simulating execution completing)
+    await pool.query(
+      `UPDATE action_runs SET current_state = 'executed' WHERE correlation_id = $1`,
+      [r1.body.correlation_id],
+    );
+
+    const r2 = await request(app).post('/actions').set(agentHeaders()).send(body);
+    expect(r2.status).toBe(200);
+    expect(r2.body.status).toBe('executed');
+    expect(r2.body.correlation_id).toBe(r1.body.correlation_id);
+
+    // Confirm no second run was created
+    const { rows } = await pool.query(
+      'SELECT count(*) FROM action_runs WHERE idempotency_key = $1',
+      [key],
+    );
+    expect(Number(rows[0].count)).toBe(1);
+  });
+
+  it('two parallel requests with the same new key: one creates, one is idempotent, never a 500', async () => {
+    const app = makeApp();
+    const key = uniqueKey();
+    const body = { idempotency_key: key, tool_name: 'test_write', payload: { parallel: true } };
+
+    const [r1, r2] = await Promise.all([
+      request(app).post('/actions').set(agentHeaders()).send(body),
+      request(app).post('/actions').set(agentHeaders()).send(body),
+    ]);
+
+    expect([r1.status, r2.status]).not.toContain(500);
+    // One 202, one 200 (or both 200 if second hits after first committed)
+    const statuses = [r1.status, r2.status].sort();
+    expect(statuses[0]).toBeGreaterThanOrEqual(200);
+    expect(statuses[1]).toBeLessThanOrEqual(202);
+    // Both return the same correlation_id
+    expect(r1.body.correlation_id).toBe(r2.body.correlation_id);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+describe('POST /actions — validation', () => {
+  it('missing idempotency_key → 400', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ tool_name: 'test_write', payload: {} });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_REQUIRED);
+  });
+
+  it('missing tool_name → 400', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), payload: {} });
+    expect(res.status).toBe(400);
+  });
+
+  it('missing payload → 400', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write' });
+    expect(res.status).toBe(400);
+  });
+
+  it('unknown tool → 400 BLOCKED_RESOURCE_NOT_ALLOWED', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'does_not_exist', payload: {} });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+  });
+
+  it('oversized body → 413 PAYLOAD_TOO_LARGE', async () => {
+    const app = makeApp();
+    // Over 300 KB body limit
+    const big = 'x'.repeat(301 * 1024);
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .set('Content-Type', 'application/json')
+      .send(JSON.stringify({ idempotency_key: 'k', tool_name: 'test_write', payload: { data: big } }));
+    expect(res.status).toBe(413);
+    expect(res.body.error).toBe('PAYLOAD_TOO_LARGE');
+  });
+
+  it('approver token → 403 (agent-only route)', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(approverHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: {} });
+    expect(res.status).toBe(403);
+  });
+});

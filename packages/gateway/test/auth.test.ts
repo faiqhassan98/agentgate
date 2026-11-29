@@ -18,6 +18,7 @@ function makeConfig(overrides: Partial<Record<string,string>> = {}): GatewayConf
   const env: Record<string,string> = {
     AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN,
     AUDIT_HMAC_KEY: AUDIT_KEY, PAYLOAD_ENCRYPTION_KEY: ENC_KEY_HEX,
+    DATABASE_URL: 'postgres://localhost/test',
     ...overrides,
   };
   const saved: Record<string,string|undefined> = {};
@@ -48,6 +49,7 @@ describe('loadConfig', () => {
   const full: Record<string,string> = {
     AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN,
     AUDIT_HMAC_KEY: AUDIT_KEY, PAYLOAD_ENCRYPTION_KEY: ENC_KEY_HEX,
+    DATABASE_URL: 'postgres://localhost/test',
   };
 
   function withFull(overrides: Record<string,string|undefined>, fn: () => void) {
@@ -133,7 +135,7 @@ describe('loadConfig', () => {
 // authenticate middleware
 // ---------------------------------------------------------------------------
 describe('authenticate middleware', () => {
-  let app: express.Express;
+  let app: express.Application;
   let cfg: GatewayConfig;
 
   beforeAll(() => {

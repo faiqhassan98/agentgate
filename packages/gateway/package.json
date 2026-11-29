@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "jest --testPathIgnorePatterns integration",
-    "test:integration": "jest integration"
+    "test:integration": "jest integration --runInBand"
   },
   "keywords": [],
   "author": "",
