@@ -29,11 +29,12 @@ export function actionsRouter(
       const payload = body?.payload;
       const advisory_signal_raw = body?.advisory_signal;
 
-      if (
-        !idempotency_key || typeof idempotency_key !== 'string' ||
-        !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotency_key)
-      ) {
+      if (!idempotency_key || typeof idempotency_key !== 'string') {
         res.status(400).json({ error: ReasonCode.IDEMPOTENCY_KEY_REQUIRED, field: 'idempotency_key' });
+        return;
+      }
+      if (!/^[A-Za-z0-9._:-]{1,128}$/.test(idempotency_key)) {
+        res.status(400).json({ error: ReasonCode.IDEMPOTENCY_KEY_INVALID, field: 'idempotency_key' });
         return;
       }
       if (!tool_name || typeof tool_name !== 'string' || tool_name.length > 128) {

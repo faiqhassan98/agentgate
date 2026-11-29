@@ -52,18 +52,35 @@ beforeAll(async () => {
   // Apply migrations in order
   await resetAndMigrate(pool);
 
-  // Register tools for tests (each has a schema; additionalProperties: true for flexibility in tests)
   registerTool('test_read', {
     actionClass: 'read', riskTier: 1,
-    schema: { type: 'object', additionalProperties: true },
+    schema: {
+      type: 'object', additionalProperties: false,
+      properties: { q: { type: 'number' }, t: { type: 'number' } },
+    },
   });
   registerTool('test_write', {
     actionClass: 'write', riskTier: 2,
-    schema: { type: 'object', additionalProperties: true },
+    schema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        x:        { type: 'number' },
+        y:        { type: 'number' },
+        z:        { type: 'number' },
+        v:        { type: 'number' },
+        original: { type: 'boolean' },
+        tampered: { type: 'boolean' },
+        parallel: { type: 'boolean' },
+        data:     { type: 'string' },
+      },
+    },
   });
   registerTool('test_destructive', {
     actionClass: 'destructive', riskTier: 3,
-    schema: { type: 'object', additionalProperties: true },
+    schema: {
+      type: 'object', additionalProperties: false,
+      properties: { d: { type: 'number' } },
+    },
   });
 });
 
@@ -253,19 +270,36 @@ describe('POST /actions — validation', () => {
     expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_REQUIRED);
   });
 
-  it('idempotency_key with spaces → 400 (charset guard)', async () => {
+  it('idempotency_key with spaces → 400 IDEMPOTENCY_KEY_INVALID', async () => {
     const app = makeApp();
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: 'has spaces!', tool_name: 'test_write', payload: {} });
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_REQUIRED);
+    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_INVALID);
   });
 
-  it('idempotency_key with newline → 400 (charset guard)', async () => {
+  it('idempotency_key with newline → 400 IDEMPOTENCY_KEY_INVALID', async () => {
     const app = makeApp();
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: 'bad\nkey', tool_name: 'test_write', payload: {} });
     expect(res.status).toBe(400);
+    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_INVALID);
+  });
+
+  it('idempotency_key with slash → 400 IDEMPOTENCY_KEY_INVALID', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: 'bad/key', tool_name: 'test_write', payload: {} });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_INVALID);
+  });
+
+  it('idempotency_key over 128 chars → 400 IDEMPOTENCY_KEY_INVALID', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: 'x'.repeat(129), tool_name: 'test_write', payload: {} });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_INVALID);
   });
 
   it('idempotency_key with valid chars (alphanum + . _ : -) → passes validation', async () => {

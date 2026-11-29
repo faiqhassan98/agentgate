@@ -89,8 +89,14 @@ beforeAll(async () => {
   pool   = new Pool({ connectionString: DB_URL });
 
   await resetAndMigrate(pool);
-  registerTool('test_write', { actionClass: 'write', riskTier: 2, schema: { type: 'object', additionalProperties: true } });
-  registerTool('test_read',  { actionClass: 'read',  riskTier: 1, schema: { type: 'object', additionalProperties: true } });
+  registerTool('test_write', {
+    actionClass: 'write', riskTier: 2,
+    schema: { type: 'object', additionalProperties: false, properties: { seeded: { type: 'boolean' } } },
+  });
+  registerTool('test_read', {
+    actionClass: 'read', riskTier: 1,
+    schema: { type: 'object', additionalProperties: false },
+  });
 });
 
 afterAll(async () => { await pool.end(); });
@@ -321,6 +327,32 @@ describe('POST /approval/:id/reject', () => {
       .set(agentHeaders())
       .send({});
     expect(res.status).toBe(403);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// :id UUID validation (router.param guard)
+// ---------------------------------------------------------------------------
+describe('approval router — :id UUID validation', () => {
+  it(':id containing \\n → 404 on poll (agent)', async () => {
+    const res = await request(makeApp())
+      .get('/approval/bad%0Aid')
+      .set(agentHeaders());
+    expect(res.status).toBe(404);
+  });
+
+  it(':id containing \\n → 404 on detail (approver)', async () => {
+    const res = await request(makeApp())
+      .get('/approval/bad%0Aid/detail')
+      .set(approverHeaders());
+    expect(res.status).toBe(404);
+  });
+
+  it(':id with arbitrary non-UUID string → 404', async () => {
+    const res = await request(makeApp())
+      .get('/approval/not-a-uuid')
+      .set(agentHeaders());
+    expect(res.status).toBe(404);
   });
 });
 

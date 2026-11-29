@@ -32,12 +32,9 @@ function isPiiKey(raw: string): boolean {
   return false;
 }
 
-// Free-text field names whose string values are pattern-scanned (normalised)
-const FREE_TEXT_FIELDS = new Set(['description', 'body', 'message', 'comment', 'text', 'content', 'note', 'notes']);
-
-// Patterns applied to free-text string values
+// Patterns applied to every string value encountered in the payload
 const EMAIL_RE   = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
-// Only explicit phone formats — not bare digit strings
+// Only explicit phone formats — not bare digit strings or version/timestamp patterns
 const PHONE_RE   = /(?:\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/;
 const SSN_RE     = /\b\d{3}-\d{2}-\d{4}\b/;
 
@@ -47,27 +44,23 @@ function hasPiiPattern(value: string): boolean {
 
 /**
  * Recursively walks the payload. Uses a WeakSet to guard against circular references.
- * Key-name scan on all object keys; pattern scan on string values in free-text fields.
+ * Key-name scan on all object keys; pattern scan on EVERY string value at any depth.
  */
 function scanValue(
   value: unknown,
-  keyName: string | null,
   seen: WeakSet<object>,
 ): boolean {
   if (value === null || value === undefined) return false;
 
   if (typeof value === 'string') {
-    if (keyName !== null && FREE_TEXT_FIELDS.has(normaliseKey(keyName))) {
-      if (hasPiiPattern(value)) return true;
-    }
-    return false;
+    return hasPiiPattern(value);
   }
 
   if (Array.isArray(value)) {
     if (seen.has(value)) return false;
     seen.add(value);
     for (const item of value) {
-      if (scanValue(item, keyName, seen)) return true;
+      if (scanValue(item, seen)) return true;
     }
     return false;
   }
@@ -77,7 +70,7 @@ function scanValue(
     seen.add(value as object);
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (isPiiKey(k)) return true;
-      if (scanValue(v, k, seen)) return true;
+      if (scanValue(v, seen)) return true;
     }
     return false;
   }
@@ -89,7 +82,7 @@ export function piiFieldCheckRule(_toolName: string, payload: unknown, piiAllowe
   if (piiAllowed) {
     return { rule: 'piiFieldCheck', outcome: 'allow' };
   }
-  const found = scanValue(payload, null, new WeakSet());
+  const found = scanValue(payload, new WeakSet());
   if (found) {
     return { rule: 'piiFieldCheck', outcome: 'escalate', reason: ReasonCode.ESCALATED_PII_OUT_OF_SCOPE };
   }

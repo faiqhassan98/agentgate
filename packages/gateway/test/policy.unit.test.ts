@@ -33,13 +33,106 @@ beforeAll(() => {
   registerTool('pii_allowed_tool', {
     actionClass: 'read',
     riskTier: 1,
-    schema: { type: 'object', additionalProperties: true },
+    schema: { type: 'object', additionalProperties: false },
     piiAllowed: true,
   });
   registerTool('no_pii_tool', {
     actionClass: 'read',
     riskTier: 1,
-    schema: { type: 'object', additionalProperties: true },
+    schema: { type: 'object', additionalProperties: false },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// registerTool — schema additionalProperties: false enforcement
+// ---------------------------------------------------------------------------
+describe('registerTool — schema enforcement', () => {
+  // Top-level type check
+  it('schema {} → throws (missing type and additionalProperties)', () => {
+    expect(() => registerTool('_bad_empty', {
+      actionClass: 'read', riskTier: 1,
+      schema: {},
+    })).toThrow(/top-level schema/);
+  });
+
+  it('schema { type: "string" } → throws (non-object top-level type)', () => {
+    expect(() => registerTool('_bad_string_type', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'string' },
+    })).toThrow(/top-level schema/);
+  });
+
+  it('schema true → throws (non-object schema)', () => {
+    expect(() => registerTool('_bad_boolean', {
+      actionClass: 'read', riskTier: 1,
+      schema: true as unknown as Record<string, unknown>,
+    })).toThrow(/top-level schema/);
+  });
+
+  it('loose top-level schema (additionalProperties omitted) → throws', () => {
+    expect(() => registerTool('_bad_top', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', properties: { x: { type: 'string' } } },
+    })).toThrow(/additionalProperties: false/);
+  });
+
+  it('loose nested property (nested object lacks additionalProperties: false) → throws', () => {
+    expect(() => registerTool('_bad_nested', {
+      actionClass: 'read', riskTier: 1,
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          inner: { type: 'object', properties: { y: { type: 'number' } } },
+        },
+      },
+    })).toThrow(/additionalProperties: false/);
+  });
+
+  it('loose object inside items → throws', () => {
+    expect(() => registerTool('_bad_items', {
+      actionClass: 'read', riskTier: 1,
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          list: {
+            type: 'array',
+            items: { type: 'object', properties: { z: { type: 'string' } } },
+          },
+        },
+      },
+    })).toThrow(/additionalProperties: false/);
+  });
+
+  it('loose object inside $defs → throws', () => {
+    expect(() => registerTool('_bad_defs', {
+      actionClass: 'read', riskTier: 1,
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        $defs: {
+          addr: { type: 'object', properties: { street: { type: 'string' } } },
+        },
+      },
+    })).toThrow(/additionalProperties: false/);
+  });
+
+  it('fully strict schema (all object nodes have additionalProperties: false) → registers ok', () => {
+    expect(() => registerTool('_good_strict', {
+      actionClass: 'read', riskTier: 1,
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          inner: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { n: { type: 'number' } },
+          },
+        },
+      },
+    })).not.toThrow();
   });
 });
 
@@ -184,41 +277,46 @@ describe('piiFieldCheckRule — key-name scan', () => {
 });
 
 // ---------------------------------------------------------------------------
-// piiFieldCheckRule — free-text value scan
+// piiFieldCheckRule — string value scan (every string at any depth)
 // ---------------------------------------------------------------------------
-describe('piiFieldCheckRule — free-text value scan', () => {
+describe('piiFieldCheckRule — string value scan', () => {
   const check = (payload: unknown) => piiFieldCheckRule('no_pii_tool', payload, false);
 
+  // Patterns fire in any field, not just dedicated "free-text" fields
+  it('email in title → escalate', () => {
+    expect(check({ title: 'Contact me at user@example.com please' }).outcome).toBe('escalate');
+  });
+  it('phone in labels[0] → escalate', () => {
+    expect(check({ labels: ['+1-555-234-5678'] }).outcome).toBe('escalate');
+  });
   it('email in description → escalate', () => {
     expect(check({ description: 'Contact me at user@example.com please' }).outcome).toBe('escalate');
   });
-  it('SSN in description → escalate', () => {
-    expect(check({ description: 'SSN: 123-45-6789' }).outcome).toBe('escalate');
+  it('SSN in body → escalate', () => {
+    expect(check({ body: 'SSN: 123-45-6789' }).outcome).toBe('escalate');
   });
-  it('phone in description → escalate (+1-555-234-5678)', () => {
-    expect(check({ description: 'Call +1-555-234-5678' }).outcome).toBe('escalate');
+  it('phone in message → escalate (+1-555-234-5678)', () => {
+    expect(check({ message: 'Call +1-555-234-5678' }).outcome).toBe('escalate');
   });
-  it('phone in description → escalate ((555) 234-5678)', () => {
-    expect(check({ description: 'Call (555) 234-5678' }).outcome).toBe('escalate');
+  it('phone in note → escalate ((555) 234-5678)', () => {
+    expect(check({ note: 'Call (555) 234-5678' }).outcome).toBe('escalate');
+  });
+  it('email in nested array item → escalate', () => {
+    expect(check({ tags: ['user@example.com'] }).outcome).toBe('escalate');
   });
 
-  // Values that must NOT be flagged
-  it('v1.2.3-456 → allow', () => {
-    expect(check({ description: 'Version v1.2.3-456 released' }).outcome).toBe('allow');
+  // Values that must NOT be flagged — in any field
+  it('v1.2.3-456 in title → allow', () => {
+    expect(check({ title: 'Version v1.2.3-456 released' }).outcome).toBe('allow');
   });
-  it('ISO timestamp → allow', () => {
-    expect(check({ description: '2024-01-15T10:30:00Z' }).outcome).toBe('allow');
+  it('ISO timestamp 2026-11-29T22:26:00Z in any field → allow', () => {
+    expect(check({ updated_at: '2026-11-29T22:26:00Z' }).outcome).toBe('allow');
   });
-  it('long numeric ID → allow', () => {
-    expect(check({ description: 'Job ID: 1234567890123456' }).outcome).toBe('allow');
+  it('long numeric ID 12345678901234 in any field → allow', () => {
+    expect(check({ job_id: '12345678901234' }).outcome).toBe('allow');
   });
   it('plain text without PII → allow', () => {
-    expect(check({ description: 'Deploy the new feature to production' }).outcome).toBe('allow');
-  });
-
-  it('email in array item in description → allow (array items scanned)', () => {
-    // Array items in a PII-keyed array field are scanned
-    expect(check({ description: ['user@example.com'] }).outcome).toBe('escalate');
+    expect(check({ summary: 'Deploy the new feature to production' }).outcome).toBe('allow');
   });
 });
 

@@ -7,8 +7,19 @@ import { hashCanonical } from '../audit/canonical';
 import { applyEvent } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function approvalRouter(pool: Pool, config: GatewayConfig): express.Router {
   const router = express.Router();
+
+  // Validate :id before any handler runs — prevents log injection and unnecessary DB queries
+  router.param('id', (req, res, next, id: string) => {
+    if (!UUID_RE.test(id)) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    next();
+  });
 
   // GET /approval/:id — agent polls for run status, scoped by actor_id
   router.get('/:id', requireRole('agent'), async (req, res, next): Promise<void> => {
