@@ -5,5 +5,9 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: agentgate_test
     ports: ["127.0.0.1:5432:5432"]  # local dev only — do not expose to 0.0.0.0 in any shared environment
-    volumes: ["./migrations:/migrations:ro"]
+    volumes:
+      - "./migrations:/migrations:ro"
+      # init-dev.sql runs once on first container start: creates agentgate_app and sets dev password.
+      # Production: set agentgate_app password via a secrets manager, not here.
+      - "./scripts/init-dev.sql:/docker-entrypoint-initdb.d/01-init-dev.sql:ro"
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 2s, retries: 15 }

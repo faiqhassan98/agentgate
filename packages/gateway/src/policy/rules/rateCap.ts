@@ -33,6 +33,7 @@ export async function rateCapRule(
     [actorId, toolName, windowStart],
   );
 
+  if (!rows[0]) throw new Error('rate_cap upsert returned no rows');
   const count = rows[0].action_count;
   if (count > CAPS[actionClass]) {
     return { rule: 'rateCap', outcome: 'escalate', reason: ReasonCode.ESCALATED_RATE_CAP };

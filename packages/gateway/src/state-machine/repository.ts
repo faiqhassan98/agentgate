@@ -37,8 +37,13 @@ export async function applyEventTx(
   const res = transition(snapshot(run), ev);
   if (!res.ok) return res;
 
+  // NULL out the encrypted payload once it can no longer be needed: terminal states and
+  // 'blocked' (never executed). Keep it for 'approved' (executor needs it) and 'executing'.
+  const erasePayload = ['executed', 'failed', 'rejected', 'expired', 'blocked'].includes(res.next.state);
   const upd = await client.query(
-    `UPDATE action_runs SET current_state = $1, approved_by = $2, updated_at = NOW()
+    `UPDATE action_runs
+        SET current_state = $1, approved_by = $2, updated_at = NOW()
+            ${erasePayload ? ', payload_encrypted = NULL' : ''}
       WHERE id = $3 AND current_state = $4 RETURNING id`,
     [res.next.state, res.next.approvedBy, runId, run.current_state]);
   if (upd.rowCount !== 1) return { ok: false, reason: ReasonCode.STATE_CONFLICT };
@@ -50,7 +55,8 @@ export async function applyEventTx(
   await appendAuditEvent(client, {
     actionRunId: runId, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
     toolName: run.tool_name, payloadHash: run.payload_hash,
-    metadata: { from: run.current_state, to: res.next.state, reason: res.reason ?? null, ...extraMetadata },
+    // Built-in fields (from/to/reason) are placed LAST so extraMetadata cannot overwrite them.
+    metadata: { ...extraMetadata, from: run.current_state, to: res.next.state, reason: res.reason ?? null },
   }, auditKey);
 
   return { ok: true, state: res.next.state, reason: res.reason };

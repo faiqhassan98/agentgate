@@ -1,20 +1,19 @@
 import { Pool } from 'pg';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import request from 'supertest';
+import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { registerTool } from '../src/tools/registry';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 import { encryptPayload, makeAad } from '../src/crypto/payload';
+import { hashCanonical } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
 
 // ---------------------------------------------------------------------------
 // Config + pool
 // ---------------------------------------------------------------------------
 const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
-const MIGRATIONS = join(__dirname, '../../../migrations');
 
 const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
 const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';
@@ -50,13 +49,14 @@ async function seedPendingRun(opts: {
 }): Promise<{ id: string; correlationId: string; hash: string }> {
   const actorId   = opts.actorId   ?? AGENT_ID;
   const idemKey   = uniqueKey();
-  const hash      = opts.hash      ?? 'a'.repeat(64);
   const ttlMs     = opts.ttlOffsetMs ?? 5 * 60 * 1000;
   const ttlAt     = new Date(Date.now() + ttlMs);
 
   // Build a valid encrypted payload (matches AAD for the actor + idemKey)
   const aad       = makeAad(actorId, idemKey);
   const payload   = JSON.stringify({ seeded: true });
+  // Use the real hash of the canonical payload so the detail route's re-hash check passes
+  const hash      = opts.hash ?? hashCanonical(payload);
   const encrypted = encryptPayload(config.payloadEncryptionKey, payload, aad);
 
   const { rows } = await pool.query<{ id: string; correlation_id: string }>(
@@ -88,10 +88,7 @@ beforeAll(async () => {
   config = loadConfig();
   pool   = new Pool({ connectionString: DB_URL });
 
-  await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
-  for (const file of ['001_init.sql', '002_idempotency_per_actor.sql']) {
-    await pool.query(readFileSync(join(MIGRATIONS, file), 'utf8'));
-  }
+  await resetAndMigrate(pool);
   registerTool('test_write', { actionClass: 'write', riskTier: 2, schema: { type: 'object', additionalProperties: true } });
   registerTool('test_read',  { actionClass: 'read',  riskTier: 1, schema: { type: 'object', additionalProperties: true } });
 });
@@ -128,6 +125,25 @@ describe('GET /approval/:id', () => {
     const res = await request(makeApp()).get(`/approval/${correlationId}`).set(approverHeaders());
     expect(res.status).toBe(403);
   });
+
+  it('returns approved: false for a pending run', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const res = await request(makeApp()).get(`/approval/${correlationId}`).set(agentHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body.approved).toBe(false);
+  });
+
+  it('returns approved: true after the run is approved', async () => {
+    const { correlationId, hash } = await seedPendingRun({});
+    await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ payload_hash: hash });
+    const res = await request(makeApp()).get(`/approval/${correlationId}`).set(agentHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body.approved).toBe(true);
+    expect(res.body.status).toBe('approved');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -152,6 +168,27 @@ describe('GET /approval/:id/detail', () => {
 
   it('returns 404 for an unknown correlation_id', async () => {
     const res = await request(makeApp()).get(`/approval/${randomUUID()}/detail`).set(approverHeaders());
+    expect(res.status).toBe(404);
+  });
+
+  it('returns 404 when run is not pending_approval (e.g. already approved)', async () => {
+    const { correlationId, hash } = await seedPendingRun({});
+    // Approve it first so the state becomes 'approved'
+    await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ payload_hash: hash });
+    const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect(res.status).toBe(404);
+  });
+
+  it('returns 404 when run is not pending_approval (e.g. rejected)', async () => {
+    const { correlationId } = await seedPendingRun({});
+    await request(makeApp())
+      .post(`/approval/${correlationId}/reject`)
+      .set(approverHeaders())
+      .send({});
+    const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     expect(res.status).toBe(404);
   });
 });

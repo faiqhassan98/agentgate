@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
 import type { GatewayConfig } from '../config';
 import { requireRole } from '../auth/middleware';
-import { canonicalize, payloadHash } from '../audit/canonical';
+import { canonicalize, hashCanonical } from '../audit/canonical';
 import { encryptPayload, makeAad } from '../crypto/payload';
 import { appendAuditEvent } from '../audit/writer';
 import { applyEventTx } from '../state-machine/repository';
@@ -76,18 +76,17 @@ export function actionsRouter(
       }
 
       let canonical: string;
-      let hash: string;
       try {
         canonical = canonicalize(payload);
-        hash = payloadHash(payload);
-      } catch (err) {
-        const msg = (err as Error).message;
-        const code = msg.includes('too large') ? 'PAYLOAD_TOO_LARGE'
-          : msg.includes('depth') ? 'PAYLOAD_TOO_DEEP'
-          : 'PAYLOAD_INVALID';
-        res.status(400).json({ error: code });
+      } catch {
+        res.status(400).json({ error: 'PAYLOAD_INVALID' });
         return;
       }
+      if (Buffer.byteLength(canonical, 'utf8') > 262144) {
+        res.status(400).json({ error: 'PAYLOAD_TOO_LARGE' });
+        return;
+      }
+      const hash = hashCanonical(canonical);
 
       const actorId = req.identity.actorId;
       const aad = makeAad(actorId, idempotency_key);
@@ -230,7 +229,8 @@ async function handleIdempotentConflict(
         },
       }, config.auditHmacKey);
       await auditClient.query('COMMIT');
-    } catch {
+    } catch (auditErr) {
+      console.error('idempotency_mismatch audit write failed', ex.correlation_id, (auditErr as Error).message);
       try { await auditClient.query('ROLLBACK'); } catch { /* ignore */ }
     } finally {
       auditClient.release();

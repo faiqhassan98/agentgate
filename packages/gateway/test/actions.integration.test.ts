@@ -1,7 +1,6 @@
 import { Pool } from 'pg';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import request from 'supertest';
+import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { registerTool } from '../src/tools/registry';
@@ -12,7 +11,6 @@ import { ReasonCode } from '../src/errors/codes';
 // Config + pool
 // ---------------------------------------------------------------------------
 const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
-const MIGRATIONS = join(__dirname, '../../../migrations');
 
 const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
 const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';
@@ -52,10 +50,7 @@ beforeAll(async () => {
   pool   = new Pool({ connectionString: DB_URL });
 
   // Apply migrations in order
-  await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
-  for (const file of ['001_init.sql', '002_idempotency_per_actor.sql']) {
-    await pool.query(readFileSync(join(MIGRATIONS, file), 'utf8'));
-  }
+  await resetAndMigrate(pool);
 
   // Register tools for tests (each has a schema; additionalProperties: true for flexibility in tests)
   registerTool('test_read', {

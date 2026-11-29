@@ -1,7 +1,6 @@
 import { Pool } from 'pg';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { appendAuditEvent, loadChain } from '../src/audit/writer';
+import { resetAndMigrate } from './helpers/migrate';
 import { verifyChain } from '../src/audit/chain';
 import { applyEvent } from '../src/state-machine/repository';
 import { ReasonCode } from '../src/errors/codes';
@@ -12,8 +11,7 @@ const admin = new Pool({ connectionString: url });
 const gw = new Pool({ connectionString: url, options: '-c role=gateway_role' });
 
 beforeAll(async () => {
-  await admin.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
-  await admin.query(readFileSync(join(__dirname, '../../../migrations/001_init.sql'), 'utf8'));
+  await resetAndMigrate(admin);
 });
 afterAll(async () => { await gw.end(); await admin.end(); });
 

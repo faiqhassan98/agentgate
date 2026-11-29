@@ -2,18 +2,45 @@ import { Pool } from 'pg';
 import { loadConfig } from './config';
 import { createApp } from './app';
 
-let config;
-try {
-  config = loadConfig();
-} catch (err) {
-  console.error('Fatal: cannot start gateway —', (err as Error).message);
-  process.exit(1);
+export async function main(): Promise<void> {
+  const config = loadConfig();
+
+  const pool = new Pool({ connectionString: config.databaseUrl });
+
+  let rolsuper: boolean;
+  try {
+    const { rows } = await pool.query<{ rolsuper: boolean }>(
+      'SELECT rolsuper FROM pg_roles WHERE rolname = current_user',
+    );
+    rolsuper = rows[0]?.rolsuper ?? false;
+  } catch (err) {
+    console.error('Fatal: could not verify DB role —', (err as Error).message);
+    process.exit(1);
+    return; // unreachable; keeps TypeScript happy
+  }
+
+  if (rolsuper) {
+    console.error(
+      'Fatal: gateway is connected as a PostgreSQL superuser. ' +
+      'Set DATABASE_URL to use the agentgate_app role instead.',
+    );
+    process.exit(1);
+    return; // unreachable
+  }
+
+  const app = createApp(config, pool);
+  const port = Number(process.env.PORT ?? 3000);
+  const host = process.env.HOST ?? '127.0.0.1';
+
+  app.listen(port, host, () => {
+    console.log(`agentgate listening on ${host}:${port}`);
+  });
 }
 
-const pool = new Pool({ connectionString: config.databaseUrl });
-const app = createApp(config, pool);
-const port = Number(process.env.PORT ?? 3000);
-
-app.listen(port, () => {
-  console.log(`agentgate listening on :${port}`);
-});
+// Only auto-run when executed directly (node dist/server.js), not when imported by tests.
+if (require.main === module) {
+  main().catch(err => {
+    console.error('Fatal:', (err as Error).message);
+    process.exit(1);
+  });
+}

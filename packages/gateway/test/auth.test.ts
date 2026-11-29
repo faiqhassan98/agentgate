@@ -1,8 +1,12 @@
 import request from 'supertest';
 import express from 'express';
+import type { Pool } from 'pg';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { authenticate, requireRole } from '../src/auth/middleware';
 import { createApp } from '../src/app';
+
+// Pool is required by createApp but auth tests never hit DB-using routes.
+const stubPool = {} as Pool;
 
 // ---------------------------------------------------------------------------
 // Test config (tokens exactly 32 chars, 64-hex encryption key)
@@ -158,7 +162,7 @@ describe('authenticate middleware', () => {
 
   beforeAll(() => {
     cfg = makeConfig();
-    app = createApp(cfg);
+    app = createApp(cfg, stubPool);
     // Protected test route
     app.get('/test', (_req, res) => res.json({ actorId: _req.identity.actorId, role: _req.identity.role }));
   });

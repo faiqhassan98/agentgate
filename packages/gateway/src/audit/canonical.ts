@@ -28,10 +28,15 @@ export function canonicalize(value: unknown, depth = 0): string {
   }
 }
 
+/** Hashes an already-canonicalized string. Caller is responsible for the size check. */
+export function hashCanonical(canonical: string): string {
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
 export function payloadHash(payload: unknown): string {
   const s = canonicalize(payload);
   if (Buffer.byteLength(s) > MAX_BYTES) throw new Error('payload too large');
-  return createHash('sha256').update(s).digest('hex');
+  return hashCanonical(s);
 }
 
 export function hmacHex(key: string, data: string): string {

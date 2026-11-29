@@ -14,8 +14,11 @@ const GRIND_WINDOW_MS = 10 * 60 * 1000;
  * Grind cap:     >50 new action_runs  / actor / 10 min → block BLOCKED_IDEMPOTENCY_GRIND.
  *
  * Both run against the in-progress transaction, so the counts include the current run.
- * pg_advisory_xact_lock is held by the caller (engine.ts) before these queries run,
- * which serialises policy evaluation for the same actor.
+ *
+ * PRECONDITION: caller MUST hold pg_advisory_xact_lock(hashtext(actorId)) before calling this
+ * function, to serialise concurrent policy evaluations for the same actor. Without the lock,
+ * two parallel requests could both read a count below the cap, both pass, and both commit
+ * escalated events — letting the count exceed the threshold before either is blocked.
  */
 export async function escalationCapRule(
   client: PoolClient,

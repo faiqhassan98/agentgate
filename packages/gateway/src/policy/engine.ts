@@ -1,4 +1,4 @@
-import type { Pool, PoolClient } from 'pg';
+import type { PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
 import { lookupTool } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
@@ -17,11 +17,15 @@ import type { PolicyFn, PolicyOutput, PolicyParams, PolicyVerdict } from './type
 export function combineVerdicts(verdicts: PolicyVerdict[]): Event {
   const blocks = verdicts.filter(v => v.outcome === 'block');
   if (blocks.length > 0) {
-    return { type: 'policy_block', reason: blocks[0].reason as ReasonCode };
+    const reason = blocks[0].reason;
+    if (!reason) throw new Error(`block verdict from rule '${blocks[0].rule}' has no reason`);
+    return { type: 'policy_block', reason: reason as ReasonCode };
   }
   const escalates = verdicts.filter(v => v.outcome === 'escalate');
   if (escalates.length > 0) {
-    return { type: 'policy_escalate', reason: escalates[0].reason as ReasonCode };
+    const reason = escalates[0].reason;
+    if (!reason) throw new Error(`escalate verdict from rule '${escalates[0].rule}' has no reason`);
+    return { type: 'policy_escalate', reason: reason as ReasonCode };
   }
   return { type: 'policy_allow' };
 }
@@ -43,6 +47,11 @@ export function createPolicyEngine(config: GatewayConfig): PolicyFn {
 
     // Serialise per-actor policy evaluation to make escalation/grind cap counts accurate
     // under concurrency. Lock is transaction-scoped — released on COMMIT/ROLLBACK.
+    // Actor IDs come from config (AGENT_ID / APPROVER_ID), so the set of distinct IDs is small
+    // and stable. hashtext() returns a 32-bit integer: in the rare event two different actor IDs
+    // collide to the same hash, the only effect is that those two actors unnecessarily serialise
+    // each other's requests — cap counts remain correct because the queries always use the string
+    // actor_id, not the lock key. This does NOT allow one actor to bypass the other's caps.
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [actorId]);
 
     const verdicts: PolicyVerdict[] = [];
@@ -60,6 +69,9 @@ export function createPolicyEngine(config: GatewayConfig): PolicyFn {
     // Rule 5: escalation cap + grind cap (returns two verdicts)
     verdicts.push(...await escalationCapRule(client, actorId, now));
 
+    // rateCapRule increments the counter even when another rule has already returned a block.
+    // This is intentional (all rules run per spec §6). A blocked call still consumes quota,
+    // which is conservative and correct — the cap verdict is simply overridden by combineVerdicts.
     verdicts.push(await rateCapRule(client, actorId, toolName, actionClass, now));
 
     const toolDef = lookupTool(toolName);

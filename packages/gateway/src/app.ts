@@ -7,8 +7,10 @@ import { actionsRouter } from './routes/actions';
 import { approvalRouter } from './routes/approval';
 import type { PolicyFn } from './routes/actions';
 
-export function createApp(config: GatewayConfig, pool?: Pool, policy?: PolicyFn): express.Application {
+export function createApp(config: GatewayConfig, pool: Pool, policy?: PolicyFn): express.Application {
   const app = express();
+
+  app.disable('x-powered-by');
 
   // 300 KB hard limit; body-parser emits 'entity.too.large' on overflow
   app.use(express.json({ limit: '300kb' }));
@@ -17,16 +19,23 @@ export function createApp(config: GatewayConfig, pool?: Pool, policy?: PolicyFn)
 
   app.use(authenticate(config));
 
-  if (pool) {
-    app.use('/actions', actionsRouter(pool, config, policy));
-    app.use('/approval', approvalRouter(pool, config));
-  }
+  app.use('/actions', actionsRouter(pool, config, policy));
+  app.use('/approval', approvalRouter(pool, config));
 
-  // Final error middleware (item 18)
+  // Final error middleware — must be registered last and have exactly 4 parameters.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  app.use((err: { type?: string; status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: { type?: string; status?: number; message?: string }, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) { next(err); return; }
     if (err.type === 'entity.too.large') {
       res.status(413).json({ error: 'PAYLOAD_TOO_LARGE' });
+      return;
+    }
+    if (err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'INVALID_JSON' });
+      return;
+    }
+    if (typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+      res.status(err.status).json({ error: 'BAD_REQUEST' });
       return;
     }
     res.status(500).json({ error: 'internal' });

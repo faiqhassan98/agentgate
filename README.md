@@ -10,10 +10,29 @@ tamper-evident audit trail.
 ## Quick start
 
 ```bash
+# 1. Start Postgres
 docker compose up -d postgres
+
+# 2. Install dependencies
 cd packages/gateway && npm ci
+
+# 3. Apply migrations (uses DATABASE_ADMIN_URL — superuser connection)
+#    Copy .env.example → .env and fill in DATABASE_ADMIN_URL and the app credentials.
+npm run migrate
+
+# 4. Set the agentgate_app password
+#    The docker-compose init script (scripts/init-dev.sql) sets it automatically on a
+#    fresh volume. If the volume already exists, set it manually:
+#      docker exec -it <container> psql -U postgres -c "ALTER ROLE agentgate_app PASSWORD 'your-password';"
+#    Or tear down the volume and let the init script run again:
+#      docker compose down -v && docker compose up -d postgres
+
+# 5. Run tests
 npm test                    # unit + property-based tests (no DB)
 npm run test:integration    # against Postgres
+
+# 6. Start the gateway (uses DATABASE_URL — agentgate_app connection)
+node dist/server.js
 ```
 
 ## What is in place

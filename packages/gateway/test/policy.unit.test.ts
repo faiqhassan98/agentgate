@@ -152,6 +152,17 @@ describe('piiFieldCheckRule — key-name scan', () => {
     expect(check({ mac_address: 'aa:bb:cc' }).outcome).toBe('allow');
   });
 
+  // Audio/device keys ending in 'phone' must NOT be flagged (excluded explicitly)
+  it('microphone → allow', () => {
+    expect(check({ microphone: 'built-in' }).outcome).toBe('allow');
+  });
+  it('earphone → allow', () => {
+    expect(check({ earphone: 'AirPods' }).outcome).toBe('allow');
+  });
+  it('headphone → allow', () => {
+    expect(check({ headphone: true }).outcome).toBe('allow');
+  });
+
   // Benign keys that must not be flagged
   it('repo_name → allow', () => {
     expect(check({ repo_name: 'my-repo' }).outcome).toBe('allow');

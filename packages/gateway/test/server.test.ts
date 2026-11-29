@@ -1,0 +1,74 @@
+/**
+ * Tests that server.ts main() performs the superuser check BEFORE calling
+ * app.listen — so a superuser connection never accepts requests.
+ */
+import type { Pool, QueryResult } from 'pg';
+
+// Set required env vars before importing loadConfig
+process.env.AGENT_ID               = 'agent-001';
+process.env.AGENT_TOKEN            = 'agent-token-that-is-32-chars-min';
+process.env.APPROVER_ID            = 'approver-001';
+process.env.APPROVER_TOKEN         = 'approver-token-that-is-32chars!!';
+process.env.AUDIT_HMAC_KEY         = 'test-audit-key-that-is-32-chars!!';
+process.env.PAYLOAD_ENCRYPTION_KEY = 'a'.repeat(64);
+process.env.DATABASE_URL           = 'postgres://localhost/test';
+
+// Mock pg so no real Postgres connection is ever attempted.
+// jest.mock is hoisted before imports, so the Pool constructor below is replaced
+// before server.ts (or its transitive imports) can run.
+let mockQueryImpl: () => Promise<QueryResult>;
+
+jest.mock('pg', () => ({
+  Pool: jest.fn().mockImplementation(() => ({
+    query: jest.fn().mockImplementation(() => mockQueryImpl()),
+  })),
+}));
+
+// Mock createApp so we can spy on the returned app's listen method
+let mockListen: jest.Mock;
+jest.mock('../src/app', () => ({
+  createApp: jest.fn().mockImplementation(() => ({
+    listen: mockListen,
+    disable: jest.fn(),
+    use: jest.fn(),
+  })),
+}));
+
+// main() is importable without side effects because server.ts guards its
+// auto-invocation with `require.main === module`.
+import { main } from '../src/server';
+
+describe('server main() — superuser guard', () => {
+  let exitSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    mockListen = jest.fn((_port: number, _host: string, cb: () => void) => { cb(); return {} as never; });
+    // Make process.exit throw so we can assert on it without killing Jest
+    exitSpy = jest.spyOn(process, 'exit').mockImplementation((_code?) => {
+      throw new Error(`process.exit(${_code})`);
+    });
+  });
+
+  afterEach(() => {
+    exitSpy.mockRestore();
+  });
+
+  it('calls process.exit(1) when rolsuper is true; listen is never called', async () => {
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: true }] } as QueryResult);
+    await expect(main()).rejects.toThrow('process.exit(1)');
+    expect(mockListen).not.toHaveBeenCalled();
+  });
+
+  it('calls process.exit(1) when the superuser query fails; listen is never called', async () => {
+    mockQueryImpl = () => Promise.reject(new Error('connection refused'));
+    await expect(main()).rejects.toThrow('process.exit(1)');
+    expect(mockListen).not.toHaveBeenCalled();
+  });
+
+  it('calls listen (not exit) when rolsuper is false', async () => {
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false }] } as QueryResult);
+    await main();
+    expect(mockListen).toHaveBeenCalledTimes(1);
+    expect(exitSpy).not.toHaveBeenCalled();
+  });
+});

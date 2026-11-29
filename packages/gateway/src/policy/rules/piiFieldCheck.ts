@@ -13,8 +13,12 @@ const SUBSTRING_TOKENS = ['email', 'password', 'passwd', 'creditcard', 'socialse
 // Excludes 'name' per spec; explicitly excludes 'iphone', 'ipaddress', 'macaddress'
 const SUFFIX_TOKENS = ['dob', 'ssn', 'phone', 'address'];
 
-// Explicit exclusions: normalised keys that must not be flagged
-const EXCLUSIONS = new Set(['iphone', 'ipaddress', 'macaddress']);
+// Explicit exclusions: normalised keys that must not be flagged.
+// phone is a SUFFIX_TOKEN, so device/audio keys ending in 'phone' must be excluded explicitly.
+const EXCLUSIONS = new Set([
+  'iphone', 'ipaddress', 'macaddress',
+  'microphone', 'earphone', 'headphone', 'saxophone',
+]);
 
 function isPiiKey(raw: string): boolean {
   const k = normaliseKey(raw);
@@ -81,7 +85,7 @@ function scanValue(
   return false;
 }
 
-export function piiFieldCheckRule(toolName: string, payload: unknown, piiAllowed: boolean): PolicyVerdict {
+export function piiFieldCheckRule(_toolName: string, payload: unknown, piiAllowed: boolean): PolicyVerdict {
   if (piiAllowed) {
     return { rule: 'piiFieldCheck', outcome: 'allow' };
   }
