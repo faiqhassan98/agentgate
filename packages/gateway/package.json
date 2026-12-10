@@ -8,6 +8,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "build": "tsc --project tsconfig.build.json",
+    "start": "node dist/server.js",
     "test": "jest --testPathIgnorePatterns integration",
     "test:integration": "jest integration --runInBand",
     "migrate": "node scripts/migrate.js"

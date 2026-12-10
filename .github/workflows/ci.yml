@@ -10,6 +10,8 @@ jobs:
         ports: ["5432:5432"]
         options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 15
     defaults: { run: { working-directory: packages/gateway } }
+    env:
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -18,4 +20,30 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:integration
-        env: { DATABASE_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test" }
+      - name: build
+        run: npm run build
+      - name: start-and-health-check
+        run: |
+          npm run migrate
+          npm start &
+          SERVER_PID=$!
+          for i in $(seq 1 15); do
+            if curl -sf http://127.0.0.1:3000/health; then
+              kill $SERVER_PID
+              exit 0
+            fi
+            sleep 1
+          done
+          kill $SERVER_PID
+          echo "Health check failed after 15s"
+          exit 1
+        env:
+          AGENT_ID: ci-agent
+          AGENT_TOKEN: ci-agent-token-that-is-32-chars-long
+          APPROVER_ID: ci-approver
+          APPROVER_TOKEN: ci-approver-token-32-chars-long!!!
+          AUDIT_HMAC_KEYS: "k1:ci-audit-hmac-key-that-is-32-chars!!"
+          AUDIT_HMAC_ACTIVE_KEY_ID: k1
+          PAYLOAD_KEYS: "k1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          PAYLOAD_ACTIVE_KEY_ID: k1
+          DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"

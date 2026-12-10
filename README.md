@@ -30,8 +30,9 @@ npm run migrate
 npm test                    # unit + property-based tests (no DB)
 npm run test:integration    # against Postgres
 
-# 6. Start the gateway (uses DATABASE_URL — agentgate_app connection)
-node dist/server.js
+# 6. Build and start the gateway (uses DATABASE_URL — agentgate_app connection)
+npm run build
+npm start
 ```
 
 ## What is in place
