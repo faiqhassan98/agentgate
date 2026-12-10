@@ -19,10 +19,8 @@ export async function main(): Promise<void> {
 
   pool.on('error', err => console.error('pg pool error', err.message));
 
-  pool.on('connect', client => {
-    client.query("SET statement_timeout = '5s'; SET lock_timeout = '3s'")
-      .catch(err => console.error('pg pool connect SET failed', (err as Error).message));
-  });
+  // statement_timeout and lock_timeout are set at role level via migration 007_role_timeouts.sql;
+  // no per-session SET hook needed.
 
   let rolsuper: boolean;
   try {
