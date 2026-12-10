@@ -44,7 +44,11 @@ export function createApp(
   app.use(authenticate(idp ?? new EnvTokenIdentityProvider(config)));
 
   // Post-auth: per-actor in-flight limit and token bucket.
-  app.use(createActorThrottle({ maxInFlightPerActor: config.maxInFlightPerActor }));
+  app.use(createActorThrottle({
+    maxInFlightPerActor: config.maxInFlightPerActor,
+    bucketCapacity: config.rateBucketCapacity,
+    bucketRefillPerSec: config.rateBucketRefillPerSec,
+  }));
 
   app.use(express.json({ limit: '300kb' }));
 

@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { ReasonCode } from '../errors/codes';
 
@@ -39,7 +40,7 @@ export function createActorThrottle(opts: ThrottleOptions): RequestHandler {
   const buckets  = new Map<string, Bucket>();
 
   function tryConsumeBucket(actorId: string): { ok: true } | { ok: false; retryAfterSec: number } {
-    const now = Date.now();
+    const now = performance.now();
     let b = buckets.get(actorId);
     if (!b) {
       b = { tokens: bucketCapacity, lastMs: now };

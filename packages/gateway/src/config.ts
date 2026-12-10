@@ -49,6 +49,10 @@ export interface GatewayConfig {
    * global truth across all gateway instances.
    */
   maxInFlightPerActor: number;
+  /** Token bucket capacity per actor (RATE_BUCKET_CAPACITY, default 20). */
+  rateBucketCapacity: number;
+  /** Token bucket refill rate in tokens/sec per actor (RATE_REFILL_PER_SEC, default 10). */
+  rateBucketRefillPerSec: number;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -161,12 +165,24 @@ export function loadConfig(): GatewayConfig {
     );
   }
 
+  const bucketCapRaw = get('RATE_BUCKET_CAPACITY');
+  const rateBucketCapacity = bucketCapRaw ? Number(bucketCapRaw) : 20;
+  if (!Number.isInteger(rateBucketCapacity) || rateBucketCapacity <= 0) {
+    throw new Error('RATE_BUCKET_CAPACITY must be a positive integer');
+  }
+
+  const bucketRefillRaw = get('RATE_REFILL_PER_SEC');
+  const rateBucketRefillPerSec = bucketRefillRaw ? Number(bucketRefillRaw) : 10;
+  if (!Number.isFinite(rateBucketRefillPerSec) || rateBucketRefillPerSec <= 0) {
+    throw new Error('RATE_REFILL_PER_SEC must be a positive number');
+  }
+
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
     auditHmacKeys, payloadKeys,
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
-    dbPoolMax, maxInFlightPerActor,
+    dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
   };
 }
 

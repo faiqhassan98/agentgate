@@ -15,6 +15,7 @@ import type { PolicyFn } from '../policy/types';
 import type { Clock } from '../clock';
 import { systemClock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
+import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } from '../policy/limits';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -59,14 +60,14 @@ async function propose(
   const ttlExpiresAt = new Date(now.getTime() + config.defaultTtlSeconds * 1000);
 
   // Cheap pre-INSERT check: if this actor has more than 2× the grind cap
-  // (100 runs) in the last 10 minutes, reject with no writes — no run row,
+  // (PRE_CHECK_CAP runs) in the last 10 minutes, reject with no writes — no run row,
   // no audit event.  The in-transaction grind cap remains authoritative.
-  const preCheckWindow = new Date(now.getTime() - 10 * 60_000);
+  const preCheckWindow = new Date(now.getTime() - PRE_CHECK_WINDOW_MS);
   const { rows: preCheckRows } = await pool.query<{ cnt: string }>(
     `SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1 AND created_at >= $2`,
     [actorId, preCheckWindow],
   );
-  if (Number(preCheckRows[0].cnt) > 100) {
+  if (Number(preCheckRows[0].cnt) > PRE_CHECK_CAP) {
     return { kind: 'rate_limited' };
   }
 
@@ -206,14 +207,14 @@ async function handleIdempotentConflict(
 
     // Cap check — reuse the same client (no active transaction needed).
     // Window start computed from the injected clock so the query uses a parameter.
-    const windowStart = new Date(clock.now().getTime() - 5 * 60_000);
+    const windowStart = new Date(clock.now().getTime() - MISMATCH_WINDOW_MS);
     const { rows: capRows } = await client.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
          AND created_at >= $2`,
       [actorId, windowStart],
     );
-    if (Number(capRows[0].cnt) >= 10) {
+    if (Number(capRows[0].cnt) >= MISMATCH_CAP) {
       return { kind: 'idempotent_mismatch_capped' };
     }
 

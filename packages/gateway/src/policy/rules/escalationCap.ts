@@ -1,12 +1,7 @@
 import type { PoolClient } from 'pg';
 import { ReasonCode } from '../../errors/codes';
 import type { PolicyVerdict } from '../types';
-
-const ESCALATION_CAP = 10;
-const ESCALATION_WINDOW_MS = 5 * 60 * 1000;
-
-const GRIND_CAP = 50;
-const GRIND_WINDOW_MS = 10 * 60 * 1000;
+import { ESCALATION_CAP, ESCALATION_WINDOW_MS, GRIND_CAP, GRIND_WINDOW_MS } from '../limits';
 
 /**
  * Dual-check rule.
