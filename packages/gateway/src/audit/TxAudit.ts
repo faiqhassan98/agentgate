@@ -3,13 +3,17 @@ import type { KeyRing } from '../config';
 import type { Clock } from '../clock';
 import { systemClock } from '../clock';
 import type { AuditEventInput } from './chain';
-import { appendAuditEvent } from './writer';
+import { batchFlush } from './writer';
 
 /**
  * Collects audit events during a transaction and flushes them all at once
  * just before COMMIT, so the audit_chain_head FOR UPDATE lock is held only
  * during the brief flush phase rather than from the first event write through
  * the entire policy evaluation and state transition.
+ *
+ * The batch timestamp is taken at flush time (inside batchFlush, after the
+ * head lock is acquired) from the injected Clock, so created_at is
+ * non-decreasing in seq_no order even under concurrent flushes.
  *
  * Usage:
  *   const txAudit = new TxAudit(clock);
@@ -23,10 +27,10 @@ import { appendAuditEvent } from './writer';
  */
 export class TxAudit {
   private readonly pending: AuditEventInput[] = [];
-  private readonly now: Date;
+  private readonly clock: Clock;
 
   constructor(clock: Clock = systemClock) {
-    this.now = clock.now();
+    this.clock = clock;
   }
 
   collect(input: AuditEventInput): void {
@@ -34,8 +38,6 @@ export class TxAudit {
   }
 
   async flush(client: PoolClient, keyRing: KeyRing<string>): Promise<void> {
-    for (const input of this.pending) {
-      await appendAuditEvent(client, input, keyRing, this.now);
-    }
+    await batchFlush(client, this.pending, keyRing, this.clock);
   }
 }

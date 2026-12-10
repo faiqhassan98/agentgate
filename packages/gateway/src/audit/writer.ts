@@ -1,31 +1,73 @@
 import type { PoolClient } from 'pg';
 import type { KeyRing } from '../config';
+import type { Clock } from '../clock';
 import { AuditEventInput, ChainedEvent, chainEvent } from './chain';
+
+/**
+ * Acquires the chain-head FOR UPDATE lock once, computes all HMAC chain links in
+ * memory, inserts all rows in a single statement, and updates the head once.
+ *
+ * The timestamp is taken AFTER the lock so seq_no order matches created_at order
+ * even when multiple batches are flushed concurrently — the lock serialises
+ * flushes and each batch gets clock.now() at the moment it holds the lock.
+ *
+ * An empty inputs array is a no-op: the lock is never taken.
+ */
+export async function batchFlush(
+  client: PoolClient,
+  inputs: AuditEventInput[],
+  keyRing: KeyRing<string>,
+  clock: Clock,
+): Promise<ChainedEvent[]> {
+  if (inputs.length === 0) return [];
+
+  const { rows } = await client.query<{ seq_no: string; event_hash: string }>(
+    'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE',
+  );
+  if (rows.length !== 1) throw new Error('audit_chain_head missing — run migrations');
+
+  const now = clock.now();
+  let head = { seqNo: Number(rows[0].seq_no), eventHash: rows[0].event_hash };
+  const events: ChainedEvent[] = [];
+  for (const input of inputs) {
+    const ev = chainEvent(input, head, keyRing, now);
+    events.push(ev);
+    head = { seqNo: ev.seqNo, eventHash: ev.eventHash };
+  }
+
+  const cols =
+    '(seq_no,action_run_id,event_type,actor_id,tool_name,payload_hash,' +
+    'payload_redacted,metadata,prev_event_hash,event_hash,hmac_key_id,created_at)';
+  const ph = events
+    .map((_, i) => {
+      const o = i * 12;
+      return `($${o+1},$${o+2},$${o+3},$${o+4},$${o+5},$${o+6},$${o+7},$${o+8},$${o+9},$${o+10},$${o+11},$${o+12})`;
+    })
+    .join(',');
+  const vals = events.flatMap(ev => [
+    ev.seqNo, ev.actionRunId, ev.eventType, ev.actorId, ev.toolName, ev.payloadHash,
+    ev.payloadRedacted ?? null, ev.metadata ?? null, ev.prevEventHash, ev.eventHash,
+    ev.hmacKeyId, ev.createdAt,
+  ]);
+
+  await client.query(`INSERT INTO audit_events ${cols} VALUES ${ph}`, vals);
+  await client.query(
+    'UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1',
+    [head.seqNo, head.eventHash],
+  );
+
+  return events;
+}
 
 /**
  * Appends one event. MUST be called inside the caller's transaction, so the
  * audit row commits or rolls back together with the state change it records.
- * `SELECT ... FOR UPDATE` on the single head row serialises concurrent appends;
- * because seq_no comes from the head (not a sequence), a rollback leaves no gap.
+ * Delegates to batchFlush so there is a single chain-building implementation.
  */
 export async function appendAuditEvent(
   client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, now: Date,
 ): Promise<ChainedEvent> {
-  const { rows } = await client.query<{ seq_no: string; event_hash: string }>(
-    'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE');
-  if (rows.length !== 1) throw new Error('audit_chain_head missing — run migrations');
-  const ev = chainEvent(input, { seqNo: Number(rows[0].seq_no), eventHash: rows[0].event_hash }, keyRing, now);
-
-  await client.query(
-    `INSERT INTO audit_events
-       (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
-        payload_redacted, metadata, prev_event_hash, event_hash, hmac_key_id, created_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-    [ev.seqNo, ev.actionRunId, ev.eventType, ev.actorId, ev.toolName, ev.payloadHash,
-     ev.payloadRedacted ?? null, ev.metadata ?? null, ev.prevEventHash, ev.eventHash,
-     ev.hmacKeyId, ev.createdAt]);
-  await client.query('UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1',
-    [ev.seqNo, ev.eventHash]);
+  const [ev] = await batchFlush(client, [input], keyRing, { now: () => now });
   return ev;
 }
 

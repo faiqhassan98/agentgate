@@ -1,10 +1,11 @@
 import { Pool } from 'pg';
-import { appendAuditEvent, loadChain } from '../src/audit/writer';
+import { appendAuditEvent, batchFlush, loadChain } from '../src/audit/writer';
 import { resetAndMigrate } from './helpers/migrate';
 import { verifyChain } from '../src/audit/chain';
 import { applyEvent } from '../src/state-machine/repository';
 import { ReasonCode } from '../src/errors/codes';
 import { makeKeyRing } from '../src/config';
+import { systemClock } from '../src/clock';
 
 const KEY = makeKeyRing('integration-key');
 const url = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/agentgate_test';
@@ -41,6 +42,80 @@ test('100 concurrent appends produce one valid, gap-free chain', async () => {
   try { expect(verifyChain(await loadChain(c), KEY)).toMatchObject({ valid: true, count: 100 }); }
   finally { c.release(); }
 });
+
+// ---------------------------------------------------------------------------
+// batchFlush
+// ---------------------------------------------------------------------------
+
+test('batchFlush: 3 events get consecutive seq_nos, correct chain, verifyChain passes', async () => {
+  const inputs = [
+    { actionRunId: '00000000-0000-0000-0000-000000000001', eventType: 'proposed', actorId: 'b1', toolName: 't', payloadHash: 'p'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000002', eventType: 'escalated', actorId: 'b1', toolName: 't', payloadHash: 'p'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000003', eventType: 'executed',  actorId: 'b1', toolName: 't', payloadHash: 'p'.repeat(64) },
+  ];
+  const c = await gw.connect();
+  try {
+    await c.query('BEGIN');
+    const events = await batchFlush(c, inputs, KEY, systemClock);
+    await c.query('COMMIT');
+    // seq_nos are consecutive
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].seqNo).toBe(events[i - 1].seqNo + 1);
+      expect(events[i].prevEventHash).toBe(events[i - 1].eventHash);
+    }
+    // all share one timestamp
+    expect(events[0].createdAt).toBe(events[1].createdAt);
+    expect(events[1].createdAt).toBe(events[2].createdAt);
+  } finally { c.release(); }
+  const c2 = await gw.connect();
+  try { expect(verifyChain(await loadChain(c2), KEY)).toMatchObject({ valid: true }); }
+  finally { c2.release(); }
+});
+
+test('batchFlush: empty batch is a no-op — head lock not taken even when another tx holds it', async () => {
+  const c1 = await gw.connect();
+  const c2 = await gw.connect();
+  try {
+    await c1.query('BEGIN');
+    await c1.query('SELECT seq_no FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+    // empty flush on c2 must complete immediately — no lock contention
+    const result = await batchFlush(c2, [], KEY, systemClock);
+    expect(result).toEqual([]);
+    await c1.query('ROLLBACK');
+  } finally { c1.release(); c2.release(); }
+});
+
+test('concurrent batchFlush calls produce non-decreasing created_at in seq_no order', async () => {
+  const baseInput = { eventType: 'proposed', toolName: 't', payloadHash: 'p'.repeat(64) };
+  // Record seq_no before so we only check events this test adds.
+  const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
+  const startSeq = Number(before.rows[0].seq_no);
+
+  await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    const c = await gw.connect();
+    try {
+      await c.query('BEGIN');
+      await batchFlush(c, [
+        { ...baseInput, actionRunId: `00000000-0000-0000-0000-${String(i * 2).padStart(12, '0')}`, actorId: `bc${i}` },
+        { ...baseInput, actionRunId: `00000000-0000-0000-0000-${String(i * 2 + 1).padStart(12, '0')}`, actorId: `bc${i}` },
+      ], KEY, systemClock);
+      await c.query('COMMIT');
+    } finally { c.release(); }
+  }));
+
+  const c = await gw.connect();
+  try {
+    const chain = await loadChain(c);
+    // Only check events added by this test.
+    const mine = chain.filter(e => e.seqNo > startSeq);
+    expect(mine).toHaveLength(16);
+    expect(verifyChain(chain, KEY)).toMatchObject({ valid: true });
+    for (let i = 1; i < mine.length; i++) {
+      expect(new Date(mine[i].createdAt).getTime())
+        .toBeGreaterThanOrEqual(new Date(mine[i - 1].createdAt).getTime());
+    }
+  } finally { c.release(); }
+}, 15000);
 
 test('rolled-back append leaves no gap', async () => {
   const c = await gw.connect();
