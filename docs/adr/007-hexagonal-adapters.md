@@ -1,39 +1,56 @@
 # ADR 007 — Hexagonal architecture: ports and adapters
 
-**Status:** Accepted
+**Status:** Accepted (partial — repository layer is planned)
 
 ## Context
 
-The gateway core (state machine, policy engine, audit chain) must remain
-independently testable without a running database, real tokens, or a real
-clock. Early versions passed `GatewayConfig` directly into middleware and
-services, which coupled the core to specific environment-variable-backed
-implementations and made it difficult to inject fakes in tests.
+Key parts of the gateway — particularly the state machine, canonicalisation
+logic, and pure policy rules — must be testable without a running database or
+real credentials. Early versions passed `GatewayConfig` directly into
+middleware and services, coupling them to specific environment-variable-backed
+implementations.
+
+Services (`ActionService`, `ApprovalService`) currently contain SQL and
+depend on `pg` types directly. A repository layer that abstracts DB access
+behind a port interface is a planned refactor (Weekend 3), not yet
+implemented.
 
 ## Decision
 
-Apply the hexagonal (ports and adapters) pattern at every I/O boundary:
+Apply the hexagonal (ports and adapters) pattern at the boundaries that have
+been extracted so far:
 
 | Port (interface) | Default adapter | Test adapter |
 |---|---|---|
 | `IdentityProvider` | `EnvTokenIdentityProvider` (token hashes from config) | Inline `{ identify: ... }` stub |
 | `Clock` | `systemClock` (`() => new Date()`) | Fixed `{ now: () => frozenDate }` |
 | `ToolCatalog` | Loaded from `tools.json` at boot | Constructed per-test with `register()` |
-| `Pool` | `new pg.Pool(...)` | `tinyPool` or stub `{}` |
 
-**Rules:**
+`Pool` is threaded through as a parameter but is not behind a port interface;
+integration tests use a real Postgres pool.
+
+**What is independently testable today:**
+- `src/state-machine/machine.ts` — pure function, no I/O, no ports.
+- `src/audit/chain.ts` — pure canonicalisation and hashing.
+- `src/policy/rules/` — pure functions; tests inject a `ToolCatalog` instance.
+
+**What requires a real database:**
+- `ActionService`, `ApprovalService`, and `state-machine/repository.ts`
+  contain SQL and use `pg.PoolClient` directly. Their integration tests run
+  against a live Postgres instance.
+
+**Rules for the extracted ports:**
 
 1. `createApp`, `createActionService`, `createApprovalService`, and
-   `createPolicyEngine` accept all ports as parameters with sensible defaults.
-2. No service or route may import an adapter module directly (e.g. `pg`,
-   `EnvTokenIdentityProvider`) — it imports only the port interface.
-3. `src/state-machine/machine.ts` stays pure (no ports at all).
+   `createPolicyEngine` accept all extracted ports as parameters with sensible
+   defaults.
+2. `src/state-machine/machine.ts` stays pure (no ports at all).
 
 ## Consequences
 
-- Tests instantiate the system with injected fakes, running in milliseconds
-  with no network or file I/O.
-- Adding a new adapter (e.g. a JWT identity provider, a remote clock) only
-  requires implementing the port interface — no changes to the core.
-- The indirection adds a small amount of wiring at startup; the trade-off is
-  acceptable given the testability and future extensibility benefits.
+- The state machine, chain logic, and policy rules can be unit-tested without
+  Postgres, running in milliseconds.
+- The service layer still requires integration tests against a real database
+  until the repository layer is extracted.
+- Once the repository layer lands, service tests can inject an in-memory
+  repository, further narrowing the integration test surface.
