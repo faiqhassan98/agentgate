@@ -480,6 +480,127 @@ describe('GET /approval/:id/detail — integrity checks', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Item 1: fail-closed integrity in approve — missing ciphertext / key_id
+// ---------------------------------------------------------------------------
+describe('POST /approval/:id/approve — fail-closed integrity (missing ciphertext)', () => {
+  it('wiping payload_encrypted on a pending run → 409 PAYLOAD_INTEGRITY_FAILED (run not approved)', async () => {
+    const { correlationId, hash, id } = await seedPendingRun({});
+    await pool.query(`UPDATE action_runs SET payload_encrypted = NULL WHERE id = $1`, [id]);
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.PAYLOAD_INTEGRITY_FAILED);
+    // Run must remain in pending_approval (not approved)
+    const { rows } = await pool.query<{ current_state: string }>(
+      'SELECT current_state FROM action_runs WHERE correlation_id = $1', [correlationId]);
+    expect(rows[0].current_state).toBe('pending_approval');
+  });
+
+  it('wrong payload_key_id in DB (key not in key ring) → approve fails closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
+    // payload_key_id is NOT NULL in the schema, so the fallback `payload_key_id ?? activeKeyId`
+    // only applies at the code level.  This test proves that a stored key_id pointing to a
+    // non-existent key causes a fail-closed integrity error — the ciphertext is NOT decryptable.
+    const { correlationId, hash, id } = await seedPendingRun({});
+    await pool.query(`UPDATE action_runs SET payload_key_id = 'unknown-key' WHERE id = $1`, [id]);
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.PAYLOAD_INTEGRITY_FAILED);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Item 2: idempotent retry after a catalog change must NOT be a mismatch
+// ---------------------------------------------------------------------------
+describe('POST /actions — idempotent replay after catalog change', () => {
+  it('same key + same tool + same payload after catalog change → idempotent replay, zero mismatch events', async () => {
+    const idemKey = uniqueKey();
+    const payload = { x: 1 };
+
+    const originalVersion = config.catalogVersion;
+    try {
+      // Propose under catalog 'v1.0'
+      config.catalogVersion = 'v1.0';
+      const r1 = await request(makeApp())
+        .post('/actions')
+        .set(agentHeaders())
+        .send({ idempotency_key: idemKey, tool_name: 'test_write', payload });
+      expect(r1.status).toBe(202);
+      const correlationId = r1.body.correlation_id as string;
+
+      // Switch to catalog 'v2.0'
+      config.catalogVersion = 'v2.0';
+
+      // Retry identically — must be idempotent, not a mismatch
+      const r2 = await request(makeApp())
+        .post('/actions')
+        .set(agentHeaders())
+        .send({ idempotency_key: idemKey, tool_name: 'test_write', payload });
+      // Idempotent replays always return 200 (not 202) with the existing run's status
+      expect(r2.status).toBe(200);
+      expect(r2.body.correlation_id).toBe(correlationId);
+
+      // No idempotency_mismatch events for this run
+      const { rows } = await pool.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM audit_events
+         WHERE event_type = 'idempotency_mismatch'
+           AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+        [correlationId],
+      );
+      expect(Number(rows[0].cnt)).toBe(0);
+    } finally {
+      config.catalogVersion = originalVersion;
+    }
+  });
+
+  it('same key with different payload after catalog change → 409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH', async () => {
+    const idemKey = uniqueKey();
+
+    const originalVersion = config.catalogVersion;
+    try {
+      config.catalogVersion = 'v1.0';
+      const r1 = await request(makeApp())
+        .post('/actions')
+        .set(agentHeaders())
+        .send({ idempotency_key: idemKey, tool_name: 'test_write', payload: { x: 1 } });
+      expect(r1.status).toBe(202);
+
+      config.catalogVersion = 'v2.0';
+
+      const r2 = await request(makeApp())
+        .post('/actions')
+        .set(agentHeaders())
+        .send({ idempotency_key: idemKey, tool_name: 'test_write', payload: { x: 999 } });
+      expect(r2.status).toBe(409);
+      expect(r2.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH);
+    } finally {
+      config.catalogVersion = originalVersion;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Item 4: getDetail integrity — tampered payload_hash
+// ---------------------------------------------------------------------------
+describe('GET /approval/:id/detail — payload_hash tamper detected', () => {
+  it('UPDATE payload_hash to a different valid hex value → 409 PAYLOAD_INTEGRITY_FAILED', async () => {
+    const { correlationId, hash, id } = await seedPendingRun({});
+    // Replace stored hash with a valid 64-hex string that is NOT the real hash
+    const tampered = hash.replace(/^./, hash[0] === 'a' ? 'b' : 'a');
+    await pool.query(`UPDATE action_runs SET payload_hash = $1 WHERE id = $2`, [tampered, id]);
+    const res = await request(makeApp())
+      .get(`/approval/${correlationId}/detail`)
+      .set(approverHeaders());
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.PAYLOAD_INTEGRITY_FAILED);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Clock regression: approve service stamps audit timestamp AFTER the
 // audit_chain_head FOR UPDATE lock, not before.
 //

@@ -92,7 +92,7 @@ async function propose(
 
     if (inserted.length === 0) {
       // Reuse the same client — no second pool acquire while one client is held.
-      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, hash, clock);
+      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, payload, toolName, clock);
     }
 
     const run = inserted[0];
@@ -181,14 +181,16 @@ async function handleIdempotentConflict(
   config: GatewayConfig,
   actorId: string,
   idempotencyKey: string,
-  incomingHash: string,
+  payload: Record<string, unknown>,
+  toolName: string,
   clock: Clock,
 ): Promise<ProposeResult> {
   const { rows } = await client.query<{
     id: string; correlation_id: string; current_state: string;
     ttl_expires_at: Date; payload_hash: string; tool_name: string;
+    catalog_version: string | null;
   }>(
-    `SELECT id, correlation_id, current_state, ttl_expires_at, payload_hash, tool_name
+    `SELECT id, correlation_id, current_state, ttl_expires_at, payload_hash, tool_name, catalog_version
      FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2`,
     [actorId, idempotencyKey],
   );
@@ -200,7 +202,10 @@ async function handleIdempotentConflict(
 
   const ex = rows[0];
 
-  if (ex.payload_hash !== incomingHash) {
+  // Compare using the STORED catalog_version so a catalog change between proposal
+  // and retry does not turn an idempotent replay into a mismatch.
+  const hashForComparison = bindingHash(ex.tool_name, ex.catalog_version ?? null, payload);
+  if (ex.payload_hash !== hashForComparison) {
     // Roll back the original transaction; client is now outside any transaction.
     await client.query('ROLLBACK');
 
@@ -230,7 +235,7 @@ async function handleIdempotentConflict(
         payloadHash: ex.payload_hash,
         metadata: {
           reason: ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH,
-          attempted_hash: incomingHash,
+          attempted_hash: hashForComparison,
         },
       }, config.auditHmacKeys, clock);
       await client.query('COMMIT');

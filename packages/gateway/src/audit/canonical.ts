@@ -33,12 +33,6 @@ export function hashCanonical(canonical: string): string {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-export function payloadHash(payload: unknown): string {
-  const s = canonicalize(payload);
-  if (Buffer.byteLength(s) > MAX_BYTES) throw new Error('payload too large');
-  return hashCanonical(s);
-}
-
 /**
  * Binding hash: sha256(canonicalize({ v:1, catalog_version, payload, tool_name })).
  * The v:1 envelope provides domain separation for future receipt signing.

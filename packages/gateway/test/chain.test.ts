@@ -1,4 +1,4 @@
-import { canonicalize, payloadHash } from '../src/audit/canonical';
+import { canonicalize, hashCanonical } from '../src/audit/canonical';
 import { chainEvent, verifyChain, GENESIS_HASH, ChainedEvent, CURRENT_HASH_VERSION } from '../src/audit/chain';
 import { makeKeyRing } from '../src/config';
 
@@ -7,7 +7,8 @@ const KEY_RING = makeKeyRing(KEY);
 
 describe('canonicalize', () => {
   it('is key-order independent', () => {
-    expect(payloadHash({ a: 1, b: { y: 2, x: [1, 'z'] } })).toBe(payloadHash({ b: { x: [1, 'z'], y: 2 }, a: 1 }));
+    const h = (v: unknown) => hashCanonical(canonicalize(v));
+    expect(h({ a: 1, b: { y: 2, x: [1, 'z'] } })).toBe(h({ b: { x: [1, 'z'], y: 2 }, a: 1 }));
   });
   it('rejects excessive nesting', () => {
     let deep: unknown = 1;

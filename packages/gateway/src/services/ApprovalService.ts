@@ -112,12 +112,17 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock, input: A
   if (!run) return { kind: 'not_found' };
 
   // Integrity check: re-derive the binding hash from stored ciphertext before accepting approval.
-  // This catches any DB-level tampering of tool_name, catalog_version, or the ciphertext itself.
-  if (run.payload_encrypted && run.payload_key_id) {
+  // For pending_approval runs, missing ciphertext or unresolvable key is a fail-closed integrity error.
+  if (run.current_state === 'pending_approval') {
+    if (!run.payload_encrypted) {
+      console.error('PAYLOAD_INTEGRITY_FAILED: missing ciphertext on approve for correlation_id', input.correlationId);
+      return { kind: 'integrity_failed' };
+    }
+    const keyId = run.payload_key_id ?? config.payloadKeys.activeKeyId;
     try {
       const aad = makeAad(run.actor_id, run.idempotency_key, run.tool_name, run.catalog_version);
       const recomputed = rehashStoredPayload(
-        config.payloadKeys, run.payload_key_id, run.payload_encrypted, aad,
+        config.payloadKeys, keyId, run.payload_encrypted, aad,
         run.tool_name, run.catalog_version,
       );
       if (recomputed !== run.payload_hash) {
