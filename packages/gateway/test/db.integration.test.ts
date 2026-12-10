@@ -65,6 +65,14 @@ test('gateway_role has no UPDATE privilege on audit_events', async () => {
   await expect(gw.query(`UPDATE audit_events SET actor_id = 'x'`)).rejects.toThrow(/permission denied/);
 });
 
+test.each([
+  ['UPDATE', `UPDATE tool_catalogs SET version = 'x' WHERE false`],
+  ['DELETE', `DELETE FROM tool_catalogs WHERE false`],
+  ['TRUNCATE', `TRUNCATE tool_catalogs`],
+])('%s on tool_catalogs is refused even for the admin role', async (_, sql) => {
+  await expect(admin.query(sql)).rejects.toThrow(/append-only/);
+});
+
 test('concurrent approve + reject: exactly one wins, queue row removed', async () => {
   const id = await newPendingRun();
   const results = await Promise.all([
