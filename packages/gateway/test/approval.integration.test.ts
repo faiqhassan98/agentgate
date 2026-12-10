@@ -166,6 +166,13 @@ describe('GET /approval/:id/detail', () => {
     expect(res.body.action_class).toBe('write');
   });
 
+  it('sets Cache-Control: no-store on detail response', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+  });
+
   it('returns 403 when called with agent token', async () => {
     const { correlationId } = await seedPendingRun({});
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(agentHeaders());

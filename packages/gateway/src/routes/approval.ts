@@ -43,6 +43,7 @@ export function approvalRouter(service: ApprovalService): express.Router {
         case 'decrypt_error':
           res.status(500).json({ error: 'internal' }); return;
         case 'found':
+          res.setHeader('Cache-Control', 'no-store');
           res.status(200).json({
             payload: result.payload,
             payload_hash: result.payloadHash,

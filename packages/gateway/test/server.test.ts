@@ -27,13 +27,26 @@ jest.mock('pg', () => ({
   })),
 }));
 
-// Mock createApp so we can spy on the returned app's listen method
+// Mock createApp — the returned express app is passed to http.createServer
 let mockListen: jest.Mock;
 jest.mock('../src/app', () => ({
   createApp: jest.fn().mockImplementation(() => ({
-    listen: mockListen,
     disable: jest.fn(),
     use: jest.fn(),
+  })),
+}));
+
+// Mock node:http so server.ts's createServer() returns an object whose
+// listen method we can spy on. The factory closes over mockListen so it
+// picks up whatever jest.fn() was assigned in beforeEach.
+jest.mock('node:http', () => ({
+  createServer: jest.fn().mockImplementation(() => ({
+    get listen() { return mockListen; },
+    set listen(_v) {},
+    close: jest.fn(),
+    requestTimeout: 0,
+    headersTimeout: 0,
+    keepAliveTimeout: 0,
   })),
 }));
 

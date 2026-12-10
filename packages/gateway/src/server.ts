@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
 import { loadConfig } from './config';
 import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
@@ -59,9 +60,30 @@ export async function main(): Promise<void> {
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? '127.0.0.1';
 
-  app.listen(port, host, () => {
+  const server = createServer(app);
+  server.requestTimeout  = 30_000;
+  server.headersTimeout  = 31_000;
+  server.keepAliveTimeout = 65_000;
+
+  server.listen(port, host, () => {
     console.log(`agentgate listening on ${host}:${port}`);
   });
+
+  let shuttingDown = false;
+  async function shutdown(signal: string) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${signal} received — shutting down`);
+    server.close(async () => {
+      try { await pool.end(); } catch { /* ignore */ }
+      process.exit(0);
+    });
+    // Force-exit if graceful drain takes too long
+    setTimeout(() => { process.exit(1); }, 15_000).unref();
+  }
+
+  process.on('SIGTERM', () => { shutdown('SIGTERM').catch(() => process.exit(1)); });
+  process.on('SIGINT',  () => { shutdown('SIGINT').catch(() => process.exit(1)); });
 }
 
 // Only auto-run when executed directly (node dist/server.js), not when imported by tests.
