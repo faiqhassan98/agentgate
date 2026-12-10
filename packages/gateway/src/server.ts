@@ -1,9 +1,19 @@
 import { Pool } from 'pg';
+import { join } from 'node:path';
 import { loadConfig } from './config';
 import { createApp } from './app';
+import { loadCatalog } from './tools/catalog';
+import { clearRegistry } from './tools/registry';
 
 export async function main(): Promise<void> {
   const config = loadConfig();
+
+  const catalogPath = process.env.CATALOG_PATH
+    ?? join(__dirname, '..', 'config', 'tools.json');
+  clearRegistry();
+  const catalogVersion = loadCatalog(catalogPath);
+  config.catalogVersion = catalogVersion;
+  console.log(`tool catalog loaded: ${catalogVersion.slice(0, 12)}… (${catalogPath})`);
 
   const pool = new Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
 

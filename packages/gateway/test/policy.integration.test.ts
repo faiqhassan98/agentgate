@@ -1,11 +1,15 @@
 import { Pool } from 'pg';
+import { join } from 'node:path';
 import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { registerTool, clearRegistry } from '../src/tools/registry';
+import { loadCatalog } from '../src/tools/catalog';
 import { ReasonCode } from '../src/errors/codes';
 import type { PolicyFn } from '../src/routes/actions';
+
+const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
 const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
 
@@ -42,28 +46,7 @@ beforeAll(async () => {
   await resetAndMigrate(pool);
 
   clearRegistry();
-  registerTool('write_tool', {
-    actionClass: 'write',
-    riskTier: 2,
-    schema: { type: 'object', properties: { v: { type: 'number' } }, additionalProperties: false },
-  });
-  registerTool('read_tool', {
-    actionClass: 'read',
-    riskTier: 1,
-    schema: { type: 'object', properties: { q: { type: 'string' } }, additionalProperties: false },
-  });
-  registerTool('destructive_tool', {
-    actionClass: 'destructive',
-    riskTier: 3,
-    schema: { type: 'object', properties: { target: { type: 'string' } }, additionalProperties: false },
-  });
-  registerTool('resource_check_tool', {
-    actionClass: 'write',
-    riskTier: 2,
-    schema: { type: 'object', properties: { repo: { type: 'string' } }, additionalProperties: false },
-    resourceField: 'repo',
-    resourceAllowlist: ['org/allowed'],
-  });
+  loadCatalog(FIXTURES_CATALOG);
 });
 
 afterAll(async () => {

@@ -1,11 +1,15 @@
 import { Pool } from 'pg';
+import { join } from 'node:path';
 import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { registerTool, clearRegistry } from '../src/tools/registry';
+import { clearRegistry } from '../src/tools/registry';
+import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
+
+const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
 // ---------------------------------------------------------------------------
 // Config + pool
@@ -53,36 +57,7 @@ beforeAll(async () => {
   await resetAndMigrate(pool);
 
   clearRegistry();
-  registerTool('test_read', {
-    actionClass: 'read', riskTier: 1,
-    schema: {
-      type: 'object', additionalProperties: false,
-      properties: { q: { type: 'number' }, t: { type: 'number' } },
-    },
-  });
-  registerTool('test_write', {
-    actionClass: 'write', riskTier: 2,
-    schema: {
-      type: 'object', additionalProperties: false,
-      properties: {
-        x:        { type: 'number' },
-        y:        { type: 'number' },
-        z:        { type: 'number' },
-        v:        { type: 'number' },
-        original: { type: 'boolean' },
-        tampered: { type: 'boolean' },
-        parallel: { type: 'boolean' },
-        data:     { type: 'string' },
-      },
-    },
-  });
-  registerTool('test_destructive', {
-    actionClass: 'destructive', riskTier: 3,
-    schema: {
-      type: 'object', additionalProperties: false,
-      properties: { d: { type: 'number' } },
-    },
-  });
+  loadCatalog(FIXTURES_CATALOG);
 });
 
 afterAll(async () => {

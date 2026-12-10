@@ -55,18 +55,20 @@ async function propose(
   try {
     await client.query('BEGIN');
 
+    const catalogVersion = config.catalogVersion ?? null;
+
     const { rows: inserted } = await client.query<{
       id: string; correlation_id: string; current_state: string;
       ttl_expires_at: Date; payload_hash: string;
     }>(
       `INSERT INTO action_runs
          (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, payload_encrypted, current_state, risk_tier, ttl_expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'proposed', $8, $9)
+          payload_hash, payload_encrypted, current_state, risk_tier, ttl_expires_at, catalog_version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'proposed', $8, $9, $10)
        ON CONFLICT (actor_id, idempotency_key) DO NOTHING
        RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
       [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
-       hash, encrypted, toolDef.riskTier, ttlExpiresAt],
+       hash, encrypted, toolDef.riskTier, ttlExpiresAt, catalogVersion],
     );
 
     if (inserted.length === 0) {
@@ -84,7 +86,12 @@ async function propose(
       toolName,
       payloadHash: hash,
       payloadRedacted: null,
-      metadata: { idempotency_key: idempotencyKey, action_class: toolDef.actionClass, risk_tier: toolDef.riskTier },
+      metadata: {
+        idempotency_key: idempotencyKey,
+        action_class: toolDef.actionClass,
+        risk_tier: toolDef.riskTier,
+        ...(catalogVersion !== null ? { catalog_version: catalogVersion } : {}),
+      },
     });
 
     // Policy evaluation (advisory lock taken here) + state transition.

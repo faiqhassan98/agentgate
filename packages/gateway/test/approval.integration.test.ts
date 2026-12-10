@@ -1,14 +1,18 @@
 import { Pool } from 'pg';
+import { join } from 'node:path';
 import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { registerTool, clearRegistry } from '../src/tools/registry';
+import { clearRegistry } from '../src/tools/registry';
+import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 import { encryptPayload, makeAad } from '../src/crypto/payload';
 import { hashCanonical } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
+
+const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
 // ---------------------------------------------------------------------------
 // Config + pool
@@ -90,14 +94,7 @@ beforeAll(async () => {
 
   await resetAndMigrate(pool);
   clearRegistry();
-  registerTool('test_write', {
-    actionClass: 'write', riskTier: 2,
-    schema: { type: 'object', additionalProperties: false, properties: { seeded: { type: 'boolean' } } },
-  });
-  registerTool('test_read', {
-    actionClass: 'read', riskTier: 1,
-    schema: { type: 'object', additionalProperties: false },
-  });
+  loadCatalog(FIXTURES_CATALOG);
 });
 
 afterAll(async () => { await pool.end(); });

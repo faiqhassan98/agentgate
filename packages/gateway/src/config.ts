@@ -11,6 +11,11 @@ export interface GatewayConfig {
   defaultTtlSeconds: number;
   /** Confidence threshold below which advisorySignalRule escalates. Default 0.8. */
   advisoryThreshold: number;
+  /**
+   * sha256 of the canonical validated catalog. Set by loadCatalog() at startup.
+   * Undefined when tools are registered manually (e.g. in tests).
+   */
+  catalogVersion?: string;
 }
 
 function hashToken(token: string): Buffer {

@@ -1,0 +1,101 @@
+{
+  "tools": [
+    {
+      "name": "test_read",
+      "actionClass": "read",
+      "riskTier": 1,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "q": { "type": "number" },
+          "t": { "type": "number" }
+        }
+      }
+    },
+    {
+      "name": "test_write",
+      "actionClass": "write",
+      "riskTier": 2,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "x":        { "type": "number" },
+          "y":        { "type": "number" },
+          "z":        { "type": "number" },
+          "v":        { "type": "number" },
+          "n":        { "type": "number" },
+          "i":        { "type": "number" },
+          "original": { "type": "boolean" },
+          "tampered": { "type": "boolean" },
+          "parallel": { "type": "boolean" },
+          "seeded":   { "type": "boolean" },
+          "data":     { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "test_destructive",
+      "actionClass": "destructive",
+      "riskTier": 3,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "d": { "type": "number" }
+        }
+      }
+    },
+    {
+      "name": "write_tool",
+      "actionClass": "write",
+      "riskTier": 2,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "v": { "type": "number" }
+        }
+      }
+    },
+    {
+      "name": "read_tool",
+      "actionClass": "read",
+      "riskTier": 1,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "q": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "destructive_tool",
+      "actionClass": "destructive",
+      "riskTier": 3,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "target": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "resource_check_tool",
+      "actionClass": "write",
+      "riskTier": 2,
+      "resourceField": "repo",
+      "resourceAllowlist": ["org/allowed"],
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

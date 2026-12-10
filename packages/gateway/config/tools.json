@@ -1,0 +1,52 @@
+{
+  "tools": [
+    {
+      "name": "get_issue",
+      "actionClass": "read",
+      "riskTier": 1,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner":  { "type": "string" },
+          "repo":   { "type": "string" },
+          "number": { "type": "integer" }
+        },
+        "required": ["owner", "repo", "number"]
+      }
+    },
+    {
+      "name": "create_pull_request",
+      "actionClass": "write",
+      "riskTier": 2,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": { "type": "string" },
+          "repo":  { "type": "string" },
+          "title": { "type": "string" },
+          "body":  { "type": "string" },
+          "head":  { "type": "string" },
+          "base":  { "type": "string" }
+        },
+        "required": ["owner", "repo", "title", "head", "base"]
+      }
+    },
+    {
+      "name": "close_issue",
+      "actionClass": "destructive",
+      "riskTier": 3,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner":  { "type": "string" },
+          "repo":   { "type": "string" },
+          "number": { "type": "integer" }
+        },
+        "required": ["owner", "repo", "number"]
+      }
+    }
+  ]
+}
