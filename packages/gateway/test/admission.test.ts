@@ -65,8 +65,8 @@ describe('preAuthAdmission', () => {
     expect(next).toHaveBeenCalledTimes(1);
   });
 
-  it('Content-Type: text/plain returns 415', () => {
-    const req = makeReq({ headers: { 'content-type': 'text/plain' } });
+  it('Content-Type: text/plain with a body returns 415', () => {
+    const req = makeReq({ headers: { 'content-type': 'text/plain', 'content-length': '5' } });
     const res = makeRes();
     mw(req, res as unknown as Response, next as NextFunction);
     expect(res._status).toBe(415);
@@ -87,12 +87,37 @@ describe('preAuthAdmission', () => {
     expect(next).toHaveBeenCalledTimes(1);
   });
 
-  it('missing Content-Type on POST returns 415', () => {
-    const req = makeReq({ headers: {} });
+  it('missing Content-Type WITH a body returns 415', () => {
+    const req = makeReq({ headers: { 'content-length': '10' } });
     const res = makeRes();
     mw(req, res as unknown as Response, next as NextFunction);
     expect(res._status).toBe(415);
     expect(next).not.toHaveBeenCalled();
+  });
+
+  it('bodyless POST (no Content-Length, no Transfer-Encoding) passes through', () => {
+    const req = makeReq({ headers: {} }); // no body signals
+    const res = makeRes();
+    mw(req, res as unknown as Response, next as NextFunction);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(res._status).toBe(0);
+  });
+
+  it('POST with Transfer-Encoding and no Content-Type returns 415', () => {
+    const req = makeReq({ headers: { 'transfer-encoding': 'chunked' } });
+    const res = makeRes();
+    mw(req, res as unknown as Response, next as NextFunction);
+    expect(res._status).toBe(415);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('POST /approval/:id/reject — no body, no Content-Type passes through', () => {
+    // Simulates reject endpoint: POST with no body signals
+    const req = makeReq({ method: 'POST', headers: {} });
+    const res = makeRes();
+    mw(req, res as unknown as Response, next as NextFunction);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(res._status).toBe(0);
   });
 });
 
