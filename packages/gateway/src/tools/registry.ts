@@ -158,18 +158,3 @@ export class ToolCatalog {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Module-level convenience shims — for use in tests only.
-// Production code receives an injected ToolCatalog via createApp/createActionService.
-// ---------------------------------------------------------------------------
-
-const _defaultCatalog = new ToolCatalog();
-
-/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
-export function registerTool(name: string, def: ToolDef): void { _defaultCatalog.register(name, def); }
-/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
-export function lookupTool(name: string): ToolDef | null { return _defaultCatalog.lookup(name); }
-/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
-export function getValidator(name: string): ValidateFunction | null { return _defaultCatalog.getValidator(name); }
-/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
-export function clearRegistry(): void { _defaultCatalog.clear(); }

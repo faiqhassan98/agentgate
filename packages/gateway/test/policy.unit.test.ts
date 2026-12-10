@@ -47,7 +47,7 @@ beforeAll(() => {
 });
 
 // ---------------------------------------------------------------------------
-// registerTool — schema additionalProperties: false enforcement
+// ToolCatalog.register — schema additionalProperties: false enforcement
 // ---------------------------------------------------------------------------
 describe('ToolCatalog — schema enforcement', () => {
   // Each test uses a fresh local catalog so names don't collide.
