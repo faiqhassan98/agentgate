@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import type { KeyRing } from '../config';
 import type { Clock } from '../clock';
 import { AuditEventInput, ChainedEvent, chainEvent } from './chain';
+import { assertJsonbSafe } from './jsonbSafe';
 
 /**
  * Acquires the chain-head FOR UPDATE lock once, computes all HMAC chain links in
@@ -20,6 +21,11 @@ export async function batchFlush(
   clock: Clock,
 ): Promise<ChainedEvent[]> {
   if (inputs.length === 0) return [];
+
+  for (const input of inputs) {
+    assertJsonbSafe(input.payloadRedacted);
+    assertJsonbSafe(input.metadata);
+  }
 
   const { rows } = await client.query<{ seq_no: string; event_hash: string }>(
     'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE',
@@ -41,12 +47,14 @@ export async function batchFlush(
   const ph = events
     .map((_, i) => {
       const o = i * 13;
-      return `($${o+1},$${o+2},$${o+3},$${o+4},$${o+5},$${o+6},$${o+7},$${o+8},$${o+9},$${o+10},$${o+11},$${o+12},$${o+13})`;
+      return `($${o+1},$${o+2},$${o+3},$${o+4},$${o+5},$${o+6},$${o+7}::jsonb,$${o+8}::jsonb,$${o+9},$${o+10},$${o+11},$${o+12},$${o+13})`;
     })
     .join(',');
   const vals = events.flatMap(ev => [
     ev.seqNo, ev.actionRunId, ev.eventType, ev.actorId, ev.toolName, ev.payloadHash,
-    ev.payloadRedacted ?? null, ev.metadata ?? null, ev.prevEventHash, ev.eventHash,
+    ev.payloadRedacted != null ? JSON.stringify(ev.payloadRedacted) : null,
+    ev.metadata != null ? JSON.stringify(ev.metadata) : null,
+    ev.prevEventHash, ev.eventHash,
     ev.hmacKeyId, ev.createdAt, ev.hashVersion,
   ]);
 

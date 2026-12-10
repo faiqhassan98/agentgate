@@ -13,7 +13,7 @@ export interface AuditEventInput {
   toolName: string;
   payloadHash: string;
   payloadRedacted?: unknown;
-  metadata?: Record<string, unknown>;
+  metadata?: unknown;
 }
 
 export interface ChainedEvent extends AuditEventInput {

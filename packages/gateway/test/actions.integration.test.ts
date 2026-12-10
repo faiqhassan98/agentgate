@@ -355,6 +355,45 @@ describe('POST /actions — validation', () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('PAYLOAD_INVALID');
   });
+
+  it('lone surrogate in payload value → 400 PAYLOAD_INVALID', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { data: '\uD800' } });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('PAYLOAD_INVALID');
+  });
+
+  it('lone surrogate in payload key → 400 PAYLOAD_INVALID', async () => {
+    const app = makeApp();
+    const body = { idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { ['\uD800']: 'v' } };
+    const res = await request(app).post('/actions').set(agentHeaders()).send(body);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('PAYLOAD_INVALID');
+  });
+
+  it('valid astral emoji (U+1F600) in payload value is NOT rejected', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { data: '😀' } });
+    expect(res.status).not.toBe(400);
+  });
+
+  it('payload nested 60000 deep → 400 PAYLOAD_INVALID, server remains healthy', async () => {
+    // Build the JSON string manually to avoid JSON.stringify's recursion limit.
+    // 60000-deep array: '[' x60000 + '"leaf"' + ']' x60000 ≈ 120 KB (< 300 KB body limit).
+    // The iterative containsInvalidString check handles this without stack overflow.
+    // canonicalize() then rejects it (depth > 20) → PAYLOAD_INVALID.
+    const ik = uniqueKey();
+    const brackets = '['.repeat(60000) + '"leaf"' + ']'.repeat(60000);
+    const jsonBody = `{"idempotency_key":${JSON.stringify(ik)},"tool_name":"test_write","payload":{"data":${brackets}}}`;
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders()).type('json').send(jsonBody);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('PAYLOAD_INVALID');
+    const health = await request(app).get('/health');
+    expect(health.status).toBe(200);
+  }, 15000);
 });
 
 // ---------------------------------------------------------------------------

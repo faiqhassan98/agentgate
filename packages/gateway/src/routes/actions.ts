@@ -33,7 +33,7 @@ export function actionsRouter(service: ActionService): express.Router {
         res.status(400).json({ error: 'MISSING_FIELD', field: 'payload' });
         return;
       }
-      if (containsNullByte(payload as Record<string, unknown>)) {
+      if (containsInvalidString(payload as Record<string, unknown>)) {
         res.status(400).json({ error: 'PAYLOAD_INVALID' });
         return;
       }
@@ -97,15 +97,15 @@ export function actionsRouter(service: ActionService): express.Router {
   return router;
 }
 
-function containsNullByte(obj: Record<string, unknown>): boolean {
+function containsInvalidString(obj: Record<string, unknown>): boolean {
   const stack: unknown[] = [obj];
   while (stack.length) {
     const node = stack.pop();
     if (typeof node === 'string') {
-      if (node.includes('\u0000')) return true;
+      if (node.includes('\u0000') || !node.isWellFormed()) return true;
     } else if (node !== null && typeof node === 'object') {
       for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        if (k.includes('\u0000')) return true;
+        if (k.includes('\u0000') || !k.isWellFormed()) return true;
         stack.push(v);
       }
     }

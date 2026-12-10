@@ -6,6 +6,8 @@ import { applyEvent } from '../src/state-machine/repository';
 import { ReasonCode } from '../src/errors/codes';
 import { makeKeyRing } from '../src/config';
 import { systemClock } from '../src/clock';
+import { JsonbUnsafeError } from '../src/audit/jsonbSafe';
+import * as fc from 'fast-check';
 
 const KEY = makeKeyRing('integration-key');
 const url = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/agentgate_test';
@@ -170,4 +172,148 @@ test('self-approval is refused by the machine and by the DB constraint', async (
 test('whole chain still verifies after all of the above', async () => {
   const c = await gw.connect();
   try { expect(verifyChain(await loadChain(c), KEY).valid).toBe(true); } finally { c.release(); }
+});
+
+// ---------------------------------------------------------------------------
+// assertJsonbSafe guard: batchFlush with unsafe metadata must throw without
+// touching the DB
+// ---------------------------------------------------------------------------
+
+test('batchFlush with lone-surrogate metadata throws JsonbUnsafeError, DB unchanged', async () => {
+  const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
+  const startSeq = Number(before.rows[0].seq_no);
+  const { rows: beforeEvents } = await gw.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
+  const beforeCount = Number(beforeEvents[0].cnt);
+
+  const c = await gw.connect();
+  try {
+    await c.query('BEGIN');
+    await expect(batchFlush(c, [{
+      actionRunId: '00000000-0000-0000-0000-000000000000',
+      eventType: 'proposed',
+      actorId: 'unsafe-actor',
+      toolName: 't',
+      payloadHash: 'a'.repeat(64),
+      metadata: { bad: '\uD800' },
+    }], KEY, systemClock)).rejects.toThrow(JsonbUnsafeError);
+    await c.query('ROLLBACK');
+  } finally { c.release(); }
+
+  const after = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
+  expect(Number(after.rows[0].seq_no)).toBe(startSeq);
+  const { rows: afterEvents } = await gw.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
+  expect(Number(afterEvents[0].cnt)).toBe(beforeCount);
+});
+
+// ---------------------------------------------------------------------------
+// Property test: arbitrary JSON-safe metadata round-trips through batchFlush
+// ---------------------------------------------------------------------------
+
+test('property: arbitrary JSON-safe metadata round-trips and verifyChain stays valid', async () => {
+  const s = fc.string({ unit: 'grapheme', maxLength: 12 })
+    .filter(x => x.isWellFormed() && !x.includes('\u0000'));
+  const metaArb = fc.anything({
+    key: s,
+    values: [s, fc.integer(), fc.double({ noNaN: true, noDefaultInfinity: true }), fc.boolean(), fc.constant(null)],
+    maxDepth: 4,
+    maxKeys: 6,
+  });
+
+  let nonAsciiCount = 0;
+
+  await fc.assert(
+    fc.asyncProperty(metaArb, async (metadata) => {
+      const str = JSON.stringify(metadata);
+      if (str != null && /[^\x00-\x7F]/.test(str)) nonAsciiCount++;
+
+      const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
+      const startSeq = Number(before.rows[0].seq_no);
+
+      const c = await gw.connect();
+      try {
+        await c.query('BEGIN');
+        await batchFlush(c, [{
+          actionRunId: '00000000-0000-0000-0000-000000000000',
+          eventType: 'proposed',
+          actorId: 'prop-meta',
+          toolName: 't',
+          payloadHash: 'a'.repeat(64),
+          metadata,
+        }], KEY, systemClock);
+        await c.query('COMMIT');
+      } finally { c.release(); }
+
+      const c2 = await gw.connect();
+      try {
+        const chain = await loadChain(c2);
+        const mine = chain.filter(e => e.seqNo > startSeq);
+        expect(mine).toHaveLength(1);
+        // null and undefined both stored as SQL NULL, both returned as undefined from loadChain
+        const normalizedInput = metadata ?? null;
+        const normalizedLoaded = mine[0].metadata ?? null;
+        expect(normalizedLoaded).toEqual(normalizedInput);
+        expect(verifyChain(chain, KEY)).toMatchObject({ valid: true });
+      } finally { c2.release(); }
+    }),
+    { numRuns: 50 },
+  );
+
+  expect(nonAsciiCount).toBeGreaterThan(0);
+}, 120000);
+
+// ---------------------------------------------------------------------------
+// Example-based round-trip tests for edge-case metadata/payloadRedacted values
+// ---------------------------------------------------------------------------
+
+describe('batchFlush: edge-case metadata/payloadRedacted round-trips', () => {
+  async function flush(meta: unknown, payloadRedacted?: unknown): Promise<void> {
+    const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
+    const startSeq = Number(before.rows[0].seq_no);
+
+    const c = await gw.connect();
+    try {
+      await c.query('BEGIN');
+      await batchFlush(c, [{
+        actionRunId: '00000000-0000-0000-0000-000000000000',
+        eventType: 'proposed',
+        actorId: 'example-actor',
+        toolName: 't',
+        payloadHash: 'a'.repeat(64),
+        metadata: meta,
+        payloadRedacted,
+      }], KEY, systemClock);
+      await c.query('COMMIT');
+    } finally { c.release(); }
+
+    const c2 = await gw.connect();
+    try {
+      const chain = await loadChain(c2);
+      const mine = chain.filter(e => e.seqNo > startSeq);
+      expect(mine).toHaveLength(1);
+      expect(verifyChain(chain, KEY)).toMatchObject({ valid: true });
+      return;
+    } finally { c2.release(); }
+  }
+
+  it('array-valued metadata and payloadRedacted round-trip', async () => {
+    await flush(['a', 1, true], [{ x: 1 }, 2]);
+  });
+
+  it('metadata null round-trips', async () => { await flush(null); });
+
+  it('metadata undefined round-trips', async () => { await flush(undefined); });
+
+  it('metadata with own __proto__ key round-trips', async () => {
+    // JSON.parse creates an own data property __proto__ — not a prototype mutation
+    const meta = JSON.parse('{"__proto__":{"a":1}}') as unknown;
+    await flush(meta);
+  });
+
+  it('metadata with number 1e21 round-trips', async () => { await flush({ n: 1e21 }); });
+  it('metadata with number 5e-324 round-trips', async () => { await flush({ n: 5e-324 }); });
+  it('metadata with 0.1+0.2 round-trips', async () => { await flush({ n: 0.1 + 0.2 }); });
+
+  it('metadata with emoji key round-trips', async () => {
+    await flush({ '😀': 'smile' });
+  });
 });
