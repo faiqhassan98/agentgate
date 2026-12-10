@@ -3,6 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import type { Pool } from 'pg';
 import type { GatewayConfig } from './config';
 import { authenticate } from './auth/middleware';
+import { isUnavailableError } from './db/pool';
 import { actionsRouter } from './routes/actions';
 import { approvalRouter } from './routes/approval';
 import { createActionService } from './services/ActionService';
@@ -37,8 +38,8 @@ export function createApp(config: GatewayConfig, pool: Pool, policy?: PolicyFn):
     if (err.type === 'entity.parse.failed') {
       res.status(400).json({ error: 'INVALID_JSON' }); return;
     }
-    // pg statement_timeout (57014) or lock_timeout (55P03), or pool connect timeout
-    if (err.code === '57014' || err.code === '55P03' || err.message === 'timeout expired') {
+    // pg statement_timeout (57014), lock_timeout (55P03), or pool connection timeout
+    if (isUnavailableError(err)) {
       res.status(503).json({ error: 'UNAVAILABLE' }); return;
     }
     if (typeof err.status === 'number' && err.status >= 400 && err.status < 500) {

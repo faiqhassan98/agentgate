@@ -3,6 +3,7 @@ import type { KeyRing } from '../config';
 import { ReasonCode } from '../errors/codes';
 import { appendAuditEvent } from '../audit/writer';
 import type { TxAudit } from '../audit/TxAudit';
+import { connectFromPool } from '../db/pool';
 import { Event, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
 
 interface Row {
@@ -84,7 +85,7 @@ export async function applyEventTx(
 export async function applyEvent(
   pool: Pool, runId: string, ev: Event, auditKey: KeyRing<string>,
 ): Promise<ApplyResult> {
-  const client = await pool.connect();
+  const client = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
     const result = await applyEventTx(client, runId, ev, auditKey);

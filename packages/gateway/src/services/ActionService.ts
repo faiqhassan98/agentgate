@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
+import { connectFromPool } from '../db/pool';
 import { canonicalize, hashCanonical } from '../audit/canonical';
 import { encryptPayload, makeAad } from '../crypto/payload';
 import { appendAuditEvent } from '../audit/writer';
@@ -51,7 +52,7 @@ async function propose(
   const correlationId = randomUUID();
   const ttlExpiresAt = new Date(now.getTime() + config.defaultTtlSeconds * 1000);
 
-  const client = await pool.connect();
+  const client = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
 
@@ -185,7 +186,7 @@ async function handleIdempotentConflict(
     }
 
     // Write mismatch audit in its own committed transaction (separate from the rolled-back one).
-    const auditClient = await pool.connect();
+    const auditClient = await connectFromPool(pool);
     try {
       await auditClient.query('BEGIN');
       await appendAuditEvent(auditClient, {
