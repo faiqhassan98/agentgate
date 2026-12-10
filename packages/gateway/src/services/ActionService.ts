@@ -202,9 +202,10 @@ async function handleIdempotentConflict(
 
   const ex = rows[0];
 
-  // Compare using the STORED catalog_version so a catalog change between proposal
-  // and retry does not turn an idempotent replay into a mismatch.
-  const hashForComparison = bindingHash(ex.tool_name, ex.catalog_version ?? null, payload);
+  // Use the INCOMING toolName but the STORED catalog_version:
+  //   - different tool_name or payload → mismatch (hashes differ)
+  //   - catalog changed between proposal and retry → idempotent (hashes match)
+  const hashForComparison = bindingHash(toolName, ex.catalog_version ?? null, payload);
   if (ex.payload_hash !== hashForComparison) {
     // Roll back the original transaction; client is now outside any transaction.
     await client.query('ROLLBACK');

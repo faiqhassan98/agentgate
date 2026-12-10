@@ -1,3 +1,4 @@
 { "compilerOptions": { "target": "ES2022", "lib": ["ES2024"], "module": "commonjs", "strict": true, "esModuleInterop": true,
-  "outDir": "dist", "rootDir": ".", "skipLibCheck": true, "types": ["jest","node"], "noUncheckedIndexedAccess": false },
+  "outDir": "dist", "rootDir": ".", "skipLibCheck": true, "types": ["jest","node"], "noUncheckedIndexedAccess": false,
+  "noUnusedParameters": true },
   "include": ["src", "test"] }

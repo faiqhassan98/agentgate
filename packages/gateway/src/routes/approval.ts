@@ -8,7 +8,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export function approvalRouter(service: ApprovalService): express.Router {
   const router = express.Router();
 
-  router.param('id', (req, res, next, id: string) => {
+  router.param('id', (_req, res, next, id: string) => {
     if (!UUID_RE.test(id)) {
       res.status(404).json({ error: 'NOT_FOUND' });
       return;

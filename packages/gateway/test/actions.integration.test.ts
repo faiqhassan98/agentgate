@@ -480,7 +480,7 @@ describe('TxAudit — concurrent proposals from different actors do not share ad
     const aBlocked = new Promise<void>(resolve => { releaseA = resolve; });
     let bStarted = false;
 
-    const appA_Policy: PolicyFn = async (params, client) => {
+    const appA_Policy: PolicyFn = async (_params, _client) => {
       // Wait until B has started (is past its INSERT) before proceeding.
       await new Promise<void>(resolve => {
         const check = () => { if (bStarted) { resolve(); } else { setTimeout(check, 10); } };
@@ -490,7 +490,7 @@ describe('TxAudit — concurrent proposals from different actors do not share ad
       return { event: { type: 'policy_allow' }, verdicts: [{ rule: 'test', outcome: 'allow' }] };
     };
 
-    const appB_Policy: PolicyFn = async (params, client) => {
+    const appB_Policy: PolicyFn = async (_params, _client) => {
       bStarted = true;
       return { event: { type: 'policy_allow' }, verdicts: [{ rule: 'test', outcome: 'allow' }] };
     };

@@ -584,6 +584,57 @@ describe('POST /actions — idempotent replay after catalog change', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Regression: different tool_name with same key and payload must be a mismatch
+// (fix for 55ab918 where ex.tool_name was used instead of incoming toolName)
+// ---------------------------------------------------------------------------
+describe('POST /actions — different tool_name with same key is always a mismatch', () => {
+  it('propose test_read with key K, then test_write with same key + same payload → 409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH', async () => {
+    const idemKey = uniqueKey();
+    const payload = { x: 1 };
+
+    // Propose with test_read
+    const r1 = await request(makeApp())
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: idemKey, tool_name: 'test_read', payload: { q: 1 } });
+    expect([200, 202]).toContain(r1.status);
+    const correlationId = r1.body.correlation_id as string;
+
+    // Retry with a DIFFERENT tool name but same key and same payload → must be 409
+    const r2 = await request(makeApp())
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: idemKey, tool_name: 'test_write', payload: { q: 1 } });
+    expect(r2.status).toBe(409);
+    expect(r2.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH);
+
+    // Exactly one idempotency_mismatch audit event was written for this run
+    const { rows: evtRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'idempotency_mismatch'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId],
+    );
+    expect(Number(evtRows[0].cnt)).toBe(1);
+
+    // No new action_runs row was created for the second (mismatched) attempt
+    const { rows: runRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2`,
+      [AGENT_ID, idemKey],
+    );
+    expect(Number(runRows[0].cnt)).toBe(1);
+
+    // Verify: same key + same tool + same payload (without catalog change) is still idempotent
+    const r3 = await request(makeApp())
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: idemKey, tool_name: 'test_read', payload: { q: 1 } });
+    expect(r3.status).toBe(200);
+    expect(r3.body.correlation_id).toBe(correlationId);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Item 4: getDetail integrity — tampered payload_hash
 // ---------------------------------------------------------------------------
 describe('GET /approval/:id/detail — payload_hash tamper detected', () => {
