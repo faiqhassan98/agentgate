@@ -24,8 +24,9 @@ invocation idempotent on its side.
 same `(actor_id, idempotency_key)` pair:
 
 - If the existing run is in a **terminal state** (`executed`, `failed`,
-  `blocked`, `rejected`, or `expired`), the gateway returns the stored outcome
-  immediately without touching the payload.
+  `blocked`, `rejected`, or `expired`) **and the payload hash matches**, the
+  gateway returns the stored outcome. A different payload hash always returns
+  409 first.
 - If the existing run is in-flight (non-terminal) and the **payload hash
   matches**, the gateway returns the current status (idempotent read).
 - If the payload hash **does not match**, the gateway records an
@@ -33,10 +34,10 @@ same `(actor_id, idempotency_key)` pair:
 
 **Mismatch cap (soft).** The mismatch cap (10 events per actor per 5 minutes)
 is a soft cap: the check is a COUNT query run before the write, so a burst of
-concurrent mismatches can overshoot by as many goroutines as there are
-concurrent requests. The cap is a DoS mitigation, not an exact guarantee.
-The in-transaction escalation and grind caps (enforced via `SELECT … FOR
-UPDATE` or CAS) remain exact.
+concurrent mismatches can overshoot by as many concurrent requests as arrive
+between the count and the write. The cap is a DoS mitigation, not an exact
+guarantee. The in-transaction escalation and grind caps are serialised by a
+per-actor `pg_advisory_xact_lock` and remain exact.
 
 **Stored payload only.** The payload encrypted at proposal time is the
 authoritative payload for execution. The executor must retrieve and decrypt
