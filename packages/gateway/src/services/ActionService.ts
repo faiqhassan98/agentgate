@@ -73,7 +73,8 @@ async function propose(
     );
 
     if (inserted.length === 0) {
-      return await handleIdempotentConflict(client, pool, config, actorId, idempotencyKey, hash);
+      // Reuse the same client — no second pool acquire while one client is held.
+      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, hash);
     }
 
     const run = inserted[0];
@@ -148,9 +149,17 @@ async function propose(
   }
 }
 
+/**
+ * Called when ON CONFLICT DO NOTHING produced no row — an existing run with the
+ * same (actor_id, idempotency_key) pair already exists.
+ *
+ * Uses the SAME `client` throughout: after ROLLBACK the connection returns to
+ * autocommit mode and we start a fresh BEGIN for the audit write.  This means
+ * we never hold a pooled client while trying to acquire a second one, which
+ * would deadlock a pool with max=1.
+ */
 async function handleIdempotentConflict(
   client: PoolClient,
-  pool: Pool,
   config: GatewayConfig,
   actorId: string,
   idempotencyKey: string,
@@ -173,9 +182,11 @@ async function handleIdempotentConflict(
   const ex = rows[0];
 
   if (ex.payload_hash !== incomingHash) {
+    // Roll back the original transaction; client is now outside any transaction.
     await client.query('ROLLBACK');
 
-    const { rows: capRows } = await pool.query<{ cnt: string }>(
+    // Cap check — reuse the same client (no active transaction needed).
+    const { rows: capRows } = await client.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
          AND created_at >= NOW() - INTERVAL '5 minutes'`,
@@ -185,11 +196,10 @@ async function handleIdempotentConflict(
       return { kind: 'idempotent_mismatch_capped' };
     }
 
-    // Write mismatch audit in its own committed transaction (separate from the rolled-back one).
-    const auditClient = await connectFromPool(pool);
+    // Write mismatch audit in a fresh transaction on the same client.
     try {
-      await auditClient.query('BEGIN');
-      await appendAuditEvent(auditClient, {
+      await client.query('BEGIN');
+      await appendAuditEvent(client, {
         actionRunId: ex.id,
         eventType: 'idempotency_mismatch',
         actorId,
@@ -200,12 +210,10 @@ async function handleIdempotentConflict(
           attempted_hash: incomingHash,
         },
       }, config.auditHmacKeys);
-      await auditClient.query('COMMIT');
+      await client.query('COMMIT');
     } catch (auditErr) {
       console.error('idempotency_mismatch audit write failed', (auditErr as Error).message);
-      try { await auditClient.query('ROLLBACK'); } catch { /* ignore */ }
-    } finally {
-      auditClient.release();
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     }
 
     return { kind: 'idempotent_mismatch' };

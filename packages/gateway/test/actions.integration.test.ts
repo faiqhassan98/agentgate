@@ -458,3 +458,43 @@ describe('POST /actions — idempotency mismatch cap', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// handleIdempotentConflict: no second client acquired while one is held
+// (runs after the cap test so its mismatch events don't corrupt that test)
+// ---------------------------------------------------------------------------
+describe('POST /actions — idempotency mismatch: single-client constraint', () => {
+  it('6 concurrent mismatching requests all complete without 503 on pool max=2', async () => {
+    // A pool with only 2 connections. If handleIdempotentConflict ever acquired a second
+    // client while already holding one, 2 concurrent mismatches would exhaust the pool
+    // and the 3rd would time out (503). With the fix (reuse same client), all 6 complete.
+    const tightPool = new Pool({
+      connectionString: DB_URL,
+      max: 2,
+      connectionTimeoutMillis: 2000,
+    });
+    const tightApp = createApp(config, tightPool);
+
+    const baseKey = uniqueKey();
+    // Create the initial run
+    await request(tightApp).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 0 } });
+
+    // 6 concurrent mismatching requests
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        request(tightApp).post('/actions').set(agentHeaders())
+          .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: i + 1 } }),
+      ),
+    );
+
+    // None should be 503 — the pool should never be exhausted
+    for (const r of results) {
+      expect(r.status).not.toBe(503);
+      // Each should be 409 mismatch or 429 mismatch-cap (cap may have been hit by prior tests)
+      expect([409, 429]).toContain(r.status);
+    }
+
+    await tightPool.end();
+  }, 15_000);
+});
