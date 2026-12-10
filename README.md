@@ -4,8 +4,7 @@ Runtime execution control for tool-using AI agents: deterministic policy gates,
 human approval bound to the exact payload, idempotent execution, and a
 tamper-evident audit trail.
 
-> Status: **Weekend 1 of 4**. Core state machine, schema and audit chain are done.
-> No HTTP API, policy rules or connectors yet.
+> Status: **Weekend 2 of 4**. HTTP API, policy engine, auth, encrypted payload storage, and audit chain are done.
 
 ## Quick start
 
@@ -60,6 +59,31 @@ node dist/server.js
 - A DB superuser can still drop the triggers. The HMAC key makes that rewrite *detectable*;
   exporting the chain head externally (Weekend 2) makes it *provable*.
 - Policy rules, auth, encrypted payload storage, redaction and connectors land in Weekends 2–3.
+
+## Limitations to understand before deploying
+
+### Single shared approver identity
+
+v0.1 ships one static approver identity (`APPROVER_ID` / `APPROVER_TOKEN`).
+Any approval or rejection is recorded as that single ID in the audit log —
+individual human approvers are indistinguishable. If you need per-human
+accountability, see ADR 009 for the planned `IdentityProvider` extension.
+
+**Consequence for UI builders:** the approver token is a bearer secret that
+grants approval power. Your UI must keep it on the server side and never
+expose it to the browser or end-user. Treat it like a database password.
+
+### Run behind TLS
+
+agentgate speaks plain HTTP. Tokens, payloads and approval decisions must
+travel over HTTPS. Run behind a TLS-terminating reverse proxy (nginx, Caddy,
+a load balancer) in any environment beyond localhost.
+
+### Single-node only
+
+There is no distributed lock or distributed rate-cap synchronisation. All
+replicas of agentgate must share one Postgres instance and one `agentgate_app`
+pool. Rate caps and escalation caps are enforced by that single database.
 
 ## Trade-offs
 
