@@ -1,5 +1,4 @@
 -- Indexes for common per-actor query patterns.
--- All indexes are partial WHERE possible to stay narrow.
 
 CREATE INDEX IF NOT EXISTS idx_audit_events_actor_type_created
   ON audit_events (actor_id, event_type, created_at);
