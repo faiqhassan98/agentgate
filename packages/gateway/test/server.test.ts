@@ -21,6 +21,7 @@ let mockQueryImpl: () => Promise<QueryResult>;
 jest.mock('pg', () => ({
   Pool: jest.fn().mockImplementation(() => ({
     query: jest.fn().mockImplementation(() => mockQueryImpl()),
+    on: jest.fn(),
   })),
 }));
 

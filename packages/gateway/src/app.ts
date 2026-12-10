@@ -24,7 +24,7 @@ export function createApp(config: GatewayConfig, pool: Pool, policy?: PolicyFn):
 
   // Final error middleware — must be registered last and have exactly 4 parameters.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  app.use((err: { type?: string; status?: number; message?: string }, _req: Request, res: Response, next: NextFunction) => {
+  app.use((err: { type?: string; status?: number; message?: string; code?: string }, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) { next(err); return; }
     if (err.type === 'entity.too.large') {
       res.status(413).json({ error: 'PAYLOAD_TOO_LARGE' });
@@ -32,6 +32,11 @@ export function createApp(config: GatewayConfig, pool: Pool, policy?: PolicyFn):
     }
     if (err.type === 'entity.parse.failed') {
       res.status(400).json({ error: 'INVALID_JSON' });
+      return;
+    }
+    // pg statement_timeout (57014) or lock_timeout (55P03), or pool connect timeout
+    if (err.code === '57014' || err.code === '55P03' || err.message === 'timeout expired') {
+      res.status(503).json({ error: 'UNAVAILABLE' });
       return;
     }
     if (typeof err.status === 'number' && err.status >= 400 && err.status < 500) {

@@ -3,7 +3,7 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { registerTool } from '../src/tools/registry';
+import { registerTool, clearRegistry } from '../src/tools/registry';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 import { encryptPayload, makeAad } from '../src/crypto/payload';
@@ -89,6 +89,7 @@ beforeAll(async () => {
   pool   = new Pool({ connectionString: DB_URL });
 
   await resetAndMigrate(pool);
+  clearRegistry();
   registerTool('test_write', {
     actionClass: 'write', riskTier: 2,
     schema: { type: 'object', additionalProperties: false, properties: { seeded: { type: 'boolean' } } },
@@ -369,5 +370,21 @@ describe('409 for STATE_CONFLICT and INVALID_TRANSITION', () => {
       .send({ payload_hash: hash });
     expect(res.status).toBe(409);
     expect(res.body.error).toBe(ReasonCode.INVALID_TRANSITION);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// payload_hash normalisation (uppercase → lowercase)
+// ---------------------------------------------------------------------------
+describe('POST /approval/:id/approve — payload_hash normalisation', () => {
+  it('uppercase correct hash is accepted and results in 200 approved', async () => {
+    const { correlationId, hash } = await seedPendingRun({});
+    const upperHash = hash.toUpperCase();
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ payload_hash: upperHash });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('approved');
   });
 });

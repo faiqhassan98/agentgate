@@ -5,7 +5,14 @@ import { createApp } from './app';
 export async function main(): Promise<void> {
   const config = loadConfig();
 
-  const pool = new Pool({ connectionString: config.databaseUrl });
+  const pool = new Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
+
+  pool.on('error', err => console.error('pg pool error', err.message));
+
+  pool.on('connect', client => {
+    client.query("SET statement_timeout = '5s'; SET lock_timeout = '3s'")
+      .catch(err => console.error('pg pool connect SET failed', (err as Error).message));
+  });
 
   let rolsuper: boolean;
   try {

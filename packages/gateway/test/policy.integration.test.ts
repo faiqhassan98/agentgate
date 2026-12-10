@@ -3,7 +3,7 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { registerTool } from '../src/tools/registry';
+import { registerTool, clearRegistry } from '../src/tools/registry';
 import { ReasonCode } from '../src/errors/codes';
 import type { PolicyFn } from '../src/routes/actions';
 
@@ -41,6 +41,7 @@ beforeAll(async () => {
 
   await resetAndMigrate(pool);
 
+  clearRegistry();
   registerTool('write_tool', {
     actionClass: 'write',
     riskTier: 2,

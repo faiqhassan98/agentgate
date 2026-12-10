@@ -126,7 +126,8 @@ export function approvalRouter(pool: Pool, config: GatewayConfig): express.Route
         res.status(400).json({ error: 'MISSING_FIELD', field: 'payload_hash' });
         return;
       }
-      if (!/^[0-9a-fA-F]{64}$/.test(payloadHash)) {
+      const normalizedHash = payloadHash.toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(normalizedHash)) {
         res.status(400).json({ error: 'INVALID_FIELD', field: 'payload_hash', detail: 'must be 64 hex chars' });
         return;
       }
@@ -137,7 +138,7 @@ export function approvalRouter(pool: Pool, config: GatewayConfig): express.Route
       const result = await applyEvent(pool, run.id, {
         type: 'approve',
         approverId: req.identity.actorId,
-        payloadHash,
+        payloadHash: normalizedHash,
         now: new Date(),
       }, config.auditHmacKey);
 

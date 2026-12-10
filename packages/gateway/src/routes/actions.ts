@@ -45,6 +45,10 @@ export function actionsRouter(
         res.status(400).json({ error: 'MISSING_FIELD', field: 'payload' });
         return;
       }
+      if (containsNullByte(payload as Record<string, unknown>)) {
+        res.status(400).json({ error: 'PAYLOAD_INVALID' });
+        return;
+      }
 
       // Validate advisory_signal if present: must be {confidence: finite number in [0,1]}
       let advisorySignal: { confidence: number } | undefined;
@@ -185,6 +189,22 @@ export function actionsRouter(
   return router;
 }
 
+function containsNullByte(obj: Record<string, unknown>): boolean {
+  const stack: unknown[] = [obj];
+  while (stack.length) {
+    const node = stack.pop();
+    if (typeof node === 'string') {
+      if (node.includes('\u0000')) return true;
+    } else if (node !== null && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (k.includes('\u0000')) return true;
+        stack.push(v);
+      }
+    }
+  }
+  return false;
+}
+
 async function handleIdempotentConflict(
   client: PoolClient,
   pool: Pool,
@@ -213,6 +233,18 @@ async function handleIdempotentConflict(
 
   if (ex.payload_hash !== incomingHash) {
     await client.query('ROLLBACK');
+
+    // Cap: if actor has ≥10 idempotency_mismatch events in 5 minutes, return 429 silently.
+    const { rows: capRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
+         AND created_at >= NOW() - INTERVAL '5 minutes'`,
+      [actorId],
+    );
+    if (Number(capRows[0].cnt) >= 10) {
+      res.status(429).json({ error: ReasonCode.IDEMPOTENCY_MISMATCH_CAP });
+      return;
+    }
 
     // Write mismatch audit in a fresh, committed transaction (§5 — idempotency mismatch)
     const auditClient = await pool.connect();

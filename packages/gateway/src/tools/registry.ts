@@ -118,10 +118,21 @@ function enforceAdditionalPropertiesFalse(
   }
 }
 
-/** Registers (or overwrites) a tool definition and compiles its schema once.
+function deepFreeze<T>(val: T): T {
+  if (val === null || typeof val !== 'object') return val;
+  Object.freeze(val);
+  for (const v of Object.values(val as object)) deepFreeze(v);
+  return val;
+}
+
+/** Registers a tool definition and compiles its schema once.
+ *  Throws if a tool with the same name is already registered.
  *  Throws if the top-level schema is not type:'object' with additionalProperties:false,
  *  or if any nested object node also lacks additionalProperties:false. */
 export function registerTool(name: string, def: ToolDef): void {
+  if (REGISTRY.has(name)) {
+    throw new Error(`tool('${name}') is already registered — duplicate registration is not allowed`);
+  }
   if (
     typeof def.schema !== 'object' ||
     def.schema === null ||
@@ -134,6 +145,12 @@ export function registerTool(name: string, def: ToolDef): void {
     );
   }
   enforceAdditionalPropertiesFalse(def.schema, `tool('${name}').schema`, new WeakSet());
-  const validate = ajv.compile(def.schema);
-  REGISTRY.set(name, { def, validate });
+  const frozen = deepFreeze(structuredClone(def));
+  const validate = ajv.compile(frozen.schema);
+  REGISTRY.set(name, { def: frozen, validate });
+}
+
+/** Clears all registered tools. For use in tests only. */
+export function clearRegistry(): void {
+  REGISTRY.clear();
 }

@@ -5,7 +5,7 @@ import { parameterSchemaRule } from '../src/policy/rules/parameterSchema';
 import { resourceAllowlistRule } from '../src/policy/rules/resourceAllowlist';
 import { piiFieldCheckRule } from '../src/policy/rules/piiFieldCheck';
 import { advisorySignalRule } from '../src/policy/rules/advisorySignal';
-import { registerTool } from '../src/tools/registry';
+import { registerTool, clearRegistry } from '../src/tools/registry';
 import { ReasonCode } from '../src/errors/codes';
 import type { PolicyVerdict } from '../src/policy/types';
 
@@ -13,6 +13,7 @@ import type { PolicyVerdict } from '../src/policy/types';
 // Tool registration for schema tests
 // ---------------------------------------------------------------------------
 beforeAll(() => {
+  clearRegistry();
   registerTool('schema_test_strict', {
     actionClass: 'write',
     riskTier: 2,
@@ -460,5 +461,46 @@ describe('combineVerdicts — property tests', () => {
         return combineVerdicts(verdicts).type === 'policy_block';
       },
     ));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// registerTool — duplicate name + immutability
+// ---------------------------------------------------------------------------
+describe('registerTool — duplicate and immutability', () => {
+  const UNIQUE = '_immut_test_tool';
+
+  beforeAll(() => {
+    clearRegistry();
+    registerTool(UNIQUE, {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, properties: { x: { type: 'number' } } },
+      resourceAllowlist: ['a', 'b'],
+    });
+  });
+
+  afterAll(() => { clearRegistry(); });
+
+  it('duplicate registration throws', () => {
+    expect(() => registerTool(UNIQUE, {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false },
+    })).toThrow(/already registered/);
+  });
+
+  it('mutating original allowlist after registration has no effect on stored definition', () => {
+    const original: string[] = ['a', 'b'];
+    clearRegistry();
+    registerTool('_immut_allowlist', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false },
+      resourceAllowlist: original,
+    });
+    original.push('injected');
+    // The stored definition must not reflect the mutation
+    const { lookupTool } = require('../src/tools/registry');
+    const stored = lookupTool('_immut_allowlist');
+    expect(stored?.resourceAllowlist).not.toContain('injected');
+    clearRegistry();
   });
 });

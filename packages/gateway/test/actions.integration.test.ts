@@ -3,7 +3,7 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { registerTool } from '../src/tools/registry';
+import { registerTool, clearRegistry } from '../src/tools/registry';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 
@@ -52,6 +52,7 @@ beforeAll(async () => {
   // Apply migrations in order
   await resetAndMigrate(pool);
 
+  clearRegistry();
   registerTool('test_read', {
     actionClass: 'read', riskTier: 1,
     schema: {
@@ -347,5 +348,48 @@ describe('POST /actions — validation', () => {
     const res = await request(app).post('/actions').set(approverHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: {} });
     expect(res.status).toBe(403);
+  });
+
+  it('payload with null byte in string value → 400 PAYLOAD_INVALID', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { data: 'bad\u0000val' } });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('PAYLOAD_INVALID');
+  });
+
+  it('payload with null byte in key → 400 PAYLOAD_INVALID', async () => {
+    const app = makeApp();
+    const body = { idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { ['bad\u0000key']: 1 } };
+    const res = await request(app).post('/actions').set(agentHeaders()).send(body);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('PAYLOAD_INVALID');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Idempotency-mismatch cap
+// ---------------------------------------------------------------------------
+describe('POST /actions — idempotency mismatch cap', () => {
+  it('after 10 mismatches in 5 min, subsequent mismatch returns 429 IDEMPOTENCY_MISMATCH_CAP', async () => {
+    const app = makeApp();
+    const baseKey = uniqueKey();
+    // Create a stable run with payload { x: 1 }
+    await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 1 } });
+
+    // Send 10 mismatching requests (different payload) to build up the audit count
+    for (let i = 2; i <= 11; i++) {
+      const r = await request(app).post('/actions').set(agentHeaders())
+        .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: i } });
+      if (i <= 10) {
+        expect(r.status).toBe(409);
+        expect(r.body.error).toBe(ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH);
+      } else {
+        // 11th mismatch: should be capped
+        expect(r.status).toBe(429);
+        expect(r.body.error).toBe(ReasonCode.IDEMPOTENCY_MISMATCH_CAP);
+      }
+    }
   });
 });

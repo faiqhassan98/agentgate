@@ -60,3 +60,10 @@ node dist/server.js
 - A DB superuser can still drop the triggers. The HMAC key makes that rewrite *detectable*;
   exporting the chain head externally (Weekend 2) makes it *provable*.
 - Policy rules, auth, encrypted payload storage, redaction and connectors land in Weekends 2–3.
+
+## Trade-offs
+
+| Trade-off | Decision in v0.1 | Rationale |
+|---|---|---|
+| `POST /actions` throughput | Serialised on the audit chain head per actor | `SELECT FOR UPDATE` on `audit_chain_head` guarantees a gap-free, tamper-evident `seq_no`. Throughput scales per-actor; a future version can shard by actor. |
+| Database names | Dev: `agentgate`, integration tests: `agentgate_test` | Integration tests `DROP` and recreate the `public` schema; they must never point at the dev database. Set `DATABASE_URL` / `DATABASE_ADMIN_URL` accordingly. |
