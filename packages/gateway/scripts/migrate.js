@@ -62,6 +62,20 @@ async function main() {
       .filter(f => f.endsWith('.sql'))
       .sort();
 
+    // Backfill checksums for applied migrations that predate checksum tracking
+    for (const file of files) {
+      if (!applied.has(file)) continue;
+      if (applied.get(file) != null) continue; // already has a checksum
+      const sql      = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
+      const checksum = sha256(sql);
+      await lockClient.query(
+        'UPDATE schema_migrations SET checksum = $1 WHERE filename = $2',
+        [checksum, file],
+      );
+      applied.set(file, checksum);
+      console.log(`  backfill checksum ${file}`);
+    }
+
     // Fail fast if any already-applied migration has changed on disk
     for (const file of files) {
       if (!applied.has(file)) continue;
