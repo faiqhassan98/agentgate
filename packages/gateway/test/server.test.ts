@@ -1,6 +1,7 @@
 /**
  * Tests that server.ts main() performs the superuser check BEFORE calling
  * app.listen — so a superuser connection never accepts requests.
+ * Also verifies the headersTimeout < requestTimeout invariant.
  */
 import type { Pool, QueryResult } from 'pg';
 
@@ -54,7 +55,17 @@ jest.mock('node:http', () => ({
 
 // main() is importable without side effects because server.ts guards its
 // auto-invocation with `require.main === module`.
-import { main } from '../src/server';
+import { main, SERVER_TIMEOUTS } from '../src/server';
+
+describe('SERVER_TIMEOUTS constants', () => {
+  it('headersTimeout is less than requestTimeout (prevents 431 masking request errors)', () => {
+    expect(SERVER_TIMEOUTS.headersTimeout).toBeLessThan(SERVER_TIMEOUTS.requestTimeout);
+  });
+
+  it('keepAliveTimeout is greater than requestTimeout (keeps idle connections alive longer)', () => {
+    expect(SERVER_TIMEOUTS.keepAliveTimeout).toBeGreaterThan(SERVER_TIMEOUTS.requestTimeout);
+  });
+});
 
 describe('server main() — superuser guard', () => {
   let exitSpy: jest.SpyInstance;

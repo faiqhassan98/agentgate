@@ -5,6 +5,13 @@ import { loadConfig } from './config';
 import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
 
+/** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
+export const SERVER_TIMEOUTS = {
+  requestTimeout:  30_000,
+  headersTimeout:  20_000,
+  keepAliveTimeout: 65_000,
+} as const;
+
 export async function main(): Promise<void> {
   const config = loadConfig();
 
@@ -61,9 +68,9 @@ export async function main(): Promise<void> {
   const host = process.env.HOST ?? '127.0.0.1';
 
   const server = createServer(app);
-  server.requestTimeout  = 30_000;
-  server.headersTimeout  = 31_000;
-  server.keepAliveTimeout = 65_000;
+  server.requestTimeout   = SERVER_TIMEOUTS.requestTimeout;
+  server.headersTimeout   = SERVER_TIMEOUTS.headersTimeout;
+  server.keepAliveTimeout = SERVER_TIMEOUTS.keepAliveTimeout;
 
   server.listen(port, host, () => {
     console.log(`agentgate listening on ${host}:${port}`);

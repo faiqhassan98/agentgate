@@ -74,6 +74,13 @@ accountability, see ADR 009 for the planned `IdentityProvider` extension.
 grants approval power. Your UI must keep it on the server side and never
 expose it to the browser or end-user. Treat it like a database password.
 
+### Server binding (HOST and PORT)
+
+The server binds to `HOST` (default `127.0.0.1`) and `PORT` (default `3000`).
+The loopback default means the port is not exposed on the network — appropriate
+for local development. In Docker or any environment where you need external
+access, set `HOST=0.0.0.0` (or a specific interface address) in your `.env`.
+
 ### Run behind TLS
 
 agentgate speaks plain HTTP. Tokens, payloads and approval decisions must
