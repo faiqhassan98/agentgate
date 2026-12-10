@@ -278,9 +278,10 @@ test('property: arbitrary JSON-safe metadata round-trips and verifyChain stays v
         const chain = await loadChain(c2);
         const mine = chain.filter(e => e.seqNo > startSeq);
         expect(mine).toHaveLength(1);
-        // null and undefined both stored as SQL NULL, both returned as undefined from loadChain
-        const normalizedInput = metadata ?? null;
-        const normalizedLoaded = mine[0].metadata ?? null;
+        // Compare via JSON round-trip: normalises -0 → 0 and undefined → null,
+        // matching what Postgres JSONB stores and pg returns.
+        const normalizedInput = JSON.parse(JSON.stringify(metadata ?? null));
+        const normalizedLoaded = JSON.parse(JSON.stringify(mine[0].metadata ?? null));
         expect(normalizedLoaded).toEqual(normalizedInput);
         expect(verifyChain(chain, KEY)).toMatchObject({ valid: true });
       } finally { c2.release(); }
