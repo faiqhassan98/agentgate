@@ -10,6 +10,8 @@ import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 import { encryptPayload, makeAad } from '../src/crypto/payload';
 import { bindingHash } from '../src/audit/canonical';
+import { createApprovalService } from '../src/services/ApprovalService';
+import type { Clock } from '../src/clock';
 import { randomUUID } from 'node:crypto';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -475,4 +477,57 @@ describe('GET /approval/:id/detail — integrity checks', () => {
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     expect([409, 500]).toContain(res.status);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Clock regression: approve service stamps audit timestamp AFTER the
+// audit_chain_head FOR UPDATE lock, not before.
+//
+// Design: connection A holds the chain-head lock for ~200ms. Connection B
+// (via the approve service) must block at the FOR UPDATE inside batchFlush.
+// The spy clock records Date.now() when now() is called; that call must
+// happen >= the moment A releases the lock.
+//
+// If repository.ts or the service ever read the clock before that lock is
+// acquired, the spy would fire early and the assertion would fail.
+// ---------------------------------------------------------------------------
+describe('ApprovalService.approve — audit timestamp taken after chain-head lock', () => {
+  it('spy clock records call time >= lock release time', async () => {
+    // Seed a valid pending run that will pass integrity and catalog checks.
+    const { correlationId, hash } = await seedPendingRun({});
+
+    // Connection A: grab the chain-head FOR UPDATE and hold it.
+    const cA = await pool.connect();
+    await cA.query('BEGIN');
+    await cA.query('SELECT seq_no FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+
+    // Set up spy clock.
+    let spyCalledAt: number | undefined;
+    const spyClock: Clock = {
+      now: () => {
+        spyCalledAt = Date.now();
+        return new Date(spyCalledAt);
+      },
+    };
+
+    // Connection B: run the full approve service path; it will block on the
+    // chain-head lock inside batchFlush.
+    const service = createApprovalService(pool, config, spyClock);
+    const approvePromise = service.approve({
+      approverId: APPROVER_ID,
+      correlationId,
+      bindingHash: hash,
+    });
+
+    // Hold the lock for 200ms, then release and record the moment.
+    await new Promise<void>(resolve => setTimeout(resolve, 200));
+    const releaseTime = Date.now();
+    await cA.query('ROLLBACK');
+    cA.release();
+
+    const result = await approvePromise;
+    expect(result.kind).toBe('approved');
+    expect(spyCalledAt).toBeDefined();
+    expect(spyCalledAt!).toBeGreaterThanOrEqual(releaseTime);
+  }, 10000);
 });
