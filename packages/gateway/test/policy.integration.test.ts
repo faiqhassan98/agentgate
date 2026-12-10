@@ -77,7 +77,7 @@ describe('circuitBreakerRule (integration)', () => {
     );
     catalog.register('cb_test_tool', {
       actionClass: 'read', riskTier: 1,
-      schema: { type: 'object', additionalProperties: false },
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
     });
     const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
@@ -96,7 +96,7 @@ describe('circuitBreakerRule (integration)', () => {
     );
     catalog.register('cb_future_tool', {
       actionClass: 'read', riskTier: 1,
-      schema: { type: 'object', additionalProperties: false },
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
     });
     const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
@@ -114,7 +114,7 @@ describe('circuitBreakerRule (integration)', () => {
     );
     catalog.register('cb_past_tool', {
       actionClass: 'read', riskTier: 1,
-      schema: { type: 'object', additionalProperties: false },
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
     });
     const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
@@ -129,7 +129,7 @@ describe('circuitBreakerRule (integration)', () => {
     );
     catalog.register('cb_ok_tool', {
       actionClass: 'read', riskTier: 1,
-      schema: { type: 'object', additionalProperties: false },
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
     });
     const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
@@ -184,7 +184,7 @@ describe('rateCapRule (integration)', () => {
   it('over write cap (20/min) → escalate ESCALATED_RATE_CAP', async () => {
     catalog.register('rate_write_tool', {
       actionClass: 'write', riskTier: 2,
-      schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false },
+      schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false, maxProperties: 1 },
     });
     const now = new Date();
     const windowStart = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
@@ -229,7 +229,7 @@ describe('escalationCapRule — concurrent requests', () => {
 
     catalog.register('esc_write', {
       actionClass: 'write', riskTier: 2,
-      schema: { type: 'object', properties: { i: { type: 'number' } }, additionalProperties: false },
+      schema: { type: 'object', properties: { i: { type: 'number' } }, additionalProperties: false, maxProperties: 1 },
     });
 
     const app = createApp(capConfig, pool, catalog);

@@ -24,25 +24,26 @@ beforeAll(() => {
       properties: { x: { type: 'number' } },
       required: ['x'],
       additionalProperties: false,
+      maxProperties: 1,
     },
   });
   catalog.register('resource_test', {
     actionClass: 'write',
     riskTier: 2,
-    schema: { type: 'object', properties: { repo: { type: 'string' } }, additionalProperties: false },
+    schema: { type: 'object', properties: { repo: { type: 'string', maxLength: 100 } }, additionalProperties: false, maxProperties: 1 },
     resourceField: 'repo',
     resourceAllowlist: ['org/allowed-repo'],
   });
   catalog.register('pii_allowed_tool', {
     actionClass: 'read',
     riskTier: 1,
-    schema: { type: 'object', additionalProperties: false },
+    schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
     piiAllowed: true,
   });
   catalog.register('no_pii_tool', {
     actionClass: 'read',
     riskTier: 1,
-    schema: { type: 'object', additionalProperties: false },
+    schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
   });
 });
 
@@ -87,6 +88,7 @@ describe('ToolCatalog — schema enforcement', () => {
       schema: {
         type: 'object',
         additionalProperties: false,
+        maxProperties: 1,
         properties: {
           inner: { type: 'object', properties: { y: { type: 'number' } } },
         },
@@ -100,10 +102,12 @@ describe('ToolCatalog — schema enforcement', () => {
       schema: {
         type: 'object',
         additionalProperties: false,
+        maxProperties: 1,
         properties: {
           list: {
             type: 'array',
-            items: { type: 'object', properties: { z: { type: 'string' } } },
+            maxItems: 10,
+            items: { type: 'object', properties: { z: { type: 'string', maxLength: 10 } } },
           },
         },
       },
@@ -116,6 +120,7 @@ describe('ToolCatalog — schema enforcement', () => {
       schema: {
         type: 'object',
         additionalProperties: false,
+        maxProperties: 0,
         $defs: {
           addr: { type: 'object', properties: { street: { type: 'string' } } },
         },
@@ -123,21 +128,61 @@ describe('ToolCatalog — schema enforcement', () => {
     })).toThrow(/additionalProperties: false/);
   });
 
-  it('fully strict schema (all object nodes have additionalProperties: false) → registers ok', () => {
+  it('fully strict schema (all object nodes have additionalProperties: false and maxProperties) → registers ok', () => {
     expect(() => freshCatalog().register('_good_strict', {
       actionClass: 'read', riskTier: 1,
       schema: {
         type: 'object',
         additionalProperties: false,
+        maxProperties: 1,
         properties: {
           inner: {
             type: 'object',
             additionalProperties: false,
+            maxProperties: 1,
             properties: { n: { type: 'number' } },
           },
         },
       },
     })).not.toThrow();
+  });
+
+  // Bounds rejection tests
+  it('string without maxLength → throws', () => {
+    expect(() => freshCatalog().register('_bad_string_no_max', {
+      actionClass: 'read', riskTier: 1,
+      schema: {
+        type: 'object', additionalProperties: false, maxProperties: 1,
+        properties: { name: { type: 'string' } },
+      },
+    })).toThrow(/maxLength/);
+  });
+
+  it('array without maxItems → throws', () => {
+    expect(() => freshCatalog().register('_bad_array_no_max', {
+      actionClass: 'read', riskTier: 1,
+      schema: {
+        type: 'object', additionalProperties: false, maxProperties: 1,
+        properties: { tags: { type: 'array', items: { type: 'number' } } },
+      },
+    })).toThrow(/maxItems/);
+  });
+
+  it('object without maxProperties → throws', () => {
+    expect(() => freshCatalog().register('_bad_object_no_maxprops', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, properties: { x: { type: 'number' } } },
+    })).toThrow(/maxProperties/);
+  });
+
+  it('pattern without maxLength → throws', () => {
+    expect(() => freshCatalog().register('_bad_pattern_no_max', {
+      actionClass: 'read', riskTier: 1,
+      schema: {
+        type: 'object', additionalProperties: false, maxProperties: 1,
+        properties: { code: { type: 'string', pattern: '^[A-Z]{3}$' } },
+      },
+    })).toThrow(/maxLength/);
   });
 });
 
@@ -529,7 +574,7 @@ describe('ToolCatalog — duplicate and immutability', () => {
     immutCatalog = new ToolCatalog();
     immutCatalog.register(UNIQUE, {
       actionClass: 'read', riskTier: 1,
-      schema: { type: 'object', additionalProperties: false, properties: { x: { type: 'number' } } },
+      schema: { type: 'object', additionalProperties: false, maxProperties: 1, properties: { x: { type: 'number' } } },
       resourceAllowlist: ['a', 'b'],
     });
   });
@@ -539,7 +584,7 @@ describe('ToolCatalog — duplicate and immutability', () => {
   it('duplicate registration throws', () => {
     expect(() => immutCatalog.register(UNIQUE, {
       actionClass: 'read', riskTier: 1,
-      schema: { type: 'object', additionalProperties: false },
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
     })).toThrow(/already registered/);
   });
 
@@ -548,7 +593,7 @@ describe('ToolCatalog — duplicate and immutability', () => {
     const localCatalog = new ToolCatalog();
     localCatalog.register('_immut_allowlist', {
       actionClass: 'read', riskTier: 1,
-      schema: { type: 'object', additionalProperties: false },
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
       resourceAllowlist: original,
     });
     original.push('injected');

@@ -7,6 +7,7 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 2,
         "properties": {
           "q": { "type": "number" },
           "t": { "type": "number" }
@@ -20,6 +21,7 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 11,
         "properties": {
           "x":        { "type": "number" },
           "y":        { "type": "number" },
@@ -31,7 +33,7 @@
           "tampered": { "type": "boolean" },
           "parallel": { "type": "boolean" },
           "seeded":   { "type": "boolean" },
-          "data":     { "type": "string" }
+          "data":     { "type": "string", "maxLength": 256 }
         }
       }
     },
@@ -42,6 +44,7 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 1,
         "properties": {
           "d": { "type": "number" }
         }
@@ -54,6 +57,7 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 1,
         "properties": {
           "v": { "type": "number" }
         }
@@ -66,8 +70,9 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 1,
         "properties": {
-          "q": { "type": "string" }
+          "q": { "type": "string", "maxLength": 256 }
         }
       }
     },
@@ -78,8 +83,9 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 1,
         "properties": {
-          "target": { "type": "string" }
+          "target": { "type": "string", "maxLength": 256 }
         }
       }
     },
@@ -92,8 +98,9 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 1,
         "properties": {
-          "repo": { "type": "string" }
+          "repo": { "type": "string", "maxLength": 100 }
         }
       }
     }

@@ -100,6 +100,84 @@ function enforceAdditionalPropertiesFalse(
   }
 }
 
+/**
+ * Walks a JSON Schema recursively and throws if any node is missing required
+ * size bounds:
+ *   - type:'string'  without maxLength
+ *   - type:'array'   without maxItems
+ *   - object node    without maxProperties
+ *   - 'pattern' key  without maxLength on the same node
+ *
+ * This prevents unbounded payloads and ReDoS-class attacks against schemas
+ * that use 'pattern'.
+ */
+function enforceBounds(
+  schema: Record<string, unknown>,
+  path: string,
+  seen: WeakSet<object>,
+): void {
+  if (seen.has(schema)) return;
+  seen.add(schema);
+
+  if (schema.type === 'string' && schema.maxLength === undefined) {
+    throw new Error(`Schema node at '${path}' has type 'string' but is missing maxLength`);
+  }
+  if (schema.pattern !== undefined && schema.maxLength === undefined) {
+    throw new Error(`Schema node at '${path}' has 'pattern' but is missing maxLength`);
+  }
+  if (schema.type === 'array' && schema.maxItems === undefined) {
+    throw new Error(`Schema node at '${path}' has type 'array' but is missing maxItems`);
+  }
+  const isObjectNode = schema.type === 'object' || 'properties' in schema;
+  if (isObjectNode && schema.maxProperties === undefined) {
+    throw new Error(`Schema node at '${path}' is an object schema but is missing maxProperties`);
+  }
+
+  if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
+    for (const [k, v] of Object.entries(schema.properties as Record<string, unknown>)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        enforceBounds(v as Record<string, unknown>, `${path}.properties.${k}`, seen);
+      }
+    }
+  }
+
+  if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+    enforceBounds(schema.items as Record<string, unknown>, `${path}.items`, seen);
+  }
+
+  if (Array.isArray(schema.prefixItems)) {
+    for (let i = 0; i < (schema.prefixItems as unknown[]).length; i++) {
+      const sub = (schema.prefixItems as unknown[])[i];
+      if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+        enforceBounds(sub as Record<string, unknown>, `${path}.prefixItems[${i}]`, seen);
+      }
+    }
+  }
+
+  for (const keyword of ['allOf', 'anyOf', 'oneOf'] as const) {
+    if (Array.isArray(schema[keyword])) {
+      const arr = schema[keyword] as unknown[];
+      for (let i = 0; i < arr.length; i++) {
+        const sub = arr[i];
+        if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+          enforceBounds(sub as Record<string, unknown>, `${path}.${keyword}[${i}]`, seen);
+        }
+      }
+    }
+  }
+
+  for (const keyword of ['$defs', 'definitions'] as const) {
+    const defs = schema[keyword];
+    if (defs && typeof defs === 'object' && !Array.isArray(defs)) {
+      for (const [k, v] of Object.entries(defs as Record<string, unknown>)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          enforceBounds(v as Record<string, unknown>, `${path}.${keyword}.${k}`, seen);
+        }
+      }
+    }
+  }
+}
+
 function deepFreeze<T>(val: T): T {
   if (val === null || typeof val !== 'object') return val;
   Object.freeze(val);
@@ -137,6 +215,7 @@ export class ToolCatalog {
       );
     }
     enforceAdditionalPropertiesFalse(def.schema, `tool('${name}').schema`, new WeakSet());
+    enforceBounds(def.schema, `tool('${name}').schema`, new WeakSet());
     const frozen = deepFreeze(structuredClone(def));
     const validate = ajv.compile(frozen.schema);
     this.entries.set(name, { def: frozen, validate });

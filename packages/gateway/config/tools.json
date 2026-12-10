@@ -7,10 +7,11 @@
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 3,
         "properties": {
-          "owner":  { "type": "string" },
-          "repo":   { "type": "string" },
-          "number": { "type": "integer" }
+          "owner":  { "type": "string", "maxLength": 39 },
+          "repo":   { "type": "string", "maxLength": 100 },
+          "number": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
         },
         "required": ["owner", "repo", "number"]
       }
@@ -19,16 +20,19 @@
       "name": "create_pull_request",
       "actionClass": "write",
       "riskTier": 2,
+      "resourceField": "repo",
+      "resourceAllowlist": [],
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 6,
         "properties": {
-          "owner": { "type": "string" },
-          "repo":  { "type": "string" },
-          "title": { "type": "string" },
-          "body":  { "type": "string" },
-          "head":  { "type": "string" },
-          "base":  { "type": "string" }
+          "owner": { "type": "string", "maxLength": 39 },
+          "repo":  { "type": "string", "maxLength": 100 },
+          "title": { "type": "string", "maxLength": 256 },
+          "body":  { "type": "string", "maxLength": 65536 },
+          "head":  { "type": "string", "maxLength": 255 },
+          "base":  { "type": "string", "maxLength": 255 }
         },
         "required": ["owner", "repo", "title", "head", "base"]
       }
@@ -37,13 +41,16 @@
       "name": "close_issue",
       "actionClass": "destructive",
       "riskTier": 3,
+      "resourceField": "repo",
+      "resourceAllowlist": [],
       "schema": {
         "type": "object",
         "additionalProperties": false,
+        "maxProperties": 3,
         "properties": {
-          "owner":  { "type": "string" },
-          "repo":   { "type": "string" },
-          "number": { "type": "integer" }
+          "owner":  { "type": "string", "maxLength": 39 },
+          "repo":   { "type": "string", "maxLength": 100 },
+          "number": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
         },
         "required": ["owner", "repo", "number"]
       }
