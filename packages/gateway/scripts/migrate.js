@@ -5,6 +5,8 @@
  * Reads DATABASE_ADMIN_URL from the environment.
  * Tracks applied migrations in a schema_migrations table (created on first run).
  * Safe to run multiple times — already-applied files are skipped.
+ * Takes pg_advisory_lock for the whole run to prevent concurrent executions.
+ * Stores sha256 per applied migration; fails if a previously applied file changed.
  *
  * Usage:
  *   npm run migrate
@@ -12,9 +14,10 @@
  */
 'use strict';
 
-const { Pool } = require('pg');
+const { Pool }  = require('pg');
+const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync } = require('node:fs');
-const { join } = require('node:path');
+const { join }  = require('node:path');
 
 const url = process.env.DATABASE_ADMIN_URL;
 if (!url) {
@@ -23,26 +26,57 @@ if (!url) {
   process.exit(1);
 }
 
-const MIGRATIONS_DIR = join(__dirname, '../../../migrations');
+const MIGRATIONS_DIR  = join(__dirname, '../../../migrations');
+// Fixed advisory lock id for agentgate migrations (arbitrary constant)
+const ADVISORY_LOCK_ID = BigInt('7823941234');
+
+function sha256(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
 
 async function main() {
   const pool = new Pool({ connectionString: url });
+  // Dedicated client held for the advisory lock — released by pool.end()
+  const lockClient = await pool.connect();
   try {
-    // Create the tracking table if it does not exist yet
-    await pool.query(`
+    await lockClient.query(`SELECT pg_advisory_lock($1)`, [ADVISORY_LOCK_ID]);
+
+    // Create / upgrade tracking table
+    await lockClient.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         filename   TEXT PRIMARY KEY,
-        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        checksum   TEXT
       )
     `);
+    // Upgrade existing installs that lack the checksum column
+    await lockClient.query(`
+      ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT
+    `);
 
-    const applied = await pool
-      .query('SELECT filename FROM schema_migrations')
-      .then(r => new Set(r.rows.map(row => row.filename)));
+    const applied = await lockClient
+      .query('SELECT filename, checksum FROM schema_migrations')
+      .then(r => new Map(r.rows.map(row => [row.filename, row.checksum])));
 
     const files = readdirSync(MIGRATIONS_DIR)
       .filter(f => f.endsWith('.sql'))
       .sort();
+
+    // Fail fast if any already-applied migration has changed on disk
+    for (const file of files) {
+      if (!applied.has(file)) continue;
+      const sql      = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
+      const current  = sha256(sql);
+      const stored   = applied.get(file);
+      if (stored !== null && stored !== undefined && stored !== current) {
+        throw new Error(
+          `Checksum mismatch for already-applied migration "${file}".\n` +
+          `  stored : ${stored}\n` +
+          `  current: ${current}\n` +
+          'Migration files must not be modified after they have been applied.'
+        );
+      }
+    }
 
     let count = 0;
     for (const file of files) {
@@ -50,13 +84,17 @@ async function main() {
         console.log(`  skip  ${file}`);
         continue;
       }
-      const sql = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
-      const client = await pool.connect();
+      const sql      = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
+      const checksum = sha256(sql);
+      const client   = await pool.connect();
       try {
         await client.query('BEGIN');
         try {
           await client.query(sql);
-          await client.query('INSERT INTO schema_migrations (filename) VALUES ($1)', [file]);
+          await client.query(
+            'INSERT INTO schema_migrations (filename, checksum) VALUES ($1, $2)',
+            [file, checksum],
+          );
           await client.query('COMMIT');
           console.log(`  apply ${file}`);
           count++;
@@ -75,6 +113,7 @@ async function main() {
       console.log(`Applied ${count} migration(s).`);
     }
   } finally {
+    lockClient.release();
     await pool.end();
   }
 }
