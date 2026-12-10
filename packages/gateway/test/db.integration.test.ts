@@ -33,7 +33,7 @@ test('100 concurrent appends produce one valid, gap-free chain', async () => {
     try {
       await c.query('BEGIN');
       await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'proposed',
-        actorId: `a${i}`, toolName: 't', payloadHash: 'p'.repeat(64) }, KEY);
+        actorId: `a${i}`, toolName: 't', payloadHash: 'p'.repeat(64) }, KEY, new Date());
       await c.query('COMMIT');
     } finally { c.release(); }
   }));
@@ -47,7 +47,7 @@ test('rolled-back append leaves no gap', async () => {
   try {
     await c.query('BEGIN');
     await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'x',
-      actorId: 'a', toolName: 't', payloadHash: 'p'.repeat(64) }, KEY);
+      actorId: 'a', toolName: 't', payloadHash: 'p'.repeat(64) }, KEY, new Date());
     await c.query('ROLLBACK');
     expect(verifyChain(await loadChain(c), KEY).valid).toBe(true);
   } finally { c.release(); }

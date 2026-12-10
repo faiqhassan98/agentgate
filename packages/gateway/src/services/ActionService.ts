@@ -80,11 +80,11 @@ async function propose(
 
     if (inserted.length === 0) {
       // Reuse the same client — no second pool acquire while one client is held.
-      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, hash);
+      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, hash, clock);
     }
 
     const run = inserted[0];
-    const txAudit = new TxAudit(now);
+    const txAudit = new TxAudit(clock);
 
     // Collect 'proposed' event — will be flushed just before COMMIT.
     txAudit.collect({
@@ -170,6 +170,7 @@ async function handleIdempotentConflict(
   actorId: string,
   idempotencyKey: string,
   incomingHash: string,
+  clock: Clock,
 ): Promise<ProposeResult> {
   const { rows } = await client.query<{
     id: string; correlation_id: string; current_state: string;
@@ -192,17 +193,20 @@ async function handleIdempotentConflict(
     await client.query('ROLLBACK');
 
     // Cap check — reuse the same client (no active transaction needed).
+    // Window start computed from the injected clock so the query uses a parameter.
+    const windowStart = new Date(clock.now().getTime() - 5 * 60_000);
     const { rows: capRows } = await client.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
-         AND created_at >= NOW() - INTERVAL '5 minutes'`,
-      [actorId],
+         AND created_at >= $2`,
+      [actorId, windowStart],
     );
     if (Number(capRows[0].cnt) >= 10) {
       return { kind: 'idempotent_mismatch_capped' };
     }
 
     // Write mismatch audit in a fresh transaction on the same client.
+    const auditNow = clock.now();
     try {
       await client.query('BEGIN');
       await appendAuditEvent(client, {
@@ -215,7 +219,7 @@ async function handleIdempotentConflict(
           reason: ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH,
           attempted_hash: incomingHash,
         },
-      }, config.auditHmacKeys);
+      }, config.auditHmacKeys, auditNow);
       await client.query('COMMIT');
     } catch (auditErr) {
       console.error('idempotency_mismatch audit write failed', (auditErr as Error).message);

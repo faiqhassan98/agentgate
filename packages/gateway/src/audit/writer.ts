@@ -9,7 +9,7 @@ import { AuditEventInput, ChainedEvent, chainEvent } from './chain';
  * because seq_no comes from the head (not a sequence), a rollback leaves no gap.
  */
 export async function appendAuditEvent(
-  client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, now = new Date(),
+  client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, now: Date,
 ): Promise<ChainedEvent> {
   const { rows } = await client.query<{ seq_no: string; event_hash: string }>(
     'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE');

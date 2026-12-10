@@ -62,6 +62,7 @@ test('agentgate_app can INSERT into audit_events via appendAuditEvent', async ()
         payloadHash: 'a'.repeat(64),
       },
       makeKeyRing('app-role-test-key'),
+      new Date(),
     );
     await client.query('COMMIT');
     expect(ev.seqNo).toBeGreaterThanOrEqual(1);

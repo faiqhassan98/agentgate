@@ -72,7 +72,7 @@ export async function applyEventTx(
   if (txAudit) {
     txAudit.collect(auditInput);
   } else {
-    await appendAuditEvent(client, auditInput, auditKey);
+    await appendAuditEvent(client, auditInput, auditKey, new Date());
   }
 
   return { ok: true, state: res.next.state, reason: res.reason };

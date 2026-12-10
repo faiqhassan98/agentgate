@@ -1,5 +1,7 @@
 import type { PoolClient } from 'pg';
 import type { KeyRing } from '../config';
+import type { Clock } from '../clock';
+import { systemClock } from '../clock';
 import type { AuditEventInput } from './chain';
 import { appendAuditEvent } from './writer';
 
@@ -10,7 +12,7 @@ import { appendAuditEvent } from './writer';
  * the entire policy evaluation and state transition.
  *
  * Usage:
- *   const txAudit = new TxAudit();
+ *   const txAudit = new TxAudit(clock);
  *   txAudit.collect({ eventType: 'proposed', ... });
  *   txAudit.collect({ eventType: 'escalated', ... });
  *   await txAudit.flush(client, hmacKey);
@@ -23,8 +25,8 @@ export class TxAudit {
   private readonly pending: AuditEventInput[] = [];
   private readonly now: Date;
 
-  constructor(now?: Date) {
-    this.now = now ?? new Date();
+  constructor(clock: Clock = systemClock) {
+    this.now = clock.now();
   }
 
   collect(input: AuditEventInput): void {
