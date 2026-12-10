@@ -52,6 +52,7 @@ agent must re-propose with a new idempotency key to retry.
 
 ## Consequences
 
+- A 503 response can follow a write that already committed (e.g. the DB write succeeded but the connection dropped before the response was sent), so clients MUST retry with the same `idempotency_key` rather than treating 503 as evidence that no write occurred.
 - Executors must implement idempotent invocations to handle at-least-once delivery.
 - The mismatch cap can be exceeded by a small burst; operators should treat
   sustained 409 rates as a signal to investigate, not as a hard enforcement

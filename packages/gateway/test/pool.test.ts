@@ -20,14 +20,57 @@ describe('isUnavailableError', () => {
     expect(isUnavailableError({ code: '55P03' })).toBe(true);
   });
 
+  // Additional SQLSTATE codes
+  it('returns true for PostgreSQL 57P01 (admin_shutdown)', () => {
+    expect(isUnavailableError({ code: '57P01' })).toBe(true);
+  });
+  it('returns true for PostgreSQL 57P02 (crash_shutdown)', () => {
+    expect(isUnavailableError({ code: '57P02' })).toBe(true);
+  });
+  it('returns true for PostgreSQL 57P03 (cannot_connect_now)', () => {
+    expect(isUnavailableError({ code: '57P03' })).toBe(true);
+  });
+  it('returns true for PostgreSQL 53300 (too_many_connections)', () => {
+    expect(isUnavailableError({ code: '53300' })).toBe(true);
+  });
+  it('returns true for SQLSTATE class-08 connection exception (08006)', () => {
+    expect(isUnavailableError({ code: '08006' })).toBe(true);
+  });
+  it('returns true for SQLSTATE class-08 connection does not exist (08003)', () => {
+    expect(isUnavailableError({ code: '08003' })).toBe(true);
+  });
+
+  // Node network error codes
+  it('returns true for Node ECONNREFUSED', () => {
+    expect(isUnavailableError(Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }))).toBe(true);
+  });
+  it('returns true for Node ECONNRESET', () => {
+    expect(isUnavailableError(Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }))).toBe(true);
+  });
+  it('returns true for Node ETIMEDOUT', () => {
+    expect(isUnavailableError(Object.assign(new Error('connection timed out'), { code: 'ETIMEDOUT' }))).toBe(true);
+  });
+  it('returns true for Node EPIPE', () => {
+    expect(isUnavailableError(Object.assign(new Error('broken pipe'), { code: 'EPIPE' }))).toBe(true);
+  });
+
+  // pg client error messages
+  it('returns true for "Connection terminated unexpectedly"', () => {
+    expect(isUnavailableError(new Error('Connection terminated unexpectedly'))).toBe(true);
+  });
+  it('returns true for "Client has encountered a connection error and is not queryable"', () => {
+    expect(isUnavailableError(
+      new Error('Client has encountered a connection error and is not queryable'),
+    )).toBe(true);
+  });
+
+  // Must NOT match
   it('returns false for a regular Error', () => {
     expect(isUnavailableError(new Error('something went wrong'))).toBe(false);
   });
-
-  it('returns false for a 500-class DB error', () => {
-    expect(isUnavailableError({ code: '23505' })).toBe(false); // unique_violation
+  it('returns false for PostgreSQL 23505 (unique_violation — constraint error)', () => {
+    expect(isUnavailableError({ code: '23505' })).toBe(false);
   });
-
   it('returns false for null / undefined', () => {
     expect(isUnavailableError(null)).toBe(false);
     expect(isUnavailableError(undefined)).toBe(false);

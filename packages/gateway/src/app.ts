@@ -17,6 +17,27 @@ import type { Clock } from './clock';
 import { preAuthAdmission } from './middleware/admission';
 import { createActorThrottle } from './middleware/actorThrottle';
 
+function log5xx(
+  status: number,
+  req: Request,
+  err: { name?: unknown; code?: unknown; message?: unknown; stack?: unknown },
+): void {
+  const stack = typeof err.stack === 'string'
+    ? err.stack.split('\n').slice(0, 5).join('\n')
+    : undefined;
+  console.error(JSON.stringify({
+    level: 'error',
+    msg: `${req.method} ${req.path} → ${status}`,
+    method: req.method,
+    path: req.path,
+    status,
+    errName: typeof err.name === 'string' ? err.name : 'Error',
+    errCode: typeof err.code === 'string' ? err.code : undefined,
+    errMessage: typeof err.message === 'string' ? err.message : String(err),
+    stack,
+  }));
+}
+
 export function createApp(
   config: GatewayConfig,
   pool: Pool,
@@ -55,22 +76,25 @@ export function createApp(
   app.use('/actions',  actionsRouter(actionService));
   app.use('/approval', approvalRouter(approvalService));
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  app.use((err: { type?: string; status?: number; message?: string; code?: string }, _req: Request, res: Response, next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) { next(err); return; }
-    if (err.type === 'entity.too.large') {
+    const e = err != null && typeof err === 'object'
+      ? err as { type?: unknown; status?: unknown; name?: unknown; code?: unknown; message?: unknown; stack?: unknown }
+      : {} as Record<string, unknown>;
+    if (e.type === 'entity.too.large') {
       res.status(413).json({ error: 'PAYLOAD_TOO_LARGE' }); return;
     }
-    if (err.type === 'entity.parse.failed') {
+    if (e.type === 'entity.parse.failed') {
       res.status(400).json({ error: 'INVALID_JSON' }); return;
     }
-    // pg statement_timeout (57014), lock_timeout (55P03), or pool connection timeout
     if (isUnavailableError(err)) {
-      res.status(503).json({ error: 'UNAVAILABLE' }); return;
+      log5xx(503, req, e);
+      res.status(503).set('Retry-After', '1').json({ error: 'UNAVAILABLE' }); return;
     }
-    if (typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
-      res.status(err.status).json({ error: 'BAD_REQUEST' }); return;
+    if (typeof e.status === 'number' && e.status >= 400 && e.status < 500) {
+      res.status(e.status).json({ error: 'BAD_REQUEST' }); return;
     }
+    log5xx(500, req, e);
     res.status(500).json({ error: 'internal' });
   });
 

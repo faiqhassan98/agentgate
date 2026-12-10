@@ -21,15 +21,39 @@ function isPoolTimeoutMessage(err: unknown): boolean {
 
 /**
  * Returns true when err signals a transient DB unavailability that should map
- * to HTTP 503: a typed PoolTimeoutError, a raw pg-pool timeout (from pool.query()),
- * a pg statement_timeout (57014), or a lock_timeout / lock_not_available (55P03).
+ * to HTTP 503. Matches:
+ *   - PoolTimeoutError / raw pg-pool timeout messages
+ *   - SQLSTATE: 57014 (statement_timeout), 55P03 (lock_timeout/lock_not_available),
+ *     57P01 (admin_shutdown), 57P02 (crash_shutdown), 57P03 (cannot_connect_now),
+ *     53300 (too_many_connections), any class-08 connection exception
+ *   - Node network codes: ECONNREFUSED, ECONNRESET, ETIMEDOUT, EPIPE
+ *   - pg client messages: 'Connection terminated unexpectedly',
+ *     'Client has encountered a connection error and is not queryable'
+ *
+ * Does NOT match constraint violations (23xxx) or other application errors.
  */
 export function isUnavailableError(err: unknown): boolean {
   if (err instanceof PoolTimeoutError) return true;
   if (isPoolTimeoutMessage(err)) return true;
   if (err != null && typeof err === 'object') {
-    const code = (err as { code?: unknown }).code;
-    if (code === '57014' || code === '55P03') return true;
+    const e = err as { code?: unknown; message?: unknown };
+    const code = e.code;
+    if (typeof code === 'string') {
+      if (
+        code === '57014' || code === '55P03' ||
+        code === '57P01' || code === '57P02' || code === '57P03' ||
+        code === '53300' || code.startsWith('08')
+      ) return true;
+      if (
+        code === 'ECONNREFUSED' || code === 'ECONNRESET' ||
+        code === 'ETIMEDOUT' || code === 'EPIPE'
+      ) return true;
+    }
+    const msg = e.message;
+    if (
+      msg === 'Connection terminated unexpectedly' ||
+      msg === 'Client has encountered a connection error and is not queryable'
+    ) return true;
   }
   return false;
 }
