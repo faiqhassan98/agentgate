@@ -21,11 +21,12 @@ function isPoolTimeoutMessage(err: unknown): boolean {
 
 /**
  * Returns true when err signals a transient DB unavailability that should map
- * to HTTP 503: a typed PoolTimeoutError, a pg statement_timeout (57014), or a
- * lock_timeout / lock_not_available (55P03).
+ * to HTTP 503: a typed PoolTimeoutError, a raw pg-pool timeout (from pool.query()),
+ * a pg statement_timeout (57014), or a lock_timeout / lock_not_available (55P03).
  */
 export function isUnavailableError(err: unknown): boolean {
   if (err instanceof PoolTimeoutError) return true;
+  if (isPoolTimeoutMessage(err)) return true;
   if (err != null && typeof err === 'object') {
     const code = (err as { code?: unknown }).code;
     if (code === '57014' || code === '55P03') return true;

@@ -99,3 +99,25 @@ test('POST /actions returns 503 when the pool is exhausted', async () => {
     await tinyPool.end();
   }
 }, 10000);
+
+// ---------------------------------------------------------------------------
+// pool.query() timeout (bypasses connectFromPool) → 503 via isUnavailableError
+// ---------------------------------------------------------------------------
+test('GET /approval/:id returns 503 when pool.query() times out', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const tinyPool = new Pool({ connectionString: DB_URL, max: 1, connectionTimeoutMillis: 100 });
+  const config = loadConfig();
+  const app = createApp(config, tinyPool, catalog);
+
+  const held = await tinyPool.connect(); // block the only slot so pool.query() times out
+  try {
+    const res = await request(app)
+      .get(`/approval/${randomUUID()}`)
+      .set('Authorization', `Bearer ${AGENT_TOKEN}`);
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ error: 'UNAVAILABLE' });
+  } finally {
+    held.release();
+    await tinyPool.end();
+  }
+}, 10000);
