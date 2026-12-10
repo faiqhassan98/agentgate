@@ -1,0 +1,70 @@
+import type { ReasonCode } from '../errors/codes';
+import type { State } from '../state-machine/machine';
+
+// ---- ActionService --------------------------------------------------------
+
+export interface ProposeInput {
+  actorId: string;
+  idempotencyKey: string;
+  toolName: string;
+  payload: Record<string, unknown>;
+  advisorySignal?: { confidence: number };
+  now?: Date;
+}
+
+export type ProposeResult =
+  | { kind: 'pending_approval'; correlationId: string; ttlExpiresAt: Date }
+  | { kind: 'blocked'; correlationId: string; reason: ReasonCode }
+  | { kind: 'auto'; state: State; correlationId: string }
+  | { kind: 'idempotent'; status: State; correlationId: string; ttlExpiresAt?: Date }
+  | { kind: 'idempotent_mismatch' }
+  | { kind: 'idempotent_mismatch_capped' }
+  | { kind: 'conflict'; reason: ReasonCode }
+  | { kind: 'tool_not_found' }
+  | { kind: 'payload_invalid' }
+  | { kind: 'payload_too_large' };
+
+// ---- ApprovalService ------------------------------------------------------
+
+export interface GetStatusInput {
+  actorId: string;
+  correlationId: string;
+}
+
+export type GetStatusResult =
+  | { kind: 'found'; status: string; correlationId: string; ttlExpiresAt: Date | null; approved: boolean }
+  | { kind: 'not_found' };
+
+export interface GetDetailInput {
+  correlationId: string;
+}
+
+export type GetDetailResult =
+  | { kind: 'found'; payload: unknown; payloadHash: string; toolName: string; actionClass: string; actorId: string; ttlExpiresAt: Date | null }
+  | { kind: 'not_found' }
+  | { kind: 'integrity_failed' }
+  | { kind: 'decrypt_error' };
+
+export interface ApproveInput {
+  approverId: string;
+  correlationId: string;
+  payloadHash: string;
+}
+
+export type ApproveResult =
+  | { kind: 'approved' }
+  | { kind: 'self_approval_forbidden' }
+  | { kind: 'approval_expired' }
+  | { kind: 'payload_hash_mismatch' }
+  | { kind: 'conflict'; reason: ReasonCode }
+  | { kind: 'not_found' };
+
+export interface RejectInput {
+  approverId: string;
+  correlationId: string;
+}
+
+export type RejectResult =
+  | { kind: 'rejected' }
+  | { kind: 'conflict'; reason: ReasonCode }
+  | { kind: 'not_found' };
