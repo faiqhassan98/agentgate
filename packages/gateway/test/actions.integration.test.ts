@@ -52,6 +52,9 @@ beforeAll(async () => {
   process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
   process.env.PAYLOAD_KEYS = `k1:${ENC_KEY_HEX}`;
   process.env.PAYLOAD_ACTIVE_KEY_ID = 'k1';
+  // Raise in-flight limit so concurrent idempotency tests are not throttled.
+  process.env.DB_POOL_MAX = '200';
+  process.env.MAX_INFLIGHT_PER_ACTOR = '50';
 
   config = loadConfig();
   pool   = new Pool({ connectionString: DB_URL });
@@ -320,6 +323,16 @@ describe('POST /actions — validation', () => {
     expect(res.body.error).toBe('PAYLOAD_TOO_LARGE');
   });
 
+  it('Content-Type: text/plain → 415 UNSUPPORTED_MEDIA_TYPE before JSON parsing', async () => {
+    const app = makeApp();
+    const res = await request(app).post('/actions')
+      .set('Authorization', `Bearer ${AGENT_TOKEN}`)
+      .set('Content-Type', 'text/plain')
+      .send('not json');
+    expect(res.status).toBe(415);
+    expect(res.body.error).toBe('UNSUPPORTED_MEDIA_TYPE');
+  });
+
   it('approver token → 403 (agent-only route)', async () => {
     const app = makeApp();
     const res = await request(app).post('/actions').set(approverHeaders())
@@ -342,6 +355,51 @@ describe('POST /actions — validation', () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('PAYLOAD_INVALID');
   });
+});
+
+// ---------------------------------------------------------------------------
+// Pre-INSERT rate limit
+// ---------------------------------------------------------------------------
+describe('POST /actions — pre-INSERT rate limit', () => {
+  it('returns 429 RATE_LIMITED and writes nothing when actor has > 100 runs in 10 min', async () => {
+    // Use a dedicated actor so the seed rows do not contaminate other tests.
+    const RL_ACTOR = 'pre-rate-limit-actor';
+    for (let i = 0; i < 101; i++) {
+      await pool.query(
+        `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+           payload_hash, current_state, risk_tier, ttl_expires_at)
+         VALUES ($1, gen_random_uuid()::text, 'test_write', 'write', $2,
+           $3, 'proposed', 2, NOW() + interval '5 minutes')`,
+        [`pre-rate-limit-${i}`, RL_ACTOR, 'a'.repeat(64)],
+      );
+    }
+
+    const { rows: beforeRuns } = await pool.query<{ cnt: string }>(
+      'SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1', [RL_ACTOR],
+    );
+    const { rows: beforeAudit } = await pool.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
+
+    // Create an app that maps AGENT_TOKEN to RL_ACTOR via a custom IdentityProvider.
+    const { EnvTokenIdentityProvider } = await import('../src/auth/identity');
+    const rlConfig = { ...config, agentId: RL_ACTOR };
+    const rlIdp = new EnvTokenIdentityProvider(rlConfig);
+    const app = createApp(config, pool, catalog, undefined, undefined, rlIdp);
+
+    const res = await request(app).post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { x: 1 } });
+
+    expect(res.status).toBe(429);
+    expect(res.body.error).toBe(ReasonCode.RATE_LIMITED);
+
+    const { rows: afterRuns } = await pool.query<{ cnt: string }>(
+      'SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1', [RL_ACTOR],
+    );
+    const { rows: afterAudit } = await pool.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
+
+    expect(afterRuns[0].cnt).toBe(beforeRuns[0].cnt); // no new run row
+    expect(afterAudit[0].cnt).toBe(beforeAudit[0].cnt); // no new audit event
+  }, 15_000);
 });
 
 // ---------------------------------------------------------------------------

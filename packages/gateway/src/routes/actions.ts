@@ -84,6 +84,8 @@ export function actionsRouter(service: ActionService): express.Router {
           res.status(409).json({ error: ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH }); return;
         case 'idempotent_mismatch_capped':
           res.status(429).json({ error: ReasonCode.IDEMPOTENCY_MISMATCH_CAP }); return;
+        case 'rate_limited':
+          res.status(429).set('Retry-After', '60').json({ error: ReasonCode.RATE_LIMITED }); return;
         case 'conflict':
           res.status(409).json({ error: result.reason }); return;
       }

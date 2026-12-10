@@ -14,7 +14,7 @@ export async function main(): Promise<void> {
   config.catalogVersion = catalog.version;
   console.log(`tool catalog loaded: ${catalog.version.slice(0, 12)}… (${catalogPath})`);
 
-  const pool = new Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
+  const pool = new Pool({ connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000 });
 
   pool.on('error', err => console.error('pg pool error', err.message));
 

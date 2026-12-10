@@ -42,6 +42,9 @@ beforeAll(async () => {
   process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
   process.env.PAYLOAD_KEYS = `k1:${ENC_KEY_HEX}`;
   process.env.PAYLOAD_ACTIVE_KEY_ID = 'k1';
+  // Raise in-flight limit so concurrent policy tests are not throttled.
+  process.env.DB_POOL_MAX = '200';
+  process.env.MAX_INFLIGHT_PER_ACTOR = '50';
 
   config = loadConfig();
   pool   = new Pool({ connectionString: DB_URL });

@@ -14,6 +14,8 @@ import { createPolicyEngine } from './policy/engine';
 import type { ToolCatalog } from './tools/registry';
 import type { PolicyFn } from './policy/types';
 import type { Clock } from './clock';
+import { preAuthAdmission } from './middleware/admission';
+import { createActorThrottle } from './middleware/actorThrottle';
 
 export function createApp(
   config: GatewayConfig,
@@ -31,11 +33,18 @@ export function createApp(
 
   app.disable('x-powered-by');
 
-  app.use(express.json({ limit: '300kb' }));
-
+  // /health is registered first so it is exempt from admission and auth.
   app.get('/health', (_req, res) => { res.json({ ok: true }); });
 
+  // Pre-auth: reject oversized or non-JSON bodies before the JSON parser reads them.
+  app.use(preAuthAdmission());
+
+  app.use(express.json({ limit: '300kb' }));
+
   app.use(authenticate(idp ?? new EnvTokenIdentityProvider(config)));
+
+  // Post-auth: per-actor in-flight limit and token bucket.
+  app.use(createActorThrottle({ maxInFlightPerActor: config.maxInFlightPerActor }));
 
   app.use('/actions',  actionsRouter(actionService));
   app.use('/approval', approvalRouter(approvalService));

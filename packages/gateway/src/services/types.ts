@@ -22,7 +22,8 @@ export type ProposeResult =
   | { kind: 'conflict'; reason: ReasonCode }
   | { kind: 'tool_not_found' }
   | { kind: 'payload_invalid' }
-  | { kind: 'payload_too_large' };
+  | { kind: 'payload_too_large' }
+  | { kind: 'rate_limited' };
 
 // ---- ApprovalService ------------------------------------------------------
 

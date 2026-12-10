@@ -40,6 +40,15 @@ export interface GatewayConfig {
    * Undefined when tools are registered manually (e.g. in tests).
    */
   catalogVersion?: string;
+  /** pg Pool max connections (DB_POOL_MAX, default 20). */
+  dbPoolMax: number;
+  /**
+   * Max concurrent in-flight requests per actor (MAX_INFLIGHT_PER_ACTOR, default 5).
+   * Validated at boot to be below half of dbPoolMax so a single actor cannot
+   * saturate the connection pool.  Limits are per-process; DB caps remain the
+   * global truth across all gateway instances.
+   */
+  maxInFlightPerActor: number;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -135,11 +144,29 @@ export function loadConfig(): GatewayConfig {
     throw new Error('ADVISORY_THRESHOLD must be a number in [0, 1]');
   }
 
+  const dbPoolMaxRaw = get('DB_POOL_MAX');
+  const dbPoolMax = dbPoolMaxRaw ? Number(dbPoolMaxRaw) : 20;
+  if (!Number.isInteger(dbPoolMax) || dbPoolMax <= 0) {
+    throw new Error('DB_POOL_MAX must be a positive integer');
+  }
+
+  const maxInFlightRaw = get('MAX_INFLIGHT_PER_ACTOR');
+  const maxInFlightPerActor = maxInFlightRaw ? Number(maxInFlightRaw) : 5;
+  if (!Number.isInteger(maxInFlightPerActor) || maxInFlightPerActor <= 0) {
+    throw new Error('MAX_INFLIGHT_PER_ACTOR must be a positive integer');
+  }
+  if (maxInFlightPerActor >= dbPoolMax / 2) {
+    throw new Error(
+      `MAX_INFLIGHT_PER_ACTOR (${maxInFlightPerActor}) must be below half of DB_POOL_MAX (${dbPoolMax})`,
+    );
+  }
+
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
     auditHmacKeys, payloadKeys,
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
+    dbPoolMax, maxInFlightPerActor,
   };
 }
 

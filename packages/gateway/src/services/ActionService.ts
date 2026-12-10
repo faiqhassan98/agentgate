@@ -58,6 +58,18 @@ async function propose(
   const correlationId = randomUUID();
   const ttlExpiresAt = new Date(now.getTime() + config.defaultTtlSeconds * 1000);
 
+  // Cheap pre-INSERT check: if this actor has more than 2× the grind cap
+  // (100 runs) in the last 10 minutes, reject with no writes — no run row,
+  // no audit event.  The in-transaction grind cap remains authoritative.
+  const preCheckWindow = new Date(now.getTime() - 10 * 60_000);
+  const { rows: preCheckRows } = await pool.query<{ cnt: string }>(
+    `SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1 AND created_at >= $2`,
+    [actorId, preCheckWindow],
+  );
+  if (Number(preCheckRows[0].cnt) > 100) {
+    return { kind: 'rate_limited' };
+  }
+
   const client = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
