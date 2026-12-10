@@ -18,15 +18,21 @@ interface CatalogFile {
   tools: CatalogEntry[];
 }
 
+export interface LoadCatalogResult {
+  version: string;
+  /** Parsed catalog JSON, suitable for inserting into tool_catalogs.content. */
+  content: CatalogFile;
+}
+
 /**
  * Reads the JSON catalog at filePath, validates and registers every tool via
  * registerTool (throws on any invalid definition — boot fails), and returns
- * the catalog_version: hex(sha256(canonical(parsed file))).
+ * the catalog_version (hex sha256 of canonical JSON) plus the parsed content.
  *
  * catalog_version is computed from the raw parsed file so it is stable across
  * whitespace changes in the JSON source.
  */
-export function loadCatalog(filePath: string): string {
+export function loadCatalog(filePath: string): LoadCatalogResult {
   const raw = readFileSync(filePath, 'utf8');
   let parsed: CatalogFile;
   try {
@@ -51,9 +57,9 @@ export function loadCatalog(filePath: string): string {
     registerTool(entry.name, def);
   }
 
-  const catalogVersion = createHash('sha256')
+  const version = createHash('sha256')
     .update(canonicalize(parsed))
     .digest('hex');
 
-  return catalogVersion;
+  return { version, content: parsed };
 }

@@ -11,9 +11,9 @@ export async function main(): Promise<void> {
   const catalogPath = process.env.CATALOG_PATH
     ?? join(__dirname, '..', 'config', 'tools.json');
   clearRegistry();
-  const catalogVersion = loadCatalog(catalogPath);
-  config.catalogVersion = catalogVersion;
-  console.log(`tool catalog loaded: ${catalogVersion.slice(0, 12)}… (${catalogPath})`);
+  const catalog = loadCatalog(catalogPath);
+  config.catalogVersion = catalog.version;
+  console.log(`tool catalog loaded: ${catalog.version.slice(0, 12)}… (${catalogPath})`);
 
   const pool = new Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
 
@@ -41,6 +41,20 @@ export async function main(): Promise<void> {
     );
     process.exit(1);
     return; // unreachable
+  }
+
+  // Record this catalog version if it's new. ON CONFLICT DO NOTHING is safe
+  // because tool_catalogs is append-only and version is the PK.
+  try {
+    await pool.query(
+      `INSERT INTO tool_catalogs (version, content) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
+      [catalog.version, catalog.content],
+    );
+    console.log(`tool catalog version recorded: ${catalog.version.slice(0, 12)}…`);
+  } catch (err) {
+    console.error('Fatal: could not record catalog version —', (err as Error).message);
+    process.exit(1);
+    return;
   }
 
   const app = createApp(config, pool);
