@@ -10,8 +10,8 @@
         "additionalProperties": false,
         "maxProperties": 3,
         "properties": {
-          "owner":  { "type": "string", "maxLength": 39 },
-          "repo":   { "type": "string", "maxLength": 100 },
+          "owner":  { "type": "string", "maxLength": 39, "pattern": "^[A-Za-z0-9._-]+$" },
+          "repo":   { "type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9._-]+$" },
           "number": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
         },
         "required": ["owner", "repo", "number"]
@@ -28,8 +28,8 @@
         "additionalProperties": false,
         "maxProperties": 6,
         "properties": {
-          "owner": { "type": "string", "maxLength": 39 },
-          "repo":  { "type": "string", "maxLength": 100 },
+          "owner": { "type": "string", "maxLength": 39, "pattern": "^[A-Za-z0-9._-]+$" },
+          "repo":  { "type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9._-]+$" },
           "title": { "type": "string", "maxLength": 256 },
           "body":  { "type": "string", "maxLength": 65536 },
           "head":  { "type": "string", "maxLength": 255 },
@@ -49,8 +49,8 @@
         "additionalProperties": false,
         "maxProperties": 3,
         "properties": {
-          "owner":  { "type": "string", "maxLength": 39 },
-          "repo":   { "type": "string", "maxLength": 100 },
+          "owner":  { "type": "string", "maxLength": 39, "pattern": "^[A-Za-z0-9._-]+$" },
+          "repo":   { "type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9._-]+$" },
           "number": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
         },
         "required": ["owner", "repo", "number"]

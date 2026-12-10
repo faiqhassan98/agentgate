@@ -18,7 +18,8 @@
       "name": "test_write",
       "actionClass": "write",
       "riskTier": 2,
-      "resourceAllowlist": [],
+      "resourceKey": "test",
+      "resourceAllowlist": ["test"],
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -42,7 +43,8 @@
       "name": "test_destructive",
       "actionClass": "destructive",
       "riskTier": 3,
-      "resourceAllowlist": [],
+      "resourceKey": "test",
+      "resourceAllowlist": ["test"],
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -56,7 +58,8 @@
       "name": "write_tool",
       "actionClass": "write",
       "riskTier": 2,
-      "resourceAllowlist": [],
+      "resourceKey": "test",
+      "resourceAllowlist": ["test"],
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -83,7 +86,8 @@
       "name": "destructive_tool",
       "actionClass": "destructive",
       "riskTier": 3,
-      "resourceAllowlist": [],
+      "resourceKey": "test",
+      "resourceAllowlist": ["test"],
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -98,13 +102,13 @@
       "actionClass": "write",
       "riskTier": 2,
       "resourceField": "repo",
-      "resourceAllowlist": ["org/allowed"],
+      "resourceAllowlist": ["org-allowed"],
       "schema": {
         "type": "object",
         "additionalProperties": false,
         "maxProperties": 1,
         "properties": {
-          "repo": { "type": "string", "maxLength": 100 }
+          "repo": { "type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9._-]+$" }
         }
       }
     }

@@ -165,14 +165,14 @@ describe('resourceAllowlistRule (integration)', () => {
   it('disallowed repo → blocked BLOCKED_RESOURCE_NOT_ALLOWED', async () => {
     const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
-      .send({ idempotency_key: uniqueKey(), tool_name: 'resource_check_tool', payload: { repo: 'org/other' } });
+      .send({ idempotency_key: uniqueKey(), tool_name: 'resource_check_tool', payload: { repo: 'org-other' } });
     expect(res.body.status).toBe('blocked');
     expect(res.body.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
   });
   it('allowed repo → not blocked', async () => {
     const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
-      .send({ idempotency_key: uniqueKey(), tool_name: 'resource_check_tool', payload: { repo: 'org/allowed' } });
+      .send({ idempotency_key: uniqueKey(), tool_name: 'resource_check_tool', payload: { repo: 'org-allowed' } });
     expect(res.body.reason).not.toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
   });
 });

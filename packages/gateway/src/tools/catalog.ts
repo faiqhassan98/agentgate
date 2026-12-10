@@ -63,15 +63,21 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
     catalog.register(entry.name, def);
   }
 
-  // Boot guard: every write or destructive tool must declare a resourceAllowlist so
-  // resource-scope is explicit.  Read tools without a resourceField or resourceKey
-  // are always allowed and exempt from this check.
+  // Boot guard: every write or destructive tool must declare BOTH a resourceAllowlist
+  // AND a resourceKey or resourceField so resource-scope is always explicit and
+  // testable.  Read tools without a resourceField or resourceKey are exempt.
   for (const entry of parsed.tools) {
     if (entry.actionClass === 'write' || entry.actionClass === 'destructive') {
       if (entry.resourceAllowlist === undefined) {
         throw new Error(
           `loadCatalog: tool '${entry.name}' (${entry.actionClass}) must declare a resourceAllowlist` +
           ` — write and destructive tools require an explicit resource scope`,
+        );
+      }
+      if (entry.resourceKey === undefined && entry.resourceField === undefined) {
+        throw new Error(
+          `loadCatalog: tool '${entry.name}' (${entry.actionClass}) must declare a resourceKey or resourceField` +
+          ` — a resourceAllowlist alone cannot be enforced without a key to check`,
         );
       }
     }

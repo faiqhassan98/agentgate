@@ -303,6 +303,33 @@ describe('resourceAllowlistRule', () => {
       expect(v.outcome).toBe('block');
       expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
     });
+
+    // Single-pass replace: special $-patterns in values must be literal
+    it("repo value containing $' (post-match text pattern) → block, not misresolved", () => {
+      // With string.replace(..., "$'myrepo"), "$'" expands to the text after the match
+      // ("" here), making the old code resolve to "me/" not "me/$'myrepo".
+      // The fixed single-pass replace treats the value as a literal string.
+      const v = resourceAllowlistRule('rk_tool', { owner: 'me', repo: "$'myrepo" }, rkCatalog);
+      expect(v.outcome).toBe('block');
+      expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+    });
+
+    it("owner value containing $` (pre-match text pattern) → block, not misresolved", () => {
+      // With string.replace(..., "$`me"), "$`" expands to text before the match
+      // ("" here), so old code collapses owner to "" giving "/myrepo" → not in list.
+      // The fixed code also blocks, but for the right reason (literal "$`me/myrepo").
+      const v = resourceAllowlistRule('rk_tool', { owner: '$`me', repo: 'myrepo' }, rkCatalog);
+      expect(v.outcome).toBe('block');
+      expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+    });
+
+    it('owner value containing a template placeholder → block, not re-scanned', () => {
+      // If the value itself looks like a template, single-pass ensures it is never
+      // substituted a second time.  Old sequential code accidentally re-expanded it.
+      const v = resourceAllowlistRule('rk_tool', { owner: '{repo}', repo: 'myrepo' }, rkCatalog);
+      expect(v.outcome).toBe('block');
+      expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+    });
   });
 });
 
@@ -337,12 +364,35 @@ describe('loadCatalog — resourceAllowlist boot guard', () => {
     expect(() => loadCatalog(f)).toThrow(/resourceAllowlist/);
   });
 
-  it('write tool with empty resourceAllowlist → boot succeeds', () => {
+  it('write tool with allowlist but no resourceKey or resourceField → throws at boot', () => {
     const f = writeTemp({ tools: [{
-      name: 'write_with_allowlist',
+      name: 'bad_allowlist_no_key',
       actionClass: 'write', riskTier: 2,
       resourceAllowlist: [],
       schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
+    }] });
+    expect(() => loadCatalog(f)).toThrow(/resourceKey.*resourceField/);
+  });
+
+  it('write tool with resourceKey but no resourceAllowlist → throws at boot', () => {
+    const f = writeTemp({ tools: [{
+      name: 'bad_key_no_allowlist',
+      actionClass: 'write', riskTier: 2,
+      resourceKey: '{owner}',
+      schema: { type: 'object', additionalProperties: false, maxProperties: 1,
+        properties: { owner: { type: 'string', maxLength: 39 } } },
+    }] });
+    expect(() => loadCatalog(f)).toThrow(/resourceAllowlist/);
+  });
+
+  it('write tool with both resourceKey and resourceAllowlist → boot succeeds', () => {
+    const f = writeTemp({ tools: [{
+      name: 'write_with_key_and_allowlist',
+      actionClass: 'write', riskTier: 2,
+      resourceKey: '{owner}',
+      resourceAllowlist: ['myorg'],
+      schema: { type: 'object', additionalProperties: false, maxProperties: 1,
+        properties: { owner: { type: 'string', maxLength: 39 } } },
     }] });
     expect(() => loadCatalog(f)).not.toThrow();
   });

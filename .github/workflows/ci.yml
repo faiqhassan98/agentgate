@@ -24,19 +24,50 @@ jobs:
         run: npm run build
       - name: start-and-health-check
         run: |
+          # Ensure the server is killed on every exit path.
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          # Create a fresh DB so the smoke test never touches the already-populated
+          # agentgate_test that the integration tests own.
+          psql "postgres://postgres:postgres@localhost:5432/postgres" \
+            -c "CREATE DATABASE agentgate_smoke"
+
+          # Run migrations against the fresh DB.
           npm run migrate
+
+          # Set the agentgate_app password so the gateway can connect.
+          psql "postgres://postgres:postgres@localhost:5432/agentgate_smoke" \
+            -c "ALTER ROLE agentgate_app PASSWORD 'ci-smoke-pw'"
+
+          # Start the server in the background.
           npm start &
           SERVER_PID=$!
+
+          # Poll /health until ready (up to 15 s).
+          HEALTH_OK=""
           for i in $(seq 1 15); do
-            if curl -sf http://127.0.0.1:3000/health; then
-              kill $SERVER_PID
-              exit 0
+            if curl -sf http://127.0.0.1:3000/health 2>/dev/null; then
+              HEALTH_OK=1
+              break
             fi
             sleep 1
           done
-          kill $SERVER_PID
-          echo "Health check failed after 15s"
-          exit 1
+          if [ -z "$HEALTH_OK" ]; then
+            echo "Health check failed after 15s"
+            exit 1
+          fi
+
+          # Unauthenticated POST with malformed JSON must return 401, not 400.
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
+            -X POST http://127.0.0.1:3000/actions \
+            -H 'Content-Type: application/json' \
+            --data '{invalid-json')
+          if [ "$STATUS" != "401" ]; then
+            echo "Expected 401 for unauthenticated malformed JSON, got $STATUS"
+            exit 1
+          fi
+
+          echo "Smoke checks passed"
         env:
           AGENT_ID: ci-agent
           AGENT_TOKEN: ci-agent-token-that-is-32-chars-long
@@ -46,4 +77,5 @@ jobs:
           AUDIT_HMAC_ACTIVE_KEY_ID: k1
           PAYLOAD_KEYS: "k1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           PAYLOAD_ACTIVE_KEY_ID: k1
-          DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
+          DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_smoke"
+          DATABASE_URL: "postgres://agentgate_app:ci-smoke-pw@localhost:5432/agentgate_smoke"

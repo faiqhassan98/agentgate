@@ -3,21 +3,27 @@ import type { ToolCatalog } from '../../tools/registry';
 import type { PolicyVerdict } from '../types';
 
 /** Resolves a composite key template like "{owner}/{repo}" against the payload.
- *  Returns null if any placeholder field is missing or not a string. */
+ *  Returns null if any placeholder field is missing or not a string.
+ *
+ *  Uses a single template.replace() call with a function replacer so that
+ *  special replacement patterns ($&, $', $`, $$) in payload values are treated
+ *  as literal characters and are never re-scanned. */
 function resolveResourceKey(template: string, payload: unknown): string | null {
   const p = payload as Record<string, unknown> | null | undefined;
   if (!p) return null;
   // Template comes from the trusted catalog, not from user input.
   // Bounded quantifier: field name 1–64 chars.
   const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_]{0,63})\}/g;
-  let result = template;
-  for (const match of template.matchAll(PLACEHOLDER)) {
-    const field = match[1]!;
+  let failed = false;
+  const result = template.replace(PLACEHOLDER, (_match, field: string) => {
     const val = p[field];
-    if (val === undefined || val === null || typeof val !== 'string') return null;
-    result = result.replace(match[0], val);
-  }
-  return result;
+    if (val === undefined || val === null || typeof val !== 'string') {
+      failed = true;
+      return '';
+    }
+    return val;
+  });
+  return failed ? null : result;
 }
 
 /**
