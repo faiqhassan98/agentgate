@@ -6,6 +6,7 @@ import { applyEvent } from '../src/state-machine/repository';
 import { ReasonCode } from '../src/errors/codes';
 import { makeKeyRing } from '../src/config';
 import { systemClock } from '../src/clock';
+import type { Clock } from '../src/clock';
 import { JsonbUnsafeError } from '../src/audit/jsonbSafe';
 import * as fc from 'fast-check';
 
@@ -36,7 +37,7 @@ test('100 concurrent appends produce one valid, gap-free chain', async () => {
     try {
       await c.query('BEGIN');
       await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'proposed',
-        actorId: `a${i}`, toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, new Date());
+        actorId: `a${i}`, toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, systemClock);
       await c.query('COMMIT');
     } finally { c.release(); }
   }));
@@ -124,7 +125,7 @@ test('rolled-back append leaves no gap', async () => {
   try {
     await c.query('BEGIN');
     await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'proposed',
-      actorId: 'a', toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, new Date());
+      actorId: 'a', toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, systemClock);
     await c.query('ROLLBACK');
     expect(verifyChain(await loadChain(c), KEY).valid).toBe(true);
   } finally { c.release(); }
@@ -178,6 +179,43 @@ test('whole chain still verifies after all of the above', async () => {
 // assertJsonbSafe guard: batchFlush with unsafe metadata must throw without
 // touching the DB
 // ---------------------------------------------------------------------------
+
+test('appendAuditEvent stamps clock AFTER the FOR UPDATE lock', async () => {
+  // Connection A holds the chain-head lock. Connection B starts appendAuditEvent
+  // with a spy clock. The spy must not fire until A releases the lock.
+  let clockCalledAt: number | undefined;
+  const spyClock: Clock = { now: () => { clockCalledAt = Date.now(); return new Date(); } };
+
+  const cA = await gw.connect();
+  await cA.query('BEGIN');
+  await cA.query('SELECT seq_no FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+
+  const cB = await gw.connect();
+  const appendPromise = (async () => {
+    await cB.query('BEGIN');
+    try {
+      await appendAuditEvent(cB, {
+        actionRunId: '00000000-0000-0000-0000-000000000000',
+        eventType: 'proposed',
+        actorId: 'stamp-after-lock',
+        toolName: 't',
+        payloadHash: 'a'.repeat(64),
+      }, KEY, spyClock);
+      await cB.query('COMMIT');
+    } finally { cB.release(); }
+  })();
+
+  // Let B block for 200 ms, then release the lock and record the moment.
+  await new Promise<void>(resolve => setTimeout(resolve, 200));
+  const releaseTime = Date.now();
+  await cA.query('ROLLBACK');
+  cA.release();
+
+  await appendPromise;
+
+  expect(clockCalledAt).toBeDefined();
+  expect(clockCalledAt!).toBeGreaterThanOrEqual(releaseTime);
+}, 10000);
 
 test('assertJsonbSafe guard fires BEFORE the FOR UPDATE lock (no lock contention on bad input)', async () => {
   // Connection A holds the chain-head lock. If assertJsonbSafe ran after the lock

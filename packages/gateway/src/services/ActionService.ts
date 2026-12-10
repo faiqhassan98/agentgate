@@ -219,7 +219,8 @@ async function handleIdempotentConflict(
     }
 
     // Write mismatch audit in a fresh transaction on the same client.
-    const auditNow = clock.now();
+    // Pass the clock (not a pre-computed Date) so the timestamp is taken
+    // after the audit chain-head FOR UPDATE lock, consistent with batchFlush.
     try {
       await client.query('BEGIN');
       await appendAuditEvent(client, {
@@ -232,7 +233,7 @@ async function handleIdempotentConflict(
           reason: ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH,
           attempted_hash: incomingHash,
         },
-      }, config.auditHmacKeys, auditNow);
+      }, config.auditHmacKeys, clock);
       await client.query('COMMIT');
     } catch (auditErr) {
       console.error('idempotency_mismatch audit write failed', (auditErr as Error).message);

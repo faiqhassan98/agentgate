@@ -71,11 +71,15 @@ export async function batchFlush(
  * Appends one event. MUST be called inside the caller's transaction, so the
  * audit row commits or rolls back together with the state change it records.
  * Delegates to batchFlush so there is a single chain-building implementation.
+ *
+ * Takes a Clock (not a pre-computed Date) so the timestamp is taken AFTER the
+ * FOR UPDATE lock — consistent with batchFlush's guarantee that seq_no order
+ * matches created_at order.
  */
 export async function appendAuditEvent(
-  client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, now: Date,
+  client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, clock: Clock,
 ): Promise<ChainedEvent> {
-  const [ev] = await batchFlush(client, [input], keyRing, { now: () => now });
+  const [ev] = await batchFlush(client, [input], keyRing, clock);
   return ev;
 }
 
