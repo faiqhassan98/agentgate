@@ -556,3 +556,23 @@ describe('POST /actions — idempotency mismatch: single-client constraint', () 
     await tightPool.end();
   }, 15_000);
 });
+
+// ---------------------------------------------------------------------------
+// Middleware order: auth before body parsing
+// ---------------------------------------------------------------------------
+
+describe('middleware order — auth runs before body parsing', () => {
+  it('unauthenticated POST with malformed JSON returns 401 not 400', async () => {
+    // Stub pool — this test never touches the DB; auth rejects before body parse.
+    const stubPool = {
+      query: jest.fn(), connect: jest.fn(), end: jest.fn(),
+      on: jest.fn(),
+    } as unknown as Pool;
+    const app = createApp(config, stubPool, catalog);
+    const res = await request(app)
+      .post('/actions')
+      .set('Content-Type', 'application/json')
+      .send('{invalid-json');
+    expect(res.status).toBe(401);
+  });
+});

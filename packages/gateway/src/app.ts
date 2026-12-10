@@ -36,15 +36,17 @@ export function createApp(
   // /health is registered first so it is exempt from admission and auth.
   app.get('/health', (_req, res) => { res.json({ ok: true }); });
 
-  // Pre-auth: reject oversized or non-JSON bodies before the JSON parser reads them.
+  // Pre-auth: reject oversized or non-JSON bodies before reading them.
   app.use(preAuthAdmission());
 
-  app.use(express.json({ limit: '300kb' }));
-
+  // Authentication and throttling must run before the body is parsed so that
+  // an unauthenticated request with a malformed body returns 401, not 400/413.
   app.use(authenticate(idp ?? new EnvTokenIdentityProvider(config)));
 
   // Post-auth: per-actor in-flight limit and token bucket.
   app.use(createActorThrottle({ maxInFlightPerActor: config.maxInFlightPerActor }));
+
+  app.use(express.json({ limit: '300kb' }));
 
   app.use('/actions',  actionsRouter(actionService));
   app.use('/approval', approvalRouter(approvalService));
