@@ -119,7 +119,27 @@ is created (extend `AuditEventType`).
 5 errors in 60 s → trip; tripped → structured block; reset via admin API or cooldown.
 Note: an agent can trip it deliberately (DoS on that tool) — accepted and documented.
 
-## 9. Milestones
+## 9. Time authority
+
+**PostgreSQL is the single time authority.** Application hosts must not use `new Date()` or
+`Date.now()` for any temporal decision (TTL, windows, audit stamps). See ADR 011.
+
+- **TTL base**: `COALESCE($n::timestamptz, clock_timestamp()) + make_interval(secs => $ttl)`.
+  Production passes `NULL` (DB wall-clock); tests may pass a `Date` override. `clock_timestamp()`
+  not `now()` — `now()` freezes at transaction start; `clock_timestamp()` advances.
+- **TTL check for `approve`/`expire`**: repository reads `clock_timestamp() AS db_now` in the
+  same `SELECT … FOR UPDATE` that locks the run row; injects it into the pure state machine as
+  `now: Date` (required, fail-closed — missing value is a compile error, not a silent pass).
+- **Policy windows** (rate cap, escalation cap, grind cap, mismatch cap, circuit-breaker):
+  all use `COALESCE($n::timestamptz, clock_timestamp())`. Rate-cap minute bucket uses
+  `DATE_TRUNC('minute', COALESCE(…))` so all instances share the same bucket boundaries.
+- **Audit timestamps**: `batchFlush` reads `clock_timestamp()` in the same locked SELECT.
+  **Monotonic clamp**: `max(db_now, prev_created_at)` protects against NTP step-backs.
+  Injected test `Clock` is called *after* the lock query (spy-clock invariant preserved).
+- **Guard test** (`test/app-clock-guard.test.ts`): fails CI on any new `new Date(` or
+  `Date.now(` in `src/` outside the allowlist.
+
+## 10. Milestones
 
 ### Weekend 1 — DONE
 Schema + triggers + roles + chain head; pure state machine; CAS repository; queue cleanup;

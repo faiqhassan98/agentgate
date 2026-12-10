@@ -186,8 +186,10 @@ describe('rateCapRule (integration)', () => {
       actionClass: 'write', riskTier: 2,
       schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false, maxProperties: 1 },
     });
-    const now = new Date();
-    const windowStart = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+    // Seed at the DB's current minute bucket so it matches what rateCap rule inserts.
+    const { rows: [{ window_start: windowStart }] } = await pool.query<{ window_start: Date }>(
+      `SELECT DATE_TRUNC('minute', clock_timestamp()) AS window_start`,
+    );
     // Seed the rate_cap row at the cap limit
     await pool.query(
       `INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)

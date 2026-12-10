@@ -9,7 +9,6 @@ export interface ProposeInput {
   toolName: string;
   payload: Record<string, unknown>;
   advisorySignal?: { confidence: number };
-  now?: Date;
 }
 
 export type ProposeResult =

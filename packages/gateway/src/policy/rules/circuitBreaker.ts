@@ -1,25 +1,22 @@
 import type { PoolClient } from 'pg';
 import { ReasonCode } from '../../errors/codes';
 import type { PolicyVerdict } from '../types';
+import { coalesceNow } from '../../db/time';
 
-interface CircuitRow {
-  tripped: boolean;
-  reset_at: Date | null;
-}
-
-/** Blocks if the circuit is tripped AND (reset_at IS NULL OR reset_at > now). */
+/** Blocks if the circuit is tripped AND (reset_at IS NULL OR reset_at > DB now). */
 export async function circuitBreakerRule(
   client: PoolClient,
   toolName: string,
-  now: Date,
+  clockOverride: Date | null,
 ): Promise<PolicyVerdict> {
-  const { rows } = await client.query<CircuitRow>(
-    'SELECT tripped, reset_at FROM circuit_breaker WHERE tool_name = $1',
-    [toolName],
+  const { rows } = await client.query<{ tripped: boolean }>(
+    `SELECT tripped FROM circuit_breaker
+     WHERE tool_name = $1
+       AND tripped = true
+       AND (reset_at IS NULL OR reset_at > ${coalesceNow('$2')})`,
+    [toolName, clockOverride],
   );
-  if (!rows[0]) return { rule: 'circuitBreaker', outcome: 'allow' };
-  const { tripped, reset_at } = rows[0];
-  if (tripped && (reset_at === null || reset_at > now)) {
+  if (rows[0]?.tripped) {
     return { rule: 'circuitBreaker', outcome: 'block', reason: ReasonCode.BLOCKED_CIRCUIT_OPEN };
   }
   return { rule: 'circuitBreaker', outcome: 'allow' };

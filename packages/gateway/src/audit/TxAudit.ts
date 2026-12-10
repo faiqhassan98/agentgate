@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg';
 import type { KeyRing } from '../config';
 import type { Clock } from '../clock';
-import { systemClock } from '../clock';
 import type { AuditEventInput } from './chain';
 import { batchFlush } from './writer';
 
@@ -27,9 +26,10 @@ import { batchFlush } from './writer';
  */
 export class TxAudit {
   private readonly pending: AuditEventInput[] = [];
-  private readonly clock: Clock;
+  private readonly clock: Clock | undefined;
 
-  constructor(clock: Clock = systemClock) {
+  /** clock is optional: omit in production (DB time), inject in tests only. */
+  constructor(clock?: Clock) {
     this.clock = clock;
   }
 

@@ -27,6 +27,24 @@ export type Event =
   | { type: 'execution_failed'; error: string }
   | { type: 'catalog_mismatch' };
 
+/**
+ * Repository-layer input variant: approve and expire omit `now` because the
+ * repository injects it from the DB (clock_timestamp() read in the same query
+ * as the row lock). The machine Event type keeps `now: Date` REQUIRED so the
+ * pure transition function is never called with undefined time.
+ */
+export type RepositoryEvent =
+  | { type: 'policy_allow' }
+  | { type: 'policy_escalate'; reason: ReasonCode }
+  | { type: 'policy_block'; reason: ReasonCode }
+  | { type: 'approve'; approverId: string; payloadHash: string }
+  | { type: 'reject'; approverId: string }
+  | { type: 'expire' }
+  | { type: 'start_execution'; payloadHash: string }
+  | { type: 'execution_succeeded' }
+  | { type: 'execution_failed'; error: string }
+  | { type: 'catalog_mismatch' };
+
 /** The facts about a run that transitions are allowed to depend on. */
 export interface RunSnapshot {
   state: State;

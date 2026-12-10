@@ -43,7 +43,7 @@ export function createPolicyEngine(config: GatewayConfig, catalog: ToolCatalog):
   const threshold = config.advisoryThreshold;
 
   return async function policyEngine(params: PolicyParams, client: PoolClient): Promise<PolicyOutput> {
-    const { toolName, actionClass, actorId, idempotencyKey, payload, advisorySignal, now } = params;
+    const { toolName, actionClass, actorId, idempotencyKey, payload, advisorySignal, clockOverride } = params;
 
     // Serialise per-actor policy evaluation to make escalation/grind cap counts accurate
     // under concurrency. Lock is transaction-scoped — released on COMMIT/ROLLBACK.
@@ -58,7 +58,7 @@ export function createPolicyEngine(config: GatewayConfig, catalog: ToolCatalog):
 
     // Rules run in order 1–8; all run regardless of earlier verdicts (do not short-circuit).
     // Order determines which block/escalate reason is reported first.
-    verdicts.push(await circuitBreakerRule(client, toolName, now));
+    verdicts.push(await circuitBreakerRule(client, toolName, clockOverride));
 
     verdicts.push(actionClassRule(actionClass));
 
@@ -67,12 +67,12 @@ export function createPolicyEngine(config: GatewayConfig, catalog: ToolCatalog):
     verdicts.push(resourceAllowlistRule(toolName, payload, catalog));
 
     // Rule 5: escalation cap + grind cap (returns two verdicts)
-    verdicts.push(...await escalationCapRule(client, actorId, now));
+    verdicts.push(...await escalationCapRule(client, actorId, clockOverride));
 
     // rateCapRule increments the counter even when another rule has already returned a block.
     // This is intentional (all rules run per spec §6). A blocked call still consumes quota,
     // which is conservative and correct — the cap verdict is simply overridden by combineVerdicts.
-    verdicts.push(await rateCapRule(client, actorId, toolName, actionClass, now));
+    verdicts.push(await rateCapRule(client, actorId, toolName, actionClass, clockOverride));
 
     const piiAllowed = catalog.lookup(toolName)?.piiAllowed ?? false;
     verdicts.push(piiFieldCheckRule(toolName, payload, piiAllowed));

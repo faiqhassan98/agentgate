@@ -13,9 +13,9 @@ import { TERMINAL_STATES } from '../state-machine/machine';
 import type { State } from '../state-machine/machine';
 import type { PolicyFn } from '../policy/types';
 import type { Clock } from '../clock';
-import { systemClock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
 import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } from '../policy/limits';
+import { coalesceNow, intervalSecs } from '../db/time';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -26,7 +26,7 @@ export function createActionService(
   config: GatewayConfig,
   policy: PolicyFn,
   catalog: ToolCatalog,
-  clock: Clock = systemClock,
+  clock?: Clock,
 ): ActionService {
   return { propose: (input) => propose(pool, config, policy, catalog, clock, input) };
 }
@@ -36,11 +36,15 @@ async function propose(
   config: GatewayConfig,
   policy: PolicyFn,
   catalog: ToolCatalog,
-  clock: Clock,
+  clock: Clock | undefined,
   input: ProposeInput,
 ): Promise<ProposeResult> {
   const { actorId, idempotencyKey, toolName, payload, advisorySignal } = input;
-  const now = input.now ?? clock.now();
+
+  // clockOverride: produced once from the injected test clock (null in production).
+  // All temporal SQL uses COALESCE(clockOverride::timestamptz, clock_timestamp())
+  // so production always derives time from the DB and tests can override.
+  const clockOverride: Date | null = clock?.now() ?? null;
 
   const toolDef = catalog.lookup(toolName);
   if (!toolDef) return { kind: 'tool_not_found' };
@@ -58,15 +62,16 @@ async function propose(
   const aad = makeAad(actorId, idempotencyKey, toolName, catalogVersion);
   const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, canonical, aad);
   const correlationId = randomUUID();
-  const ttlExpiresAt = new Date(now.getTime() + config.defaultTtlSeconds * 1000);
 
   // Cheap pre-INSERT check: if this actor has more than 2× the grind cap
   // (PRE_CHECK_CAP runs) in the last 10 minutes, reject with no writes — no run row,
   // no audit event.  The in-transaction grind cap remains authoritative.
-  const preCheckWindow = new Date(now.getTime() - PRE_CHECK_WINDOW_MS);
+  // Uses DB time so instances with skewed JS clocks agree on the window boundary.
   const { rows: preCheckRows } = await pool.query<{ cnt: string }>(
-    `SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1 AND created_at >= $2`,
-    [actorId, preCheckWindow],
+    `SELECT COUNT(*) AS cnt FROM action_runs
+     WHERE actor_id = $1
+       AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+    [actorId, clockOverride, PRE_CHECK_WINDOW_MS / 1000],
   );
   if (Number(preCheckRows[0].cnt) > PRE_CHECK_CAP) {
     return { kind: 'rate_limited' };
@@ -83,16 +88,17 @@ async function propose(
       `INSERT INTO action_runs
          (idempotency_key, correlation_id, tool_name, action_class, actor_id,
           payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9, $10, $11)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9,
+               ${coalesceNow('$10')} + ${intervalSecs('$11')}, $12)
        ON CONFLICT (actor_id, idempotency_key) DO NOTHING
        RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
       [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
-       hash, encrypted, payloadKeyId, toolDef.riskTier, ttlExpiresAt, catalogVersion],
+       hash, encrypted, payloadKeyId, toolDef.riskTier, clockOverride, config.defaultTtlSeconds, catalogVersion],
     );
 
     if (inserted.length === 0) {
       // Reuse the same client — no second pool acquire while one client is held.
-      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, payload, toolName, clock);
+      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, payload, toolName, clockOverride, clock);
     }
 
     const run = inserted[0];
@@ -124,7 +130,7 @@ async function propose(
       idempotencyKey,
       payload,
       advisorySignal,
-      now,
+      clockOverride,
     }, client);
 
     const result = await applyEventTx(
@@ -143,7 +149,7 @@ async function propose(
       await client.query(
         `INSERT INTO pending_approval (correlation_id, action_run_id, payload_hash, ttl_expires_at)
          VALUES ($1, $2, $3, $4)`,
-        [run.correlation_id, run.id, hash, ttlExpiresAt],
+        [run.correlation_id, run.id, hash, run.ttl_expires_at],
       );
     }
 
@@ -153,7 +159,7 @@ async function propose(
     await client.query('COMMIT');
 
     if (result.state === 'pending_approval') {
-      return { kind: 'pending_approval', correlationId: run.correlation_id, ttlExpiresAt };
+      return { kind: 'pending_approval', correlationId: run.correlation_id, ttlExpiresAt: run.ttl_expires_at };
     }
     if (result.state === 'blocked') {
       return { kind: 'blocked', correlationId: run.correlation_id, reason: result.reason! };
@@ -183,7 +189,8 @@ async function handleIdempotentConflict(
   idempotencyKey: string,
   payload: Record<string, unknown>,
   toolName: string,
-  clock: Clock,
+  clockOverride: Date | null,
+  clock: Clock | undefined,
 ): Promise<ProposeResult> {
   const { rows } = await client.query<{
     id: string; correlation_id: string; current_state: string;
@@ -211,13 +218,12 @@ async function handleIdempotentConflict(
     await client.query('ROLLBACK');
 
     // Cap check — reuse the same client (no active transaction needed).
-    // Window start computed from the injected clock so the query uses a parameter.
-    const windowStart = new Date(clock.now().getTime() - MISMATCH_WINDOW_MS);
+    // Window computed in DB time via COALESCE so instances with skewed JS clocks agree.
     const { rows: capRows } = await client.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
-         AND created_at >= $2`,
-      [actorId, windowStart],
+         AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+      [actorId, clockOverride, MISMATCH_WINDOW_MS / 1000],
     );
     if (Number(capRows[0].cnt) >= MISMATCH_CAP) {
       return { kind: 'idempotent_mismatch_capped' };

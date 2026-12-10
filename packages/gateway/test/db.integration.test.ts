@@ -154,7 +154,7 @@ test.each([
 test('concurrent approve + reject: exactly one wins, queue row removed', async () => {
   const id = await newPendingRun();
   const results = await Promise.all([
-    applyEvent(gw, id, { type: 'approve', approverId: 'human-1', payloadHash: 'a'.repeat(64), now: new Date() }, KEY),
+    applyEvent(gw, id, { type: 'approve', approverId: 'human-1', payloadHash: 'a'.repeat(64) }, KEY),
     applyEvent(gw, id, { type: 'reject', approverId: 'human-2' }, KEY),
   ]);
   expect(results.filter(r => r.ok)).toHaveLength(1);
@@ -165,7 +165,7 @@ test('concurrent approve + reject: exactly one wins, queue row removed', async (
 
 test('self-approval is refused by the machine and by the DB constraint', async () => {
   const id = await newPendingRun('agent-1');
-  expect(await applyEvent(gw, id, { type: 'approve', approverId: 'agent-1', payloadHash: 'a'.repeat(64), now: new Date() }, KEY))
+  expect(await applyEvent(gw, id, { type: 'approve', approverId: 'agent-1', payloadHash: 'a'.repeat(64) }, KEY))
     .toEqual({ ok: false, reason: ReasonCode.SELF_APPROVAL_FORBIDDEN });
   await expect(admin.query(`UPDATE action_runs SET approved_by = actor_id WHERE id = $1`, [id])).rejects.toThrow(/no_self_approval/);
 });

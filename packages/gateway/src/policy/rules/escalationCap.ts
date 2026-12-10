@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { ReasonCode } from '../../errors/codes';
 import type { PolicyVerdict } from '../types';
 import { ESCALATION_CAP, ESCALATION_WINDOW_MS, GRIND_CAP, GRIND_WINDOW_MS } from '../limits';
+import { coalesceNow, intervalSecs } from '../../db/time';
 
 /**
  * Dual-check rule.
@@ -18,15 +19,15 @@ import { ESCALATION_CAP, ESCALATION_WINDOW_MS, GRIND_CAP, GRIND_WINDOW_MS } from
 export async function escalationCapRule(
   client: PoolClient,
   actorId: string,
-  now: Date,
+  clockOverride: Date | null,
 ): Promise<PolicyVerdict[]> {
   const verdicts: PolicyVerdict[] = [];
 
-  const escalationWindowStart = new Date(now.getTime() - ESCALATION_WINDOW_MS);
   const { rows: escRows } = await client.query<{ cnt: string }>(
     `SELECT count(*) AS cnt FROM audit_events
-     WHERE actor_id = $1 AND event_type = 'escalated' AND created_at > $2`,
-    [actorId, escalationWindowStart],
+     WHERE actor_id = $1 AND event_type = 'escalated'
+       AND created_at > ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+    [actorId, clockOverride, ESCALATION_WINDOW_MS / 1000],
   );
   if (Number(escRows[0].cnt) >= ESCALATION_CAP) {
     verdicts.push({ rule: 'escalationCap', outcome: 'block', reason: ReasonCode.BLOCKED_ESCALATION_CAP });
@@ -34,11 +35,11 @@ export async function escalationCapRule(
     verdicts.push({ rule: 'escalationCap', outcome: 'allow' });
   }
 
-  const grindWindowStart = new Date(now.getTime() - GRIND_WINDOW_MS);
   const { rows: grindRows } = await client.query<{ cnt: string }>(
     `SELECT count(*) AS cnt FROM action_runs
-     WHERE actor_id = $1 AND created_at > $2`,
-    [actorId, grindWindowStart],
+     WHERE actor_id = $1
+       AND created_at > ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+    [actorId, clockOverride, GRIND_WINDOW_MS / 1000],
   );
   if (Number(grindRows[0].cnt) > GRIND_CAP) {
     verdicts.push({ rule: 'grindCap', outcome: 'block', reason: ReasonCode.BLOCKED_IDEMPOTENCY_GRIND });

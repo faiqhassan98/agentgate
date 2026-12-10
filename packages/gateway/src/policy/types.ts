@@ -16,7 +16,7 @@ export interface PolicyParams {
   idempotencyKey: string;
   payload: unknown;
   advisorySignal?: { confidence: number };
-  now: Date;
+  clockOverride: Date | null;
 }
 
 export interface PolicyOutput {

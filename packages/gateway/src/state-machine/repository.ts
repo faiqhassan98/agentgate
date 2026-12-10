@@ -4,13 +4,31 @@ import { ReasonCode } from '../errors/codes';
 import { appendAuditEvent } from '../audit/writer';
 import type { TxAudit } from '../audit/TxAudit';
 import { connectFromPool } from '../db/pool';
-import { Event, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
+import { Event, RepositoryEvent, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
 import type { Clock } from '../clock';
-import { systemClock } from '../clock';
 
 interface Row {
   id: string; tool_name: string; actor_id: string; payload_hash: string;
   current_state: State; ttl_expires_at: Date | null; approved_by: string | null;
+  db_now: Date;
+}
+
+/**
+ * Builds a full machine Event from a RepositoryEvent by injecting DB-derived time
+ * into approve/expire events. The machine's `now: Date` stays REQUIRED so the
+ * pure transition function is never called with undefined time.
+ *
+ * Fail-closed: if the DB clock read returns something that is not a valid Date,
+ * we throw rather than pass undefined to the machine (which would make
+ * `undefined >= ttlExpiresAt` evaluate to false, silently approving expired runs).
+ */
+function withDbNow(ev: RepositoryEvent, dbNow: Date): Event {
+  if (!(dbNow instanceof Date) || isNaN(dbNow.getTime())) {
+    throw new Error('repository: DB clock unavailable — cannot determine TTL for approve/expire event');
+  }
+  if (ev.type === 'approve') return { ...ev, now: dbNow };
+  if (ev.type === 'expire') return { ...ev, now: dbNow };
+  return ev as Event;
 }
 
 const snapshot = (r: Row): RunSnapshot => ({
@@ -31,19 +49,22 @@ export type ApplyResult =
  * than appended immediately, keeping the chain-head lock window short.
  */
 export async function applyEventTx(
-  client: PoolClient, runId: string, ev: Event, auditKey: KeyRing<string>,
+  client: PoolClient, runId: string, ev: RepositoryEvent, auditKey: KeyRing<string>,
   extraMetadata?: Record<string, unknown>,
   txAudit?: TxAudit,
-  clock: Clock = systemClock,
+  clock?: Clock,
 ): Promise<ApplyResult> {
   const { rows } = await client.query<Row>(
-    'SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by FROM action_runs WHERE id = $1',
+    `SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by,
+            clock_timestamp() AS db_now
+     FROM action_runs WHERE id = $1`,
     [runId],
   );
   if (!rows[0]) return { ok: false, reason: ReasonCode.INVALID_TRANSITION };
   const run = rows[0];
 
-  const res = transition(snapshot(run), ev);
+  const resolvedEv = withDbNow(ev, run.db_now);
+  const res = transition(snapshot(run), resolvedEv);
   if (!res.ok) return res;
 
   // NULL out the encrypted payload once it can no longer be needed: terminal states and
@@ -81,8 +102,8 @@ export async function applyEventTx(
  * commits on success or rolls back on failure / error.
  */
 export async function applyEvent(
-  pool: Pool, runId: string, ev: Event, auditKey: KeyRing<string>,
-  clock: Clock = systemClock,
+  pool: Pool, runId: string, ev: RepositoryEvent, auditKey: KeyRing<string>,
+  clock?: Clock,
 ): Promise<ApplyResult> {
   const client = await connectFromPool(pool);
   try {
@@ -102,8 +123,11 @@ export async function applyEvent(
   }
 }
 
-function actorFor(ev: Event, runActor: string): string {
+function actorFor(ev: RepositoryEvent, runActor: string): string {
   return ev.type === 'approve' || ev.type === 'reject' ? ev.approverId : runActor;
 }
 
 export const isTerminal = (s: State) => TERMINAL_STATES.has(s);
+
+// Exported for unit testing only — do not use in application code.
+export { withDbNow as withDbNow_TEST_ONLY };

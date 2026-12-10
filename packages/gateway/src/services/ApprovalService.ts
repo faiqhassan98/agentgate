@@ -5,7 +5,6 @@ import { bindingHash } from '../audit/canonical';
 import { applyEvent } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
 import type { Clock } from '../clock';
-import { systemClock } from '../clock';
 import type {
   ApproveInput, ApproveResult,
   GetDetailInput, GetDetailResult,
@@ -23,7 +22,7 @@ export interface ApprovalService {
 export function createApprovalService(
   pool: Pool,
   config: GatewayConfig,
-  clock: Clock = systemClock,
+  clock?: Clock,
 ): ApprovalService {
   return {
     getStatus: (input) => getStatus(pool, input),
@@ -107,7 +106,7 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
   };
 }
 
-async function approve(pool: Pool, config: GatewayConfig, clock: Clock, input: ApproveInput): Promise<ApproveResult> {
+async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: ApproveInput): Promise<ApproveResult> {
   const run = await findRun(pool, input.correlationId);
   if (!run) return { kind: 'not_found' };
 
@@ -148,7 +147,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock, input: A
     type: 'approve',
     approverId: input.approverId,
     payloadHash: input.bindingHash,
-    now: clock.now(),
+    // no `now` — repository injects clock_timestamp() from the DB row lock query
   }, config.auditHmacKeys, clock);
 
   if (!result.ok) {

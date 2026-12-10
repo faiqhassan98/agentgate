@@ -8,9 +8,15 @@ import { assertJsonbSafe } from './jsonbSafe';
  * Acquires the chain-head FOR UPDATE lock once, computes all HMAC chain links in
  * memory, inserts all rows in a single statement, and updates the head once.
  *
- * The timestamp is taken AFTER the lock so seq_no order matches created_at order
- * even when multiple batches are flushed concurrently — the lock serialises
- * flushes and each batch gets clock.now() at the moment it holds the lock.
+ * Timestamp strategy (DB is the single time authority):
+ *   - Production (clock not provided): reads clock_timestamp() in the SAME
+ *     statement as the FOR UPDATE so the time is captured while holding the lock.
+ *     Monotonic clamp: if the previous event's created_at is LATER than db_now
+ *     (NTP step-back), the batch is stamped with that previous time instead,
+ *     preserving non-decreasing created_at order across the chain.
+ *   - Tests (clock provided): clock.now() is called AFTER the lock query returns,
+ *     preserving the invariant that spy-clock tests can verify — the timestamp is
+ *     always taken after the chain-head lock is acquired.
  *
  * An empty inputs array is a no-op: the lock is never taken.
  */
@@ -18,7 +24,7 @@ export async function batchFlush(
   client: PoolClient,
   inputs: AuditEventInput[],
   keyRing: KeyRing<string>,
-  clock: Clock,
+  clock?: Clock,
 ): Promise<ChainedEvent[]> {
   if (inputs.length === 0) return [];
 
@@ -27,12 +33,28 @@ export async function batchFlush(
     assertJsonbSafe(input.metadata);
   }
 
-  const { rows } = await client.query<{ seq_no: string; event_hash: string }>(
-    'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE',
+  const { rows } = await client.query<{
+    seq_no: string; event_hash: string;
+    db_now: Date; prev_created_at: Date | null;
+  }>(
+    `SELECT h.seq_no, h.event_hash,
+            clock_timestamp() AS db_now,
+            (SELECT created_at FROM audit_events WHERE seq_no = h.seq_no) AS prev_created_at
+     FROM audit_chain_head h WHERE h.id = 1 FOR UPDATE`,
   );
   if (rows.length !== 1) throw new Error('audit_chain_head missing — run migrations');
 
-  const now = clock.now();
+  let now: Date;
+  if (clock) {
+    // Test path: injected clock wins; called AFTER the lock query so spy-clock
+    // tests can verify the timestamp is taken after the FOR UPDATE.
+    now = clock.now();
+  } else {
+    // Production path: use DB wall-clock, clamped to prevent NTP step-backs.
+    const dbNow = rows[0].db_now;
+    const prevCreatedAt = rows[0].prev_created_at;
+    now = prevCreatedAt && prevCreatedAt > dbNow ? prevCreatedAt : dbNow;
+  }
   let head = { seqNo: Number(rows[0].seq_no), eventHash: rows[0].event_hash };
   const events: ChainedEvent[] = [];
   for (const input of inputs) {
@@ -77,7 +99,7 @@ export async function batchFlush(
  * matches created_at order.
  */
 export async function appendAuditEvent(
-  client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, clock: Clock,
+  client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, clock?: Clock,
 ): Promise<ChainedEvent> {
   const [ev] = await batchFlush(client, [input], keyRing, clock);
   return ev;
