@@ -15,6 +15,7 @@ Read `docs/design.md` before any design or implementation work. It is the locked
 - Use `ReasonCode` from `src/errors/codes.ts` for every block/escalate/failure reason.
 - Add tests with every change. Property tests (fast-check) for anything touching transitions.
 - Do not run `npm audit fix --force`. Keep TypeScript on v5 (ts-jest does not support v7).
+- No regex with unbounded quantifiers (`+`, `*`, or `{n,}` with no upper bound) on user-controlled input. Gate per-character scans with a cheap string check (e.g. `str.includes('@')`) before running the regex.
 
 ## Commands
 ```bash

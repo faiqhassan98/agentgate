@@ -32,14 +32,18 @@ function isPiiKey(raw: string): boolean {
   return false;
 }
 
-// Patterns applied to every string value encountered in the payload
-const EMAIL_RE   = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
-// Only explicit phone formats — not bare digit strings or version/timestamp patterns
-const PHONE_RE   = /(?:\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/;
-const SSN_RE     = /\b\d{3}-\d{2}-\d{4}\b/;
+// Bounded email regex: local part ≤64 chars (RFC 5321), each domain label ≤63 chars,
+// up to 10 labels. Only tested when '@' is present to avoid scanning long strings.
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,63}\b/;
+// Phone: bounded digit groups prevent backtracking on long digit strings.
+const PHONE_RE = /(?:\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/;
+// SSN: fully anchored with \b, no ambiguous quantifiers.
+const SSN_RE   = /\b\d{3}-\d{2}-\d{4}\b/;
 
 function hasPiiPattern(value: string): boolean {
-  return EMAIL_RE.test(value) || PHONE_RE.test(value) || SSN_RE.test(value);
+  // Gate email regex on '@' presence to avoid scanning long strings without it.
+  if (value.includes('@') && EMAIL_RE.test(value)) return true;
+  return PHONE_RE.test(value) || SSN_RE.test(value);
 }
 
 /**
