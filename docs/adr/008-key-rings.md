@@ -50,8 +50,23 @@ the verifier would skip.
 2. Update `*_ACTIVE_KEY_ID` to the new key ID.
 3. Deploy. New events are written with the new key; old events remain
    verifiable via the still-present old key.
-4. After confirming all in-flight operations have committed, remove the
-   old key from the ring.
+4. See the retirement rules below before removing any key.
+
+**Key retirement rules (the two key types differ):**
+
+*Payload encryption keys* can be retired once no non-terminal `action_run`
+references the old `payload_key_id`. Terminal states (`executed`, `failed`,
+`blocked`, `rejected`, `expired`) have their `payload_encrypted` field wiped
+by the state machine, so a terminal run no longer needs the key. Query
+`action_runs WHERE payload_key_id = $old AND current_state NOT IN (terminal
+states)` before removing a payload key; retire it only when the result is
+empty.
+
+*Audit HMAC keys* must **never be deleted** as long as any `audit_event` row
+was signed with them. Because audit events are append-only and permanent,
+removing an HMAC key irreversibly breaks chain verification for all events
+signed with that key. Treat HMAC keys as write-once: add new ones for
+rotation, but never remove old ones from the key ring.
 
 ## Consequences
 
@@ -60,5 +75,8 @@ the verifier would skip.
 - The audit log grows by one `hmac_key_id` column, but this is small.
 - `verifyChain` must carry the full key ring — a single key parameter is
   insufficient.
-- Operators must retain old key material until after rotation is confirmed
-  complete, or historical events will become unverifiable.
+- Payload keys have a clear retirement condition and can be removed after
+  all non-terminal runs referencing them are resolved.
+- Audit HMAC keys accumulate in the key ring permanently. Operators should
+  treat the HMAC key ring as append-only configuration and plan key-ring size
+  accordingly.
