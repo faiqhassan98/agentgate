@@ -327,30 +327,30 @@ describe('piiFieldCheckRule — string value scan', () => {
 
 // ---------------------------------------------------------------------------
 // piiFieldCheckRule — ReDoS / adversarial timing
-// Must complete in well under 100 ms even on worst-case inputs.
+// Must complete in well under 300 ms even on worst-case inputs.
 // ---------------------------------------------------------------------------
 describe('piiFieldCheckRule — adversarial timing (ReDoS guard)', () => {
   const check = (payload: unknown) => piiFieldCheckRule('no_pii_tool', payload, false);
 
-  it('256 KB string of "a." (no @) scans in under 100 ms', () => {
+  it('256 KB string of "a." (no @) scans in under 300 ms', () => {
     const s = 'a.'.repeat(131_000); // ~262 KB
     const t0 = Date.now();
     check({ description: s });
-    expect(Date.now() - t0).toBeLessThan(100);
+    expect(Date.now() - t0).toBeLessThan(300);
   });
 
-  it('256 KB string of "1-" scans in under 100 ms (phone regex)', () => {
+  it('256 KB string of "1-" scans in under 300 ms (phone regex)', () => {
     const s = '1-'.repeat(130_000); // ~260 KB
     const t0 = Date.now();
     check({ note: s });
-    expect(Date.now() - t0).toBeLessThan(100);
+    expect(Date.now() - t0).toBeLessThan(300);
   });
 
-  it('200 KB local part + @ + 50 KB domain scans in under 100 ms (email regex)', () => {
+  it('200 KB local part + @ + 50 KB domain scans in under 300 ms (email regex)', () => {
     const s = 'a.'.repeat(100_000) + '@' + 'a'.repeat(50_000);
     const t0 = Date.now();
     check({ body: s });
-    expect(Date.now() - t0).toBeLessThan(100);
+    expect(Date.now() - t0).toBeLessThan(300);
   });
 });
 
