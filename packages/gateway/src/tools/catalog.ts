@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { canonicalize } from '../audit/canonical';
-import { registerTool } from './registry';
+import { ToolCatalog } from './registry';
 import type { ToolDef, ActionClass } from './registry';
 
 interface CatalogEntry {
@@ -22,12 +22,14 @@ export interface LoadCatalogResult {
   version: string;
   /** Parsed catalog JSON, suitable for inserting into tool_catalogs.content. */
   content: CatalogFile;
+  /** Instance-based catalog; pass this to createApp / createActionService. */
+  catalog: ToolCatalog;
 }
 
 /**
- * Reads the JSON catalog at filePath, validates and registers every tool via
- * registerTool (throws on any invalid definition — boot fails), and returns
- * the catalog_version (hex sha256 of canonical JSON) plus the parsed content.
+ * Reads the JSON catalog at filePath, validates and registers every tool, and returns
+ * the catalog_version (hex sha256 of canonical JSON), the parsed content, and an
+ * injected ToolCatalog instance. Throws on any invalid definition — boot fails.
  *
  * catalog_version is computed from the raw parsed file so it is stable across
  * whitespace changes in the JSON source.
@@ -45,6 +47,8 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
     throw new Error(`loadCatalog: catalog at ${filePath} must have a non-empty 'tools' array`);
   }
 
+  const catalog = new ToolCatalog();
+
   for (const entry of parsed.tools) {
     const def: ToolDef = {
       actionClass: entry.actionClass,
@@ -54,12 +58,12 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
       resourceAllowlist: entry.resourceAllowlist,
       piiAllowed: entry.piiAllowed,
     };
-    registerTool(entry.name, def);
+    catalog.register(entry.name, def);
   }
 
   const version = createHash('sha256')
     .update(canonicalize(parsed))
     .digest('hex');
 
-  return { version, content: parsed };
+  return { version, content: parsed, catalog };
 }

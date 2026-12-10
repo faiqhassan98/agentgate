@@ -5,16 +5,18 @@ import { parameterSchemaRule } from '../src/policy/rules/parameterSchema';
 import { resourceAllowlistRule } from '../src/policy/rules/resourceAllowlist';
 import { piiFieldCheckRule } from '../src/policy/rules/piiFieldCheck';
 import { advisorySignalRule } from '../src/policy/rules/advisorySignal';
-import { registerTool, clearRegistry } from '../src/tools/registry';
+import { ToolCatalog } from '../src/tools/registry';
 import { ReasonCode } from '../src/errors/codes';
 import type { PolicyVerdict } from '../src/policy/types';
 
 // ---------------------------------------------------------------------------
-// Tool registration for schema tests
+// Tool catalog for schema tests
 // ---------------------------------------------------------------------------
+let catalog: ToolCatalog;
+
 beforeAll(() => {
-  clearRegistry();
-  registerTool('schema_test_strict', {
+  catalog = new ToolCatalog();
+  catalog.register('schema_test_strict', {
     actionClass: 'write',
     riskTier: 2,
     schema: {
@@ -24,20 +26,20 @@ beforeAll(() => {
       additionalProperties: false,
     },
   });
-  registerTool('resource_test', {
+  catalog.register('resource_test', {
     actionClass: 'write',
     riskTier: 2,
     schema: { type: 'object', properties: { repo: { type: 'string' } }, additionalProperties: false },
     resourceField: 'repo',
     resourceAllowlist: ['org/allowed-repo'],
   });
-  registerTool('pii_allowed_tool', {
+  catalog.register('pii_allowed_tool', {
     actionClass: 'read',
     riskTier: 1,
     schema: { type: 'object', additionalProperties: false },
     piiAllowed: true,
   });
-  registerTool('no_pii_tool', {
+  catalog.register('no_pii_tool', {
     actionClass: 'read',
     riskTier: 1,
     schema: { type: 'object', additionalProperties: false },
@@ -47,38 +49,40 @@ beforeAll(() => {
 // ---------------------------------------------------------------------------
 // registerTool — schema additionalProperties: false enforcement
 // ---------------------------------------------------------------------------
-describe('registerTool — schema enforcement', () => {
-  // Top-level type check
+describe('ToolCatalog — schema enforcement', () => {
+  // Each test uses a fresh local catalog so names don't collide.
+  const freshCatalog = () => new ToolCatalog();
+
   it('schema {} → throws (missing type and additionalProperties)', () => {
-    expect(() => registerTool('_bad_empty', {
+    expect(() => freshCatalog().register('_bad_empty', {
       actionClass: 'read', riskTier: 1,
       schema: {},
     })).toThrow(/top-level schema/);
   });
 
   it('schema { type: "string" } → throws (non-object top-level type)', () => {
-    expect(() => registerTool('_bad_string_type', {
+    expect(() => freshCatalog().register('_bad_string_type', {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'string' },
     })).toThrow(/top-level schema/);
   });
 
   it('schema true → throws (non-object schema)', () => {
-    expect(() => registerTool('_bad_boolean', {
+    expect(() => freshCatalog().register('_bad_boolean', {
       actionClass: 'read', riskTier: 1,
       schema: true as unknown as Record<string, unknown>,
     })).toThrow(/top-level schema/);
   });
 
   it('loose top-level schema (additionalProperties omitted) → throws', () => {
-    expect(() => registerTool('_bad_top', {
+    expect(() => freshCatalog().register('_bad_top', {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', properties: { x: { type: 'string' } } },
     })).toThrow(/additionalProperties: false/);
   });
 
   it('loose nested property (nested object lacks additionalProperties: false) → throws', () => {
-    expect(() => registerTool('_bad_nested', {
+    expect(() => freshCatalog().register('_bad_nested', {
       actionClass: 'read', riskTier: 1,
       schema: {
         type: 'object',
@@ -91,7 +95,7 @@ describe('registerTool — schema enforcement', () => {
   });
 
   it('loose object inside items → throws', () => {
-    expect(() => registerTool('_bad_items', {
+    expect(() => freshCatalog().register('_bad_items', {
       actionClass: 'read', riskTier: 1,
       schema: {
         type: 'object',
@@ -107,7 +111,7 @@ describe('registerTool — schema enforcement', () => {
   });
 
   it('loose object inside $defs → throws', () => {
-    expect(() => registerTool('_bad_defs', {
+    expect(() => freshCatalog().register('_bad_defs', {
       actionClass: 'read', riskTier: 1,
       schema: {
         type: 'object',
@@ -120,7 +124,7 @@ describe('registerTool — schema enforcement', () => {
   });
 
   it('fully strict schema (all object nodes have additionalProperties: false) → registers ok', () => {
-    expect(() => registerTool('_good_strict', {
+    expect(() => freshCatalog().register('_good_strict', {
       actionClass: 'read', riskTier: 1,
       schema: {
         type: 'object',
@@ -161,25 +165,25 @@ describe('actionClassRule', () => {
 // ---------------------------------------------------------------------------
 describe('parameterSchemaRule', () => {
   it('valid payload → allow', () => {
-    expect(parameterSchemaRule('schema_test_strict', { x: 42 }).outcome).toBe('allow');
+    expect(parameterSchemaRule('schema_test_strict', { x: 42 }, catalog).outcome).toBe('allow');
   });
   it('missing required field → block BLOCKED_SCHEMA_INVALID', () => {
-    const v = parameterSchemaRule('schema_test_strict', {});
+    const v = parameterSchemaRule('schema_test_strict', {}, catalog);
     expect(v.outcome).toBe('block');
     expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
   });
   it('additional property → block BLOCKED_SCHEMA_INVALID', () => {
-    const v = parameterSchemaRule('schema_test_strict', { x: 1, extra: true });
+    const v = parameterSchemaRule('schema_test_strict', { x: 1, extra: true }, catalog);
     expect(v.outcome).toBe('block');
     expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
   });
   it('wrong type → block BLOCKED_SCHEMA_INVALID', () => {
-    const v = parameterSchemaRule('schema_test_strict', { x: 'not-a-number' });
+    const v = parameterSchemaRule('schema_test_strict', { x: 'not-a-number' }, catalog);
     expect(v.outcome).toBe('block');
     expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
   });
   it('unregistered tool → block BLOCKED_SCHEMA_INVALID (fails closed)', () => {
-    const v = parameterSchemaRule('no_such_tool_xyz', { x: 1 });
+    const v = parameterSchemaRule('no_such_tool_xyz', { x: 1 }, catalog);
     expect(v.outcome).toBe('block');
     expect(v.reason).toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
   });
@@ -190,20 +194,20 @@ describe('parameterSchemaRule', () => {
 // ---------------------------------------------------------------------------
 describe('resourceAllowlistRule', () => {
   it('allowed resource value → allow', () => {
-    expect(resourceAllowlistRule('resource_test', { repo: 'org/allowed-repo' }).outcome).toBe('allow');
+    expect(resourceAllowlistRule('resource_test', { repo: 'org/allowed-repo' }, catalog).outcome).toBe('allow');
   });
   it('disallowed resource value → block BLOCKED_RESOURCE_NOT_ALLOWED', () => {
-    const v = resourceAllowlistRule('resource_test', { repo: 'org/other-repo' });
+    const v = resourceAllowlistRule('resource_test', { repo: 'org/other-repo' }, catalog);
     expect(v.outcome).toBe('block');
     expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
   });
   it('missing resource field → block BLOCKED_RESOURCE_NOT_ALLOWED', () => {
-    const v = resourceAllowlistRule('resource_test', {});
+    const v = resourceAllowlistRule('resource_test', {}, catalog);
     expect(v.outcome).toBe('block');
     expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
   });
   it('tool with no resourceField → allow', () => {
-    expect(resourceAllowlistRule('schema_test_strict', { x: 1 }).outcome).toBe('allow');
+    expect(resourceAllowlistRule('schema_test_strict', { x: 1 }, catalog).outcome).toBe('allow');
   });
 });
 
@@ -494,24 +498,25 @@ describe('combineVerdicts — property tests', () => {
 });
 
 // ---------------------------------------------------------------------------
-// registerTool — duplicate name + immutability
+// ToolCatalog — duplicate name + immutability
 // ---------------------------------------------------------------------------
-describe('registerTool — duplicate and immutability', () => {
+describe('ToolCatalog — duplicate and immutability', () => {
   const UNIQUE = '_immut_test_tool';
+  let immutCatalog: ToolCatalog;
 
   beforeAll(() => {
-    clearRegistry();
-    registerTool(UNIQUE, {
+    immutCatalog = new ToolCatalog();
+    immutCatalog.register(UNIQUE, {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', additionalProperties: false, properties: { x: { type: 'number' } } },
       resourceAllowlist: ['a', 'b'],
     });
   });
 
-  afterAll(() => { clearRegistry(); });
+  afterAll(() => { immutCatalog.clear(); });
 
   it('duplicate registration throws', () => {
-    expect(() => registerTool(UNIQUE, {
+    expect(() => immutCatalog.register(UNIQUE, {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', additionalProperties: false },
     })).toThrow(/already registered/);
@@ -519,17 +524,15 @@ describe('registerTool — duplicate and immutability', () => {
 
   it('mutating original allowlist after registration has no effect on stored definition', () => {
     const original: string[] = ['a', 'b'];
-    clearRegistry();
-    registerTool('_immut_allowlist', {
+    const localCatalog = new ToolCatalog();
+    localCatalog.register('_immut_allowlist', {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', additionalProperties: false },
       resourceAllowlist: original,
     });
     original.push('injected');
-    // The stored definition must not reflect the mutation
-    const { lookupTool } = require('../src/tools/registry');
-    const stored = lookupTool('_immut_allowlist');
+    const stored = localCatalog.lookup('_immut_allowlist');
     expect(stored?.resourceAllowlist).not.toContain('injected');
-    clearRegistry();
+    localCatalog.clear();
   });
 });

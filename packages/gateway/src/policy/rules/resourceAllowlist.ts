@@ -1,13 +1,13 @@
 import { ReasonCode } from '../../errors/codes';
-import { lookupTool } from '../../tools/registry';
+import type { ToolCatalog } from '../../tools/registry';
 import type { PolicyVerdict } from '../types';
 
 /**
  * Checks payload[resourceField] against the tool's resourceAllowlist.
  * Missing, empty or disallowed value → block BLOCKED_RESOURCE_NOT_ALLOWED.
  */
-export function resourceAllowlistRule(toolName: string, payload: unknown): PolicyVerdict {
-  const def = lookupTool(toolName);
+export function resourceAllowlistRule(toolName: string, payload: unknown, catalog: ToolCatalog): PolicyVerdict {
+  const def = catalog.lookup(toolName);
   if (!def?.resourceField) {
     return { rule: 'resourceAllowlist', outcome: 'allow' };
   }

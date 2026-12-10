@@ -7,7 +7,7 @@ import { encryptPayload, makeAad } from '../crypto/payload';
 import { appendAuditEvent } from '../audit/writer';
 import { TxAudit } from '../audit/TxAudit';
 import { applyEventTx } from '../state-machine/repository';
-import { lookupTool } from '../tools/registry';
+import type { ToolCatalog } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
 import { TERMINAL_STATES } from '../state-machine/machine';
 import type { State } from '../state-machine/machine';
@@ -22,20 +22,22 @@ export function createActionService(
   pool: Pool,
   config: GatewayConfig,
   policy: PolicyFn,
+  catalog: ToolCatalog,
 ): ActionService {
-  return { propose: (input) => propose(pool, config, policy, input) };
+  return { propose: (input) => propose(pool, config, policy, catalog, input) };
 }
 
 async function propose(
   pool: Pool,
   config: GatewayConfig,
   policy: PolicyFn,
+  catalog: ToolCatalog,
   input: ProposeInput,
 ): Promise<ProposeResult> {
   const { actorId, idempotencyKey, toolName, payload, advisorySignal } = input;
   const now = input.now ?? new Date();
 
-  const toolDef = lookupTool(toolName);
+  const toolDef = catalog.lookup(toolName);
   if (!toolDef) return { kind: 'tool_not_found' };
 
   let canonical: string;

@@ -23,18 +23,6 @@ interface CompiledEntry {
   validate: ValidateFunction;
 }
 
-const REGISTRY = new Map<string, CompiledEntry>();
-
-/** Returns the tool definition or null for an unknown tool name. */
-export function lookupTool(name: string): ToolDef | null {
-  return REGISTRY.get(name)?.def ?? null;
-}
-
-/** Returns the compiled AJV validator for a tool, or null if not registered. */
-export function getValidator(name: string): ValidateFunction | null {
-  return REGISTRY.get(name)?.validate ?? null;
-}
-
 /**
  * Walks a JSON Schema recursively and throws if any object node
  * (type: 'object' or having a 'properties' key) lacks additionalProperties: false.
@@ -55,7 +43,6 @@ function enforceAdditionalPropertiesFalse(
     );
   }
 
-  // properties: each value is a sub-schema
   if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
     for (const [k, v] of Object.entries(schema.properties as Record<string, unknown>)) {
       if (v && typeof v === 'object' && !Array.isArray(v)) {
@@ -64,12 +51,10 @@ function enforceAdditionalPropertiesFalse(
     }
   }
 
-  // items: single schema (array tuple form uses prefixItems in JSON Schema draft 2020-12)
   if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
     enforceAdditionalPropertiesFalse(schema.items as Record<string, unknown>, `${path}.items`, seen);
   }
 
-  // prefixItems: array of schemas (JSON Schema 2020-12 tuple)
   if (Array.isArray(schema.prefixItems)) {
     for (let i = 0; i < (schema.prefixItems as unknown[]).length; i++) {
       const sub = (schema.prefixItems as unknown[])[i];
@@ -79,7 +64,6 @@ function enforceAdditionalPropertiesFalse(
     }
   }
 
-  // allOf / anyOf / oneOf: array of schemas
   for (const keyword of ['allOf', 'anyOf', 'oneOf'] as const) {
     if (Array.isArray(schema[keyword])) {
       const arr = schema[keyword] as unknown[];
@@ -92,7 +76,6 @@ function enforceAdditionalPropertiesFalse(
     }
   }
 
-  // $defs / definitions: map of named sub-schemas
   for (const keyword of ['$defs', 'definitions'] as const) {
     const defs = schema[keyword];
     if (defs && typeof defs === 'object' && !Array.isArray(defs)) {
@@ -104,7 +87,6 @@ function enforceAdditionalPropertiesFalse(
     }
   }
 
-  // additionalProperties as a schema object (not a boolean)
   if (
     schema.additionalProperties &&
     typeof schema.additionalProperties === 'object' &&
@@ -125,32 +107,69 @@ function deepFreeze<T>(val: T): T {
   return val;
 }
 
-/** Registers a tool definition and compiles its schema once.
- *  Throws if a tool with the same name is already registered.
- *  Throws if the top-level schema is not type:'object' with additionalProperties:false,
- *  or if any nested object node also lacks additionalProperties:false. */
-export function registerTool(name: string, def: ToolDef): void {
-  if (REGISTRY.has(name)) {
-    throw new Error(`tool('${name}') is already registered — duplicate registration is not allowed`);
+/**
+ * Instance-based tool catalog with no module-level mutable state.
+ * Production code receives a ToolCatalog via dependency injection from createApp.
+ * Tests instantiate their own ToolCatalog directly.
+ */
+export class ToolCatalog {
+  private readonly entries = new Map<string, CompiledEntry>();
+
+  /**
+   * Registers a tool definition and compiles its schema once.
+   * Throws if a tool with the same name is already registered.
+   * Throws if the top-level schema is not type:'object' with additionalProperties:false,
+   * or if any nested object node also lacks additionalProperties:false.
+   */
+  register(name: string, def: ToolDef): void {
+    if (this.entries.has(name)) {
+      throw new Error(`tool('${name}') is already registered — duplicate registration is not allowed`);
+    }
+    if (
+      typeof def.schema !== 'object' ||
+      def.schema === null ||
+      def.schema.type !== 'object' ||
+      def.schema.additionalProperties !== false
+    ) {
+      throw new Error(
+        `tool('${name}') top-level schema must be { type: 'object', additionalProperties: false, ... }` +
+        ` — got type=${JSON.stringify(def.schema?.type)}, additionalProperties=${JSON.stringify((def.schema as Record<string,unknown>)?.additionalProperties)}`,
+      );
+    }
+    enforceAdditionalPropertiesFalse(def.schema, `tool('${name}').schema`, new WeakSet());
+    const frozen = deepFreeze(structuredClone(def));
+    const validate = ajv.compile(frozen.schema);
+    this.entries.set(name, { def: frozen, validate });
   }
-  if (
-    typeof def.schema !== 'object' ||
-    def.schema === null ||
-    def.schema.type !== 'object' ||
-    def.schema.additionalProperties !== false
-  ) {
-    throw new Error(
-      `tool('${name}') top-level schema must be { type: 'object', additionalProperties: false, ... }` +
-      ` — got type=${JSON.stringify(def.schema?.type)}, additionalProperties=${JSON.stringify((def.schema as Record<string,unknown>)?.additionalProperties)}`,
-    );
+
+  /** Returns the tool definition or null for an unknown tool name. */
+  lookup(name: string): ToolDef | null {
+    return this.entries.get(name)?.def ?? null;
   }
-  enforceAdditionalPropertiesFalse(def.schema, `tool('${name}').schema`, new WeakSet());
-  const frozen = deepFreeze(structuredClone(def));
-  const validate = ajv.compile(frozen.schema);
-  REGISTRY.set(name, { def: frozen, validate });
+
+  /** Returns the compiled AJV validator for a tool, or null if not registered. */
+  getValidator(name: string): ValidateFunction | null {
+    return this.entries.get(name)?.validate ?? null;
+  }
+
+  /** Clears all registered tools. For use in tests only. */
+  clear(): void {
+    this.entries.clear();
+  }
 }
 
-/** Clears all registered tools. For use in tests only. */
-export function clearRegistry(): void {
-  REGISTRY.clear();
-}
+// ---------------------------------------------------------------------------
+// Module-level convenience shims — for use in tests only.
+// Production code receives an injected ToolCatalog via createApp/createActionService.
+// ---------------------------------------------------------------------------
+
+const _defaultCatalog = new ToolCatalog();
+
+/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
+export function registerTool(name: string, def: ToolDef): void { _defaultCatalog.register(name, def); }
+/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
+export function lookupTool(name: string): ToolDef | null { return _defaultCatalog.lookup(name); }
+/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
+export function getValidator(name: string): ValidateFunction | null { return _defaultCatalog.getValidator(name); }
+/** @deprecated Use an injected ToolCatalog in production code. Test helper only. */
+export function clearRegistry(): void { _defaultCatalog.clear(); }

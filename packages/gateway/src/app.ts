@@ -9,11 +9,17 @@ import { approvalRouter } from './routes/approval';
 import { createActionService } from './services/ActionService';
 import { createApprovalService } from './services/ApprovalService';
 import { createPolicyEngine } from './policy/engine';
+import type { ToolCatalog } from './tools/registry';
 import type { PolicyFn } from './policy/types';
 
-export function createApp(config: GatewayConfig, pool: Pool, policy?: PolicyFn): express.Application {
-  const resolvedPolicy = policy ?? createPolicyEngine(config);
-  const actionService  = createActionService(pool, config, resolvedPolicy);
+export function createApp(
+  config: GatewayConfig,
+  pool: Pool,
+  catalog: ToolCatalog,
+  policy?: PolicyFn,
+): express.Application {
+  const resolvedPolicy = policy ?? createPolicyEngine(config, catalog);
+  const actionService  = createActionService(pool, config, resolvedPolicy, catalog);
   const approvalService = createApprovalService(pool, config);
 
   const app = express();

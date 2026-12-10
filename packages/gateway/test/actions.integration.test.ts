@@ -4,7 +4,7 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { clearRegistry } from '../src/tools/registry';
+import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
@@ -25,9 +25,10 @@ const AUDIT_KEY      = 'test-audit-key-that-is-32-chars!!';
 
 let pool: Pool;
 let config: GatewayConfig;
+let catalog: ToolCatalog;
 
 function makeApp(policy?: PolicyFn) {
-  return createApp(config, pool, policy);
+  return createApp(config, pool, catalog, policy);
 }
 
 function agentHeaders() {
@@ -58,8 +59,7 @@ beforeAll(async () => {
   // Apply migrations in order
   await resetAndMigrate(pool);
 
-  clearRegistry();
-  loadCatalog(FIXTURES_CATALOG);
+  catalog = loadCatalog(FIXTURES_CATALOG).catalog;
 });
 
 afterAll(async () => {
@@ -402,8 +402,8 @@ describe('TxAudit — concurrent proposals from different actors do not share ad
     const actorAConfig = { ...config };
     const actorBConfig = { ...config };
 
-    const appA = createApp(actorAConfig, pool, appA_Policy);
-    const appB = createApp(actorBConfig, pool, appB_Policy);
+    const appA = createApp(actorAConfig, pool, catalog, appA_Policy);
+    const appB = createApp(actorBConfig, pool, catalog, appB_Policy);
 
     const [rA, rB] = await Promise.all([
       request(appA).post('/actions').set(agentHeaders())
@@ -473,7 +473,7 @@ describe('POST /actions — idempotency mismatch: single-client constraint', () 
       max: 2,
       connectionTimeoutMillis: 2000,
     });
-    const tightApp = createApp(config, tightPool);
+    const tightApp = createApp(config, tightPool, catalog);
 
     const baseKey = uniqueKey();
     // Create the initial run

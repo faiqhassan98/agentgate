@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { authenticate, requireRole } from '../src/auth/middleware';
 import { createApp } from '../src/app';
+import { ToolCatalog } from '../src/tools/registry';
 
 // Pool is required by createApp but auth tests never hit DB-using routes.
 const stubPool = {} as Pool;
@@ -164,7 +165,7 @@ describe('authenticate middleware', () => {
 
   beforeAll(() => {
     cfg = makeConfig();
-    app = createApp(cfg, stubPool);
+    app = createApp(cfg, stubPool, new ToolCatalog());
     // Protected test route
     app.get('/test', (_req, res) => res.json({ actorId: _req.identity.actorId, role: _req.identity.role }));
   });

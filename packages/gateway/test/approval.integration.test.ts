@@ -4,7 +4,7 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { clearRegistry } from '../src/tools/registry';
+import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
@@ -28,6 +28,7 @@ const AUDIT_KEY      = 'test-audit-key-that-is-32-chars!!';
 
 let pool: Pool;
 let config: GatewayConfig;
+let catalog: ToolCatalog;
 
 function agentHeaders()    { return { Authorization: `Bearer ${AGENT_TOKEN}` }; }
 function approverHeaders() { return { Authorization: `Bearer ${APPROVER_TOKEN}` }; }
@@ -40,7 +41,7 @@ const escalatePolicy: PolicyFn = async () => ({
 });
 
 function makeApp(policy: PolicyFn = escalatePolicy) {
-  return createApp(config, pool, policy);
+  return createApp(config, pool, catalog, policy);
 }
 
 // ---------------------------------------------------------------------------
@@ -95,8 +96,7 @@ beforeAll(async () => {
   pool   = new Pool({ connectionString: DB_URL });
 
   await resetAndMigrate(pool);
-  clearRegistry();
-  loadCatalog(FIXTURES_CATALOG);
+  catalog = loadCatalog(FIXTURES_CATALOG).catalog;
 });
 
 afterAll(async () => { await pool.end(); });

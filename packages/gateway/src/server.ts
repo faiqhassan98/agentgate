@@ -3,14 +3,12 @@ import { join } from 'node:path';
 import { loadConfig } from './config';
 import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
-import { clearRegistry } from './tools/registry';
 
 export async function main(): Promise<void> {
   const config = loadConfig();
 
   const catalogPath = process.env.CATALOG_PATH
     ?? join(__dirname, '..', 'config', 'tools.json');
-  clearRegistry();
   const catalog = loadCatalog(catalogPath);
   config.catalogVersion = catalog.version;
   console.log(`tool catalog loaded: ${catalog.version.slice(0, 12)}… (${catalogPath})`);
@@ -57,7 +55,7 @@ export async function main(): Promise<void> {
     return;
   }
 
-  const app = createApp(config, pool);
+  const app = createApp(config, pool, catalog.catalog);
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? '127.0.0.1';
 

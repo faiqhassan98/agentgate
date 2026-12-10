@@ -8,7 +8,7 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig } from '../src/config';
-import { clearRegistry } from '../src/tools/registry';
+import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import { PoolTimeoutError, connectFromPool, isUnavailableError } from '../src/db/pool';
 
@@ -23,6 +23,7 @@ const ENC_KEY_HEX  = 'a'.repeat(64);
 const AUDIT_KEY    = 'test-audit-key-that-is-32-chars!!';
 
 let pool: Pool;
+let catalog: ToolCatalog;
 
 beforeAll(async () => {
   process.env.DATABASE_URL         = DB_URL;
@@ -37,8 +38,7 @@ beforeAll(async () => {
 
   pool = new Pool({ connectionString: DB_URL });
   await resetAndMigrate(pool);
-  clearRegistry();
-  loadCatalog(FIXTURES_CATALOG);
+  catalog = loadCatalog(FIXTURES_CATALOG).catalog;
 });
 
 afterAll(async () => { await pool.end(); });
@@ -84,7 +84,7 @@ test('statement_timeout on pg_sleep produces code 57014 and isUnavailableError i
 test('POST /actions returns 503 when the pool is exhausted', async () => {
   const tinyPool = new Pool({ connectionString: DB_URL, max: 1, connectionTimeoutMillis: 50 });
   const config = loadConfig();
-  const app = createApp(config, tinyPool);
+  const app = createApp(config, tinyPool, catalog);
 
   const held = await tinyPool.connect(); // block the only slot
   try {

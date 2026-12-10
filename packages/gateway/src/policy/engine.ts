@@ -1,6 +1,6 @@
 import type { PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
-import { lookupTool } from '../tools/registry';
+import type { ToolCatalog } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
 import type { Event } from '../state-machine/machine';
 import { circuitBreakerRule } from './rules/circuitBreaker';
@@ -39,7 +39,7 @@ export function combineVerdicts(verdicts: PolicyVerdict[]): Event {
  * add an escalated event — letting the count reach 11 before either is blocked. The lock
  * is transaction-scoped and released automatically on COMMIT/ROLLBACK.
  */
-export function createPolicyEngine(config: GatewayConfig): PolicyFn {
+export function createPolicyEngine(config: GatewayConfig, catalog: ToolCatalog): PolicyFn {
   const threshold = config.advisoryThreshold;
 
   return async function policyEngine(params: PolicyParams, client: PoolClient): Promise<PolicyOutput> {
@@ -62,9 +62,9 @@ export function createPolicyEngine(config: GatewayConfig): PolicyFn {
 
     verdicts.push(actionClassRule(actionClass));
 
-    verdicts.push(parameterSchemaRule(toolName, payload));
+    verdicts.push(parameterSchemaRule(toolName, payload, catalog));
 
-    verdicts.push(resourceAllowlistRule(toolName, payload));
+    verdicts.push(resourceAllowlistRule(toolName, payload, catalog));
 
     // Rule 5: escalation cap + grind cap (returns two verdicts)
     verdicts.push(...await escalationCapRule(client, actorId, now));
@@ -74,8 +74,7 @@ export function createPolicyEngine(config: GatewayConfig): PolicyFn {
     // which is conservative and correct — the cap verdict is simply overridden by combineVerdicts.
     verdicts.push(await rateCapRule(client, actorId, toolName, actionClass, now));
 
-    const toolDef = lookupTool(toolName);
-    const piiAllowed = toolDef?.piiAllowed ?? false;
+    const piiAllowed = catalog.lookup(toolName)?.piiAllowed ?? false;
     verdicts.push(piiFieldCheckRule(toolName, payload, piiAllowed));
 
     verdicts.push(advisorySignalRule(advisorySignal, threshold));

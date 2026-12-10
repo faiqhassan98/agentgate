@@ -4,7 +4,7 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
-import { registerTool, clearRegistry } from '../src/tools/registry';
+import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import { ReasonCode } from '../src/errors/codes';
 import type { PolicyFn } from '../src/routes/actions';
@@ -22,6 +22,7 @@ const AUDIT_KEY      = 'policy-audit-key-that-is-32-chars';
 
 let pool: Pool;
 let config: GatewayConfig;
+let catalog: ToolCatalog;
 
 function agentHeaders() {
   return { Authorization: `Bearer ${AGENT_TOKEN}` };
@@ -47,8 +48,7 @@ beforeAll(async () => {
 
   await resetAndMigrate(pool);
 
-  clearRegistry();
-  loadCatalog(FIXTURES_CATALOG);
+  catalog = loadCatalog(FIXTURES_CATALOG).catalog;
 });
 
 afterAll(async () => {
@@ -60,7 +60,7 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 describe('circuitBreakerRule (integration)', () => {
   it('no circuit_breaker row → not blocked', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' } });
     expect(res.body.status).not.toBe('blocked');
@@ -72,11 +72,11 @@ describe('circuitBreakerRule (integration)', () => {
       `INSERT INTO circuit_breaker (tool_name, tripped, reset_at) VALUES ('cb_test_tool', true, NULL)
        ON CONFLICT (tool_name) DO UPDATE SET tripped = true, reset_at = NULL`,
     );
-    registerTool('cb_test_tool', {
+    catalog.register('cb_test_tool', {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', additionalProperties: false },
     });
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'cb_test_tool', payload: {} });
     expect(res.status).toBe(200);
@@ -91,11 +91,11 @@ describe('circuitBreakerRule (integration)', () => {
        ON CONFLICT (tool_name) DO UPDATE SET tripped = true, reset_at = $1`,
       [future],
     );
-    registerTool('cb_future_tool', {
+    catalog.register('cb_future_tool', {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', additionalProperties: false },
     });
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'cb_future_tool', payload: {} });
     expect(res.body.status).toBe('blocked');
@@ -109,11 +109,11 @@ describe('circuitBreakerRule (integration)', () => {
        ON CONFLICT (tool_name) DO UPDATE SET tripped = true, reset_at = $1`,
       [past],
     );
-    registerTool('cb_past_tool', {
+    catalog.register('cb_past_tool', {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', additionalProperties: false },
     });
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'cb_past_tool', payload: {} });
     expect(res.body.status).not.toBe('blocked');
@@ -124,11 +124,11 @@ describe('circuitBreakerRule (integration)', () => {
       `INSERT INTO circuit_breaker (tool_name, tripped) VALUES ('cb_ok_tool', false)
        ON CONFLICT (tool_name) DO UPDATE SET tripped = false`,
     );
-    registerTool('cb_ok_tool', {
+    catalog.register('cb_ok_tool', {
       actionClass: 'read', riskTier: 1,
       schema: { type: 'object', additionalProperties: false },
     });
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'cb_ok_tool', payload: {} });
     expect(res.body.status).not.toBe('blocked');
@@ -140,7 +140,7 @@ describe('circuitBreakerRule (integration)', () => {
 // ---------------------------------------------------------------------------
 describe('parameterSchemaRule (integration)', () => {
   it('invalid payload → 200 blocked BLOCKED_SCHEMA_INVALID', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'write_tool', payload: { extra: true } });
     expect(res.body.status).toBe('blocked');
@@ -148,7 +148,7 @@ describe('parameterSchemaRule (integration)', () => {
   });
 
   it('valid payload → not blocked by schema', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'hello' } });
     expect(res.body.reason).not.toBe(ReasonCode.BLOCKED_SCHEMA_INVALID);
@@ -160,14 +160,14 @@ describe('parameterSchemaRule (integration)', () => {
 // ---------------------------------------------------------------------------
 describe('resourceAllowlistRule (integration)', () => {
   it('disallowed repo → blocked BLOCKED_RESOURCE_NOT_ALLOWED', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'resource_check_tool', payload: { repo: 'org/other' } });
     expect(res.body.status).toBe('blocked');
     expect(res.body.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
   });
   it('allowed repo → not blocked', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'resource_check_tool', payload: { repo: 'org/allowed' } });
     expect(res.body.reason).not.toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
@@ -179,7 +179,7 @@ describe('resourceAllowlistRule (integration)', () => {
 // ---------------------------------------------------------------------------
 describe('rateCapRule (integration)', () => {
   it('over write cap (20/min) → escalate ESCALATED_RATE_CAP', async () => {
-    registerTool('rate_write_tool', {
+    catalog.register('rate_write_tool', {
       actionClass: 'write', riskTier: 2,
       schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false },
     });
@@ -193,7 +193,7 @@ describe('rateCapRule (integration)', () => {
       [AGENT_ID, windowStart],
     );
 
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'rate_write_tool', payload: { n: 1 } });
     // Rate cap escalates → escalated or pending_approval (since write also escalates)
@@ -224,12 +224,12 @@ describe('escalationCapRule — concurrent requests', () => {
     process.env.AGENT_TOKEN = AGENT_TOKEN;
     process.env.AGENT_ID = AGENT_ID;
 
-    registerTool('esc_write', {
+    catalog.register('esc_write', {
       actionClass: 'write', riskTier: 2,
       schema: { type: 'object', properties: { i: { type: 'number' } }, additionalProperties: false },
     });
 
-    const app = createApp(capConfig, pool);
+    const app = createApp(capConfig, pool, catalog);
 
     const results = await Promise.all(
       Array.from({ length: 15 }, (_, i) =>
@@ -258,7 +258,7 @@ describe('escalationCapRule — concurrent requests', () => {
 // ---------------------------------------------------------------------------
 describe('advisory_signal validation', () => {
   it('invalid advisory_signal (NaN confidence) → 400', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: { confidence: NaN },
@@ -268,7 +268,7 @@ describe('advisory_signal validation', () => {
   });
 
   it('Infinity confidence → 400', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: { confidence: Infinity },
@@ -277,7 +277,7 @@ describe('advisory_signal validation', () => {
   });
 
   it('confidence -0.1 → 400', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: { confidence: -0.1 },
@@ -286,7 +286,7 @@ describe('advisory_signal validation', () => {
   });
 
   it('confidence 1.1 → 400', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: { confidence: 1.1 },
@@ -295,7 +295,7 @@ describe('advisory_signal validation', () => {
   });
 
   it('confidence is a string → 400', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: { confidence: 'high' },
@@ -304,7 +304,7 @@ describe('advisory_signal validation', () => {
   });
 
   it('missing confidence field → 400', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: {},
@@ -313,7 +313,7 @@ describe('advisory_signal validation', () => {
   });
 
   it('valid confidence 0.9 → accepted (not 400)', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: { confidence: 0.9 },
@@ -322,7 +322,7 @@ describe('advisory_signal validation', () => {
   });
 
   it('low confidence 0.3 causes escalation', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
       advisory_signal: { confidence: 0.3 },
@@ -337,7 +337,7 @@ describe('advisory_signal validation', () => {
       event: { type: 'policy_allow' },
       verdicts: [{ rule: 'test', outcome: 'allow' }],
     });
-    const app = createApp(config, pool, allowPolicy);
+    const app = createApp(config, pool, catalog, allowPolicy);
     const res = await request(app).post('/actions').set(agentHeaders()).send({
       idempotency_key: uniqueKey(), tool_name: 'read_tool', payload: { q: 'x' },
     });
@@ -351,7 +351,7 @@ describe('advisory_signal validation', () => {
 // ---------------------------------------------------------------------------
 describe('policy verdicts in audit metadata', () => {
   it('audit event for escalated run contains policy verdicts array', async () => {
-    const app = createApp(config, pool);
+    const app = createApp(config, pool, catalog);
     await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'write_tool', payload: { v: 1 } });
 
