@@ -80,15 +80,19 @@ agentgate speaks plain HTTP. Tokens, payloads and approval decisions must
 travel over HTTPS. Run behind a TLS-terminating reverse proxy (nginx, Caddy,
 a load balancer) in any environment beyond localhost.
 
-### Single-node only
+### Stateless replicas, per-process throttles
 
-There is no distributed lock or distributed rate-cap synchronisation. All
-replicas of agentgate must share one Postgres instance and one `agentgate_app`
-pool. Rate caps and escalation caps are enforced by that single database.
+agentgate is stateless: multiple replicas can run in parallel, all sharing one
+Postgres instance. DB-level caps (rate cap, escalation cap, grind cap) are
+enforced globally by that shared database. The in-process token bucket and
+in-flight counter (`createActorThrottle`) are **per-process** — an actor spread
+across two replicas gets two independent buckets. For strict per-actor burst
+control across replicas, run a single gateway process or move the token bucket
+into Postgres.
 
 ## Trade-offs
 
 | Trade-off | Decision in v0.1 | Rationale |
 |---|---|---|
-| `POST /actions` throughput | Serialised on the audit chain head per actor | `SELECT FOR UPDATE` on `audit_chain_head` guarantees a gap-free, tamper-evident `seq_no`. Throughput scales per-actor; a future version can shard by actor. |
+| `POST /actions` throughput | Audit chain serialised globally during the flush critical section | `SELECT FOR UPDATE` on `audit_chain_head` guarantees a gap-free, tamper-evident `seq_no` across all actors. With sharding as a future `hash_version 2`, each shard would get its own lock row, trading global ordering for horizontal scale. |
 | Database names | Dev: `agentgate`, integration tests: `agentgate_test` | Integration tests `DROP` and recreate the `public` schema; they must never point at the dev database. Set `DATABASE_URL` / `DATABASE_ADMIN_URL` accordingly. |

@@ -150,6 +150,24 @@ describe('loadConfig', () => {
     });
   });
 
+  it('throws when AGENT_ID exceeds 128 characters', () => {
+    withFull({ AGENT_ID: 'a'.repeat(129) }, () => {
+      expect(() => loadConfig()).toThrow(/AGENT_ID must be at most 128/);
+    });
+  });
+
+  it('throws when APPROVER_ID exceeds 128 characters', () => {
+    withFull({ APPROVER_ID: 'b'.repeat(129) }, () => {
+      expect(() => loadConfig()).toThrow(/APPROVER_ID must be at most 128/);
+    });
+  });
+
+  it('accepts AGENT_ID and APPROVER_ID of exactly 128 characters', () => {
+    withFull({ AGENT_ID: 'a'.repeat(128), APPROVER_ID: 'b'.repeat(128) }, () => {
+      expect(() => loadConfig()).not.toThrow();
+    });
+  });
+
   it('succeeds with valid config', () => {
     withFull({}, () => {
       expect(() => loadConfig()).not.toThrow();

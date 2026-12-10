@@ -130,6 +130,8 @@ export function loadConfig(): GatewayConfig {
   if (approverToken.length < 32) throw new Error('APPROVER_TOKEN must be at least 32 characters');
   if (agentToken === approverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
   if (agentId === approverId) throw new Error('AGENT_ID and APPROVER_ID must differ');
+  if (agentId.length > 128) throw new Error('AGENT_ID must be at most 128 characters');
+  if (approverId.length > 128) throw new Error('APPROVER_ID must be at most 128 characters');
   if (/[\x00-\x1f\x7f]/.test(agentId)) throw new Error('AGENT_ID must not contain control characters');
   if (/[\x00-\x1f\x7f]/.test(approverId)) throw new Error('APPROVER_ID must not contain control characters');
 
