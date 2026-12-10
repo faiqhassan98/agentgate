@@ -18,6 +18,7 @@ const arbEvent: fc.Arbitrary<Event> = fc.oneof(
   fc.constantFrom(HASH, 'h-other').map((payloadHash): Event => ({ type: 'start_execution', payloadHash })),
   fc.constant<Event>({ type: 'execution_succeeded' }),
   fc.constant<Event>({ type: 'execution_failed', error: 'boom' }),
+  fc.constant<Event>({ type: 'catalog_mismatch' }),
 );
 
 describe('state machine invariants (property-based)', () => {

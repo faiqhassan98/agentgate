@@ -1,10 +1,12 @@
 import { encryptPayload, decryptPayload, rehashStoredPayload, makeAad } from '../src/crypto/payload';
-import { payloadHash } from '../src/audit/canonical';
+import { bindingHash } from '../src/audit/canonical';
 import { makeKeyRing } from '../src/config';
 
 const RAW_KEY = Buffer.alloc(32, 0xab);
 const KEY_RING = makeKeyRing(RAW_KEY);
-const AAD = makeAad('agent-001', 'idem-key-1');
+const TOOL = 'test_tool';
+const CAT_VER = 'v1.0';
+const AAD = makeAad('agent-001', 'idem-key-1', TOOL, CAT_VER);
 
 describe('encryptPayload / decryptPayload', () => {
   it('round-trips a JSON string', () => {
@@ -40,13 +42,25 @@ describe('encryptPayload / decryptPayload', () => {
 
   it('throws when the AAD does not match (ciphertext moved to another run)', () => {
     const { ciphertext } = encryptPayload(KEY_RING, '"test"', AAD);
-    const differentAad = makeAad('agent-002', 'idem-key-1');
+    const differentAad = makeAad('agent-002', 'idem-key-1', TOOL, CAT_VER);
     expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, differentAad)).toThrow();
   });
 
   it('throws when AAD has a different idempotency key', () => {
     const { ciphertext } = encryptPayload(KEY_RING, '"test"', AAD);
-    const differentAad = makeAad('agent-001', 'idem-key-different');
+    const differentAad = makeAad('agent-001', 'idem-key-different', TOOL, CAT_VER);
+    expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, differentAad)).toThrow();
+  });
+
+  it('throws when AAD has a different tool_name', () => {
+    const { ciphertext } = encryptPayload(KEY_RING, '"test"', AAD);
+    const differentAad = makeAad('agent-001', 'idem-key-1', 'other_tool', CAT_VER);
+    expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, differentAad)).toThrow();
+  });
+
+  it('throws when AAD has a different catalog_version', () => {
+    const { ciphertext } = encryptPayload(KEY_RING, '"test"', AAD);
+    const differentAad = makeAad('agent-001', 'idem-key-1', TOOL, 'v2.0');
     expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, differentAad)).toThrow();
   });
 
@@ -62,34 +76,64 @@ describe('encryptPayload / decryptPayload', () => {
 
 describe('makeAad collision resistance', () => {
   it('("ab","c") and ("a","bc") produce different AAD strings', () => {
-    expect(makeAad('ab', 'c')).not.toBe(makeAad('a', 'bc'));
+    expect(makeAad('ab', 'c', TOOL, CAT_VER)).not.toBe(makeAad('a', 'bc', TOOL, CAT_VER));
   });
 
   it('("a\\nb","c") and ("a","b\\nc") produce different AAD strings (newline in actorId)', () => {
-    expect(makeAad('a\nb', 'c')).not.toBe(makeAad('a', 'b\nc'));
+    expect(makeAad('a\nb', 'c', TOOL, CAT_VER)).not.toBe(makeAad('a', 'b\nc', TOOL, CAT_VER));
   });
 
   it('ciphertext from ("ab","c") fails to decrypt under ("a","bc")', () => {
-    const { ciphertext } = encryptPayload(KEY_RING, '"test"', makeAad('ab', 'c'));
-    expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, makeAad('a', 'bc'))).toThrow();
+    const { ciphertext } = encryptPayload(KEY_RING, '"test"', makeAad('ab', 'c', TOOL, CAT_VER));
+    expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, makeAad('a', 'bc', TOOL, CAT_VER))).toThrow();
   });
 
   it('ciphertext from ("a\\nb","c") fails to decrypt under ("a","b\\nc")', () => {
-    const { ciphertext } = encryptPayload(KEY_RING, '"test"', makeAad('a\nb', 'c'));
-    expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, makeAad('a', 'b\nc'))).toThrow();
+    const { ciphertext } = encryptPayload(KEY_RING, '"test"', makeAad('a\nb', 'c', TOOL, CAT_VER));
+    expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, makeAad('a', 'b\nc', TOOL, CAT_VER))).toThrow();
+  });
+
+  it('null and empty-string catalog_version are treated as same in AAD', () => {
+    const aadNull  = makeAad('a', 'b', TOOL, null);
+    const aadEmpty = makeAad('a', 'b', TOOL, '');
+    expect(aadNull).toBe(aadEmpty);
+  });
+
+  it('null and non-empty catalog_version produce different AAD', () => {
+    expect(makeAad('a', 'b', TOOL, null)).not.toBe(makeAad('a', 'b', TOOL, 'v1'));
   });
 });
 
 describe('rehashStoredPayload', () => {
-  it('returns the same hash as payloadHash on the original object', () => {
+  it('returns the same hash as bindingHash on the original object', () => {
     const original = { z: 1, a: 'hello' };
     const canonical = JSON.stringify(original);
     const { ciphertext, keyId } = encryptPayload(KEY_RING, canonical, AAD);
-    expect(rehashStoredPayload(KEY_RING, keyId, ciphertext, AAD)).toBe(payloadHash(original));
+    expect(rehashStoredPayload(KEY_RING, keyId, ciphertext, AAD, TOOL, CAT_VER))
+      .toBe(bindingHash(TOOL, CAT_VER, original));
   });
 
   it('throws when the ciphertext is from a different run (wrong AAD)', () => {
     const { ciphertext, keyId } = encryptPayload(KEY_RING, '{"x":1}', AAD);
-    expect(() => rehashStoredPayload(KEY_RING, keyId, ciphertext, makeAad('other-actor', 'idem-key-1'))).toThrow();
+    const wrongAad = makeAad('other-actor', 'idem-key-1', TOOL, CAT_VER);
+    expect(() => rehashStoredPayload(KEY_RING, keyId, ciphertext, wrongAad, TOOL, CAT_VER)).toThrow();
+  });
+
+  it('different tool_name produces different binding hash', () => {
+    const original = { x: 1 };
+    const canonical = JSON.stringify(original);
+    const { ciphertext, keyId } = encryptPayload(KEY_RING, canonical, AAD);
+    const h1 = rehashStoredPayload(KEY_RING, keyId, ciphertext, AAD, TOOL, CAT_VER);
+    const h2 = rehashStoredPayload(KEY_RING, keyId, ciphertext, AAD, 'other_tool', CAT_VER);
+    expect(h1).not.toBe(h2);
+  });
+
+  it('different catalog_version produces different binding hash', () => {
+    const original = { x: 1 };
+    const canonical = JSON.stringify(original);
+    const { ciphertext, keyId } = encryptPayload(KEY_RING, canonical, AAD);
+    const h1 = rehashStoredPayload(KEY_RING, keyId, ciphertext, AAD, TOOL, CAT_VER);
+    const h2 = rehashStoredPayload(KEY_RING, keyId, ciphertext, AAD, TOOL, 'v9.0');
+    expect(h1).not.toBe(h2);
   });
 });

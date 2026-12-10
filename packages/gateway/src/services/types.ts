@@ -41,7 +41,7 @@ export interface GetDetailInput {
 }
 
 export type GetDetailResult =
-  | { kind: 'found'; payload: unknown; payloadHash: string; toolName: string; actionClass: string; actorId: string; ttlExpiresAt: Date | null }
+  | { kind: 'found'; payload: unknown; bindingHash: string; catalogVersion: string | null; toolName: string; actionClass: string; actorId: string; ttlExpiresAt: Date | null }
   | { kind: 'not_found' }
   | { kind: 'integrity_failed' }
   | { kind: 'decrypt_error' };
@@ -49,7 +49,7 @@ export type GetDetailResult =
 export interface ApproveInput {
   approverId: string;
   correlationId: string;
-  payloadHash: string;
+  bindingHash: string;
 }
 
 export type ApproveResult =
@@ -58,7 +58,9 @@ export type ApproveResult =
   | { kind: 'approval_expired' }
   | { kind: 'payload_hash_mismatch' }
   | { kind: 'conflict'; reason: ReasonCode }
-  | { kind: 'not_found' };
+  | { kind: 'not_found' }
+  | { kind: 'integrity_failed' }
+  | { kind: 'catalog_changed' };
 
 export interface RejectInput {
   approverId: string;

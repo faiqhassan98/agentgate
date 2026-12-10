@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import type { GatewayConfig } from '../config';
-import { decryptPayload, makeAad } from '../crypto/payload';
-import { hashCanonical } from '../audit/canonical';
+import { decryptPayload, makeAad, rehashStoredPayload } from '../crypto/payload';
+import { bindingHash } from '../audit/canonical';
 import { applyEvent } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
 import type { Clock } from '../clock';
@@ -57,11 +57,11 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
   const { rows } = await pool.query<{
     actor_id: string; idempotency_key: string; payload_encrypted: Buffer | null;
     payload_hash: string; payload_key_id: string | null;
-    tool_name: string; action_class: string;
+    tool_name: string; action_class: string; catalog_version: string | null;
     ttl_expires_at: Date | null; current_state: string;
   }>(
     `SELECT actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
-            tool_name, action_class, ttl_expires_at, current_state
+            tool_name, action_class, catalog_version, ttl_expires_at, current_state
      FROM action_runs WHERE correlation_id = $1`,
     [input.correlationId],
   );
@@ -71,19 +71,15 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
   if (r.current_state !== 'pending_approval') return { kind: 'not_found' };
   if (!r.payload_encrypted) return { kind: 'not_found' };
 
+  const catalogVersion = r.catalog_version ?? null;
   let plaintext: string;
   try {
-    const aad = makeAad(r.actor_id, r.idempotency_key);
+    const aad = makeAad(r.actor_id, r.idempotency_key, r.tool_name, catalogVersion);
     const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
     plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
   } catch (err) {
     console.error('decryptPayload failed for correlation_id', input.correlationId, (err as Error).message);
     return { kind: 'decrypt_error' };
-  }
-
-  if (hashCanonical(plaintext) !== r.payload_hash) {
-    console.error('PAYLOAD_INTEGRITY_FAILED for correlation_id', input.correlationId);
-    return { kind: 'integrity_failed' };
   }
 
   let payload: unknown;
@@ -94,10 +90,16 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
     return { kind: 'decrypt_error' };
   }
 
+  if (bindingHash(r.tool_name, catalogVersion, payload) !== r.payload_hash) {
+    console.error('PAYLOAD_INTEGRITY_FAILED for correlation_id', input.correlationId);
+    return { kind: 'integrity_failed' };
+  }
+
   return {
     kind: 'found',
     payload,
-    payloadHash: r.payload_hash,
+    bindingHash: r.payload_hash,
+    catalogVersion,
     toolName: r.tool_name,
     actionClass: r.action_class,
     actorId: r.actor_id,
@@ -109,10 +111,38 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock, input: A
   const run = await findRun(pool, input.correlationId);
   if (!run) return { kind: 'not_found' };
 
+  // Integrity check: re-derive the binding hash from stored ciphertext before accepting approval.
+  // This catches any DB-level tampering of tool_name, catalog_version, or the ciphertext itself.
+  if (run.payload_encrypted && run.payload_key_id) {
+    try {
+      const aad = makeAad(run.actor_id, run.idempotency_key, run.tool_name, run.catalog_version);
+      const recomputed = rehashStoredPayload(
+        config.payloadKeys, run.payload_key_id, run.payload_encrypted, aad,
+        run.tool_name, run.catalog_version,
+      );
+      if (recomputed !== run.payload_hash) {
+        console.error('PAYLOAD_INTEGRITY_FAILED on approve for correlation_id', input.correlationId);
+        return { kind: 'integrity_failed' };
+      }
+    } catch (err) {
+      console.error('integrity check failed on approve for correlation_id', input.correlationId, (err as Error).message);
+      return { kind: 'integrity_failed' };
+    }
+  }
+
+  // CATALOG_CHANGED: fail closed if the tool catalog has been updated since this run was proposed.
+  const runCatalogVersion = run.catalog_version ?? null;
+  const activeCatalogVersion = config.catalogVersion ?? null;
+  if (runCatalogVersion !== activeCatalogVersion) {
+    const catResult = await applyEvent(pool, run.id, { type: 'catalog_mismatch' }, config.auditHmacKeys, clock);
+    if (!catResult.ok) return { kind: 'conflict', reason: catResult.reason };
+    return { kind: 'catalog_changed' };
+  }
+
   const result = await applyEvent(pool, run.id, {
     type: 'approve',
     approverId: input.approverId,
-    payloadHash: input.payloadHash,
+    payloadHash: input.bindingHash,
     now: clock.now(),
   }, config.auditHmacKeys, clock);
 
@@ -142,9 +172,23 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
   return { kind: 'rejected' };
 }
 
-async function findRun(pool: Pool, correlationId: string): Promise<{ id: string } | null> {
-  const { rows } = await pool.query<{ id: string }>(
-    'SELECT id FROM action_runs WHERE correlation_id = $1',
+interface RunRow {
+  id: string;
+  actor_id: string;
+  idempotency_key: string;
+  tool_name: string;
+  catalog_version: string | null;
+  payload_hash: string;
+  payload_encrypted: Buffer | null;
+  payload_key_id: string | null;
+  current_state: string;
+}
+
+async function findRun(pool: Pool, correlationId: string): Promise<RunRow | null> {
+  const { rows } = await pool.query<RunRow>(
+    `SELECT id, actor_id, idempotency_key, tool_name, catalog_version,
+            payload_hash, payload_encrypted, payload_key_id, current_state
+     FROM action_runs WHERE correlation_id = $1`,
     [correlationId],
   );
   return rows[0] ?? null;

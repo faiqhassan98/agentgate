@@ -39,6 +39,17 @@ export function payloadHash(payload: unknown): string {
   return hashCanonical(s);
 }
 
+/**
+ * Binding hash: sha256(canonicalize({ v:1, catalog_version, payload, tool_name })).
+ * The v:1 envelope provides domain separation for future receipt signing.
+ * Covers tool identity and catalog version so an approver cannot have their
+ * approval silently redirected to a different tool or a stale catalog.
+ */
+export function bindingHash(toolName: string, catalogVersion: string | null, payload: unknown): string {
+  const s = canonicalize({ v: 1, catalog_version: catalogVersion, payload, tool_name: toolName });
+  return hashCanonical(s);
+}
+
 export function hmacHex(key: string, data: string): string {
   return createHmac('sha256', key).update(data).digest('hex');
 }

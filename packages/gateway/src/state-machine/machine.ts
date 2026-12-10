@@ -24,7 +24,8 @@ export type Event =
   | { type: 'expire'; now: Date }
   | { type: 'start_execution'; payloadHash: string }
   | { type: 'execution_succeeded' }
-  | { type: 'execution_failed'; error: string };
+  | { type: 'execution_failed'; error: string }
+  | { type: 'catalog_mismatch' };
 
 /** The facts about a run that transitions are allowed to depend on. */
 export interface RunSnapshot {
@@ -63,6 +64,7 @@ export function transition(run: RunSnapshot, ev: Event): TransitionResult {
       break;
 
     case 'pending_approval':
+      if (ev.type === 'catalog_mismatch') return to('failed', 'failed', {}, ReasonCode.CATALOG_CHANGED);
       if (ev.type === 'expire') {
         if (!run.ttlExpiresAt || ev.now < run.ttlExpiresAt) break;
         return to('expired', 'expired', {}, ReasonCode.APPROVAL_EXPIRED);

@@ -23,8 +23,11 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 3. `actor_id` and `approved_by` come only from the authenticated identity, never the request body.
 4. No self-approval: `approved_by <> actor_id` (enforced in machine + DB CHECK).
 5. Execution uses the **stored** payload (`payload_encrypted`), re-hashed and compared with the
-   approved `payload_hash`. Never a payload resubmitted by the agent.
-6. Hashes are over canonical JSON (sorted keys). Depth ≤ 20, size ≤ 256 KB, `additionalProperties: false`.
+   approved `binding_hash`. Never a payload resubmitted by the agent.
+6. **Binding hash** = `sha256(canonicalize({ v:1, catalog_version, payload, tool_name }))`.
+   Covers the tool identity and catalog version so an approver cannot have their decision silently
+   redirected to a different tool or a stale catalog. `v:1` is a domain-separation version for
+   future receipt signing. Payload canonical JSON: depth ≤ 20, size ≤ 256 KB, sorted keys.
 7. Every state transition is a compare-and-set on `current_state`. A concurrent loser gets
    `STATE_CONFLICT` (or `INVALID_TRANSITION` if it reads the state after the winner committed).
 8. `audit_events` is append-only: triggers block UPDATE/DELETE/TRUNCATE; gateway_role is INSERT-only.
@@ -53,9 +56,10 @@ required, pseudonymise `actor_id`. README states this is a technical hook, not l
 proposed ──allow──▶ executing ──▶ executed | failed
     │ escalate
     ▼
-pending_approval ──approve (TTL ok, hash ok, not self)──▶ approved ──start (hash ok)──▶ executing
-    │                                                          └── start (hash mismatch) ──▶ failed
+pending_approval ──approve (TTL ok, binding_hash ok, not self)──▶ approved ──start (hash ok)──▶ executing
+    │                                                                └── start (hash mismatch) ──▶ failed
     ├── approve by actor itself ──▶ refused, state unchanged (SELF_APPROVAL_FORBIDDEN)
+    ├── catalog_mismatch (active catalogVersion ≠ run catalogVersion) ──▶ failed (CATALOG_CHANGED)
     ├── reject ─────────▶ rejected
     ├── TTL elapsed ────▶ expired
     └── hash mismatch ──▶ rejected (PAYLOAD_HASH_MISMATCH)
@@ -100,6 +104,13 @@ is created (extend `AuditEventType`).
 
 - Gateway returns immediately with `correlation_id` + `ttl_expires_at`; never holds the connection.
 - Agent polls `GET /approval/:correlation_id`. **No webhooks in v0.1** (SSRF risk).
+- `GET /approval/:id/detail` returns `{ payload, binding_hash, catalog_version, tool_name, … }` to approvers.
+- `POST /approval/:id/approve` body: `{ binding_hash: "<64 hex chars>" }`. The approver must
+  supply the `binding_hash` from the detail view — a payload-only hash is rejected.
+- Before accepting an approval, the gateway decrypts the stored payload and recomputes the binding
+  hash. Any DB-level tampering of `tool_name` or `catalog_version` causes GCM auth tag failure → 409.
+- If the active `catalogVersion` changed since the run was proposed, approve fails closed with
+  `CATALOG_CHANGED` (pending_approval → failed, ciphertext erased, audited).
 - Approver detail view shows the real (decrypted) payload to authenticated approvers only;
   audit log stores only redacted values.
 

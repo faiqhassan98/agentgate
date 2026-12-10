@@ -9,7 +9,7 @@ import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { hashCanonical } from '../src/audit/canonical';
+import { bindingHash } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -47,30 +47,37 @@ function makeApp(policy: PolicyFn = escalatePolicy) {
 // ---------------------------------------------------------------------------
 // Helper: seed a pending_approval run directly in DB (bypassing the route)
 // ---------------------------------------------------------------------------
+const SEED_TOOL        = 'test_write';
+const SEED_PAYLOAD_OBJ = { seeded: true } as const;
+const SEED_PAYLOAD_STR = JSON.stringify(SEED_PAYLOAD_OBJ);
+
 async function seedPendingRun(opts: {
   actorId?: string;
   hash?: string;
   ttlOffsetMs?: number;
+  catalogVersion?: string | null;
+  toolName?: string;
 }): Promise<{ id: string; correlationId: string; hash: string }> {
-  const actorId   = opts.actorId   ?? AGENT_ID;
-  const idemKey   = uniqueKey();
-  const ttlMs     = opts.ttlOffsetMs ?? 5 * 60 * 1000;
-  const ttlAt     = new Date(Date.now() + ttlMs);
+  const actorId        = opts.actorId        ?? AGENT_ID;
+  const toolName       = opts.toolName       ?? SEED_TOOL;
+  const catalogVersion = opts.catalogVersion !== undefined ? opts.catalogVersion : null;
+  const idemKey        = uniqueKey();
+  const ttlMs          = opts.ttlOffsetMs ?? 5 * 60 * 1000;
+  const ttlAt          = new Date(Date.now() + ttlMs);
 
-  // Build a valid encrypted payload (matches AAD for the actor + idemKey)
-  const aad       = makeAad(actorId, idemKey);
-  const payload   = JSON.stringify({ seeded: true });
-  // Use the real hash of the canonical payload so the detail route's re-hash check passes
-  const hash      = opts.hash ?? hashCanonical(payload);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, payload, aad);
+  // Build AAD covering (actorId, idemKey, toolName, catalogVersion)
+  const aad  = makeAad(actorId, idemKey, toolName, catalogVersion);
+  // Binding hash covers { v:1, catalog_version, payload, tool_name }
+  const hash = opts.hash ?? bindingHash(toolName, catalogVersion, SEED_PAYLOAD_OBJ);
+  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, SEED_PAYLOAD_STR, aad);
 
   const { rows } = await pool.query<{ id: string; correlation_id: string }>(
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at)
-     VALUES ($1, $2, 'test_write', 'write', $3, $4, $5, $6, 'pending_approval', 2, $7)
+        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
+     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
      RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), actorId, hash, encrypted, payloadKeyId, ttlAt],
+    [idemKey, randomUUID(), toolName, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
   );
   const { id, correlation_id: correlationId } = rows[0];
   await pool.query(
@@ -144,7 +151,7 @@ describe('GET /approval/:id', () => {
     await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: hash });
+      .send({ binding_hash: hash });
     const res = await request(makeApp()).get(`/approval/${correlationId}`).set(agentHeaders());
     expect(res.status).toBe(200);
     expect(res.body.approved).toBe(true);
@@ -161,7 +168,8 @@ describe('GET /approval/:id/detail', () => {
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     expect(res.status).toBe(200);
     expect(res.body.payload).toEqual({ seeded: true });
-    expect(res.body.payload_hash).toBe(hash);
+    expect(res.body.binding_hash).toBe(hash);
+    expect(res.body.catalog_version).toBeNull();
     expect(res.body.tool_name).toBe('test_write');
     expect(res.body.action_class).toBe('write');
   });
@@ -190,7 +198,7 @@ describe('GET /approval/:id/detail', () => {
     await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: hash });
+      .send({ binding_hash: hash });
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     expect(res.status).toBe(404);
   });
@@ -210,14 +218,27 @@ describe('GET /approval/:id/detail', () => {
 // POST /approval/:id/approve
 // ---------------------------------------------------------------------------
 describe('POST /approval/:id/approve', () => {
-  it('approves with correct hash → 200 approved', async () => {
+  it('approves with correct binding hash → 200 approved', async () => {
     const { correlationId, hash } = await seedPendingRun({});
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: hash });
+      .send({ binding_hash: hash });
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('approved');
+  });
+
+  it('payload-only sha256 (not binding hash) is rejected on approve → 409 PAYLOAD_HASH_MISMATCH', async () => {
+    // Compute the old-style payload-only hash — must NOT work as a binding hash
+    const { hashCanonical, canonicalize } = require('../src/audit/canonical');
+    const payloadOnlyHash = hashCanonical(canonicalize(SEED_PAYLOAD_OBJ));
+    const { correlationId } = await seedPendingRun({});
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: payloadOnlyHash });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.PAYLOAD_HASH_MISMATCH);
   });
 
   it('wrong hash → 409 PAYLOAD_HASH_MISMATCH (run rejected)', async () => {
@@ -225,29 +246,27 @@ describe('POST /approval/:id/approve', () => {
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: 'b'.repeat(64) });
+      .send({ binding_hash: 'b'.repeat(64) });
     expect(res.status).toBe(409);
     expect(res.body.error).toBe(ReasonCode.PAYLOAD_HASH_MISMATCH);
   });
 
   it('self-approval (approver is also actor) → 403 SELF_APPROVAL_FORBIDDEN', async () => {
-    // Seed a run where actor_id === APPROVER_ID (the approver)
     const { correlationId, hash } = await seedPendingRun({ actorId: APPROVER_ID });
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: hash });
+      .send({ binding_hash: hash });
     expect(res.status).toBe(403);
     expect(res.body.error).toBe(ReasonCode.SELF_APPROVAL_FORBIDDEN);
   });
 
   it('expired run → 409 APPROVAL_EXPIRED', async () => {
-    // Seed a run with a TTL that expired 1 ms ago
     const { correlationId, hash } = await seedPendingRun({ ttlOffsetMs: -1 });
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: hash });
+      .send({ binding_hash: hash });
     expect(res.status).toBe(409);
     expect(res.body.error).toBe(ReasonCode.APPROVAL_EXPIRED);
   });
@@ -256,17 +275,18 @@ describe('POST /approval/:id/approve', () => {
     const res = await request(makeApp())
       .post(`/approval/${randomUUID()}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: 'a'.repeat(64) });
+      .send({ binding_hash: 'a'.repeat(64) });
     expect(res.status).toBe(404);
   });
 
-  it('missing payload_hash → 400', async () => {
+  it('missing binding_hash → 400', async () => {
     const { correlationId } = await seedPendingRun({});
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
       .send({});
     expect(res.status).toBe(400);
+    expect(res.body.field).toBe('binding_hash');
   });
 
   it('agent token on approve route → 403', async () => {
@@ -274,7 +294,7 @@ describe('POST /approval/:id/approve', () => {
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(agentHeaders())
-      .send({ payload_hash: hash });
+      .send({ binding_hash: hash });
     expect(res.status).toBe(403);
   });
 
@@ -282,14 +302,55 @@ describe('POST /approval/:id/approve', () => {
     const { correlationId, hash } = await seedPendingRun({});
     const app = makeApp();
     const [r1, r2] = await Promise.all([
-      request(app).post(`/approval/${correlationId}/approve`).set(approverHeaders()).send({ payload_hash: hash }),
-      request(app).post(`/approval/${correlationId}/approve`).set(approverHeaders()).send({ payload_hash: hash }),
+      request(app).post(`/approval/${correlationId}/approve`).set(approverHeaders()).send({ binding_hash: hash }),
+      request(app).post(`/approval/${correlationId}/approve`).set(approverHeaders()).send({ binding_hash: hash }),
     ]);
     const statuses = [r1.status, r2.status].sort();
     expect(statuses).toContain(200);
     expect(statuses).toContain(409);
     const loser = r1.status === 409 ? r1 : r2;
     expect(loser.body.error).toMatch(/STATE_CONFLICT|INVALID_TRANSITION/);
+  });
+
+  it('tampered tool_name in DB makes approve fail closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
+    const { correlationId, hash, id } = await seedPendingRun({});
+    // Tamper the tool_name in DB — the stored AAD was built with 'test_write',
+    // so decryption with 'tampered_tool' in AAD will fail the GCM auth tag.
+    await pool.query(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.PAYLOAD_INTEGRITY_FAILED);
+  });
+
+  it('tampered catalog_version in DB makes approve fail closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
+    const { correlationId, hash, id } = await seedPendingRun({});
+    // catalog_version was null at seed time; changing it means AAD mismatch on decrypt.
+    await pool.query(`UPDATE action_runs SET catalog_version = 'injected-v9' WHERE id = $1`, [id]);
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.PAYLOAD_INTEGRITY_FAILED);
+  });
+
+  it('CATALOG_CHANGED: approve fails when active catalogVersion differs from run catalogVersion', async () => {
+    // Seed run with catalogVersion 'v1.0'
+    const { correlationId, hash } = await seedPendingRun({ catalogVersion: 'v1.0' });
+    // The config loaded for makeApp has no catalogVersion (undefined ≠ 'v1.0')
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.CATALOG_CHANGED);
+    // Run must now be in 'failed' state
+    const { rows } = await pool.query<{ current_state: string }>(
+      'SELECT current_state FROM action_runs WHERE correlation_id = $1', [correlationId]);
+    expect(rows[0].current_state).toBe('failed');
   });
 });
 
@@ -373,24 +434,45 @@ describe('409 for STATE_CONFLICT and INVALID_TRANSITION', () => {
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: hash });
+      .send({ binding_hash: hash });
     expect(res.status).toBe(409);
     expect(res.body.error).toBe(ReasonCode.INVALID_TRANSITION);
   });
 });
 
 // ---------------------------------------------------------------------------
-// payload_hash normalisation (uppercase → lowercase)
+// binding_hash normalisation (uppercase → lowercase)
 // ---------------------------------------------------------------------------
-describe('POST /approval/:id/approve — payload_hash normalisation', () => {
+describe('POST /approval/:id/approve — binding_hash normalisation', () => {
   it('uppercase correct hash is accepted and results in 200 approved', async () => {
     const { correlationId, hash } = await seedPendingRun({});
     const upperHash = hash.toUpperCase();
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
-      .send({ payload_hash: upperHash });
+      .send({ binding_hash: upperHash });
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('approved');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// detail route: tamper tests
+// ---------------------------------------------------------------------------
+describe('GET /approval/:id/detail — integrity checks', () => {
+  it('tampered tool_name in DB makes detail fail closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
+    const { correlationId, id } = await seedPendingRun({});
+    await pool.query(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
+    const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    // decrypt fails (wrong AAD) → 500 internal; or integrity_failed → 409
+    // Either way, not 200
+    expect([409, 500]).toContain(res.status);
+  });
+
+  it('tampered catalog_version in DB makes detail fail closed', async () => {
+    const { correlationId, id } = await seedPendingRun({});
+    await pool.query(`UPDATE action_runs SET catalog_version = 'injected' WHERE id = $1`, [id]);
+    const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect([409, 500]).toContain(res.status);
   });
 });

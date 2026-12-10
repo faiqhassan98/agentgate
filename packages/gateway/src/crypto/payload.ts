@@ -1,17 +1,23 @@
 import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import type { KeyRing } from '../config';
-import { payloadHash } from '../audit/canonical';
+import { bindingHash } from '../audit/canonical';
 
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 
 /**
  * Length-prefixed AAD: collision-resistant by construction.
- * "2:ab1:c" parses as (actorId="ab", idempotencyKey="c") only;
- * "1:a2:bc" is a distinct string even though both contain the same bytes.
+ * Each field is prefixed with its byte length so boundaries are unambiguous.
+ * Covers (actorId, idempotencyKey, toolName, catalogVersion) so a ciphertext
+ * cannot be moved to a row with a different tool or catalog version.
+ * catalogVersion=null is encoded as an empty string (length 0).
  */
-export function makeAad(actorId: string, idempotencyKey: string): string {
-  return `${actorId.length}:${actorId}${idempotencyKey.length}:${idempotencyKey}`;
+export function makeAad(
+  actorId: string, idempotencyKey: string,
+  toolName: string, catalogVersion: string | null,
+): string {
+  const cv = catalogVersion ?? '';
+  return `${actorId.length}:${actorId}${idempotencyKey.length}:${idempotencyKey}${toolName.length}:${toolName}${cv.length}:${cv}`;
 }
 
 /**
@@ -61,15 +67,18 @@ export function decryptPayload(
 }
 
 /**
- * Decrypts the stored payload and returns its sha256 canonical hash.
- * Used just before execution to verify the stored payload matches the approved hash.
+ * Decrypts the stored payload and recomputes the binding hash.
+ * Used before execution and before approve to verify stored data was not tampered.
+ * toolName and catalogVersion must match the values used at proposal time.
  */
 export function rehashStoredPayload(
   keyRing: KeyRing<Buffer>,
   keyId: string,
   ciphertext: Buffer,
   aad: string,
+  toolName: string,
+  catalogVersion: string | null,
 ): string {
   const plaintext = decryptPayload(keyRing, keyId, ciphertext, aad);
-  return payloadHash(JSON.parse(plaintext));
+  return bindingHash(toolName, catalogVersion, JSON.parse(plaintext));
 }

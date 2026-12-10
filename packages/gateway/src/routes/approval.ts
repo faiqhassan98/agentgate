@@ -46,7 +46,8 @@ export function approvalRouter(service: ApprovalService): express.Router {
           res.setHeader('Cache-Control', 'no-store');
           res.status(200).json({
             payload: result.payload,
-            payload_hash: result.payloadHash,
+            binding_hash: result.bindingHash,
+            catalog_version: result.catalogVersion,
             tool_name: result.toolName,
             action_class: result.actionClass,
             actor_id: result.actorId,
@@ -58,19 +59,19 @@ export function approvalRouter(service: ApprovalService): express.Router {
 
   router.post('/:id/approve', requireRole('approver'), async (req, res, next): Promise<void> => {
     try {
-      const payloadHash = (req.body as Record<string, unknown>)?.payload_hash;
-      if (!payloadHash || typeof payloadHash !== 'string') {
-        res.status(400).json({ error: 'MISSING_FIELD', field: 'payload_hash' }); return;
+      const bindingHash = (req.body as Record<string, unknown>)?.binding_hash;
+      if (!bindingHash || typeof bindingHash !== 'string') {
+        res.status(400).json({ error: 'MISSING_FIELD', field: 'binding_hash' }); return;
       }
-      const normalizedHash = payloadHash.toLowerCase();
+      const normalizedHash = bindingHash.toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(normalizedHash)) {
-        res.status(400).json({ error: 'INVALID_FIELD', field: 'payload_hash', detail: 'must be 64 hex chars' }); return;
+        res.status(400).json({ error: 'INVALID_FIELD', field: 'binding_hash', detail: 'must be 64 hex chars' }); return;
       }
 
       const result = await service.approve({
         approverId: req.identity.actorId,
         correlationId: req.params['id'] as string,
-        payloadHash: normalizedHash,
+        bindingHash: normalizedHash,
       });
 
       switch (result.kind) {
@@ -78,6 +79,8 @@ export function approvalRouter(service: ApprovalService): express.Router {
         case 'self_approval_forbidden': res.status(403).json({ error: ReasonCode.SELF_APPROVAL_FORBIDDEN }); return;
         case 'approval_expired':       res.status(409).json({ error: ReasonCode.APPROVAL_EXPIRED }); return;
         case 'payload_hash_mismatch':  res.status(409).json({ error: ReasonCode.PAYLOAD_HASH_MISMATCH }); return;
+        case 'integrity_failed':       res.status(409).json({ error: ReasonCode.PAYLOAD_INTEGRITY_FAILED }); return;
+        case 'catalog_changed':        res.status(409).json({ error: ReasonCode.CATALOG_CHANGED }); return;
         case 'conflict':               res.status(409).json({ error: result.reason }); return;
         case 'approved':               res.status(200).json({ status: 'approved' }); return;
       }

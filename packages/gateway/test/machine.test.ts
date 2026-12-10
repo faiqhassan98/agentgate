@@ -45,6 +45,16 @@ describe('state machine', () => {
       .toMatchObject({ ok: true, next: { state: 'failed' }, reason: ReasonCode.PAYLOAD_HASH_MISMATCH });
   });
 
+  it('catalog_mismatch in pending_approval transitions to failed with CATALOG_CHANGED', () => {
+    const r = transition(pending(), { type: 'catalog_mismatch' });
+    expect(r).toMatchObject({ ok: true, next: { state: 'failed' }, reason: ReasonCode.CATALOG_CHANGED });
+  });
+
+  it('catalog_mismatch on proposed state → INVALID_TRANSITION', () => {
+    expect(transition(pending({ state: 'proposed' }), { type: 'catalog_mismatch' }))
+      .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
+  });
+
   it.each(['executed', 'failed', 'blocked', 'rejected', 'expired'] as const)('terminal %s never transitions', s => {
     expect(transition(pending({ state: s }), { type: 'execution_succeeded' }))
       .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });

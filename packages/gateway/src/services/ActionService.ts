@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
 import { connectFromPool } from '../db/pool';
-import { canonicalize, hashCanonical } from '../audit/canonical';
+import { canonicalize, bindingHash } from '../audit/canonical';
 import { encryptPayload, makeAad } from '../crypto/payload';
 import { appendAuditEvent } from '../audit/writer';
 import { TxAudit } from '../audit/TxAudit';
@@ -53,8 +53,9 @@ async function propose(
   }
   if (Buffer.byteLength(canonical, 'utf8') > 262144) return { kind: 'payload_too_large' };
 
-  const hash = hashCanonical(canonical);
-  const aad = makeAad(actorId, idempotencyKey);
+  const catalogVersion = config.catalogVersion ?? null;
+  const hash = bindingHash(toolName, catalogVersion, payload);
+  const aad = makeAad(actorId, idempotencyKey, toolName, catalogVersion);
   const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, canonical, aad);
   const correlationId = randomUUID();
   const ttlExpiresAt = new Date(now.getTime() + config.defaultTtlSeconds * 1000);
@@ -74,8 +75,6 @@ async function propose(
   const client = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
-
-    const catalogVersion = config.catalogVersion ?? null;
 
     const { rows: inserted } = await client.query<{
       id: string; correlation_id: string; current_state: string;
