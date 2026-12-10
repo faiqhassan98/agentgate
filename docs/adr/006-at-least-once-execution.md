@@ -23,28 +23,37 @@ invocation idempotent on its side.
 **Outcome deduplication via idempotency key.** When an agent re-proposes the
 same `(actor_id, idempotency_key)` pair:
 
-- If the existing run is in a **terminal state**, the gateway returns the
-  stored outcome immediately without touching the payload.
+- If the existing run is in a **terminal state** (`executed`, `failed`,
+  `blocked`, `rejected`, or `expired`), the gateway returns the stored outcome
+  immediately without touching the payload.
 - If the existing run is in-flight (non-terminal) and the **payload hash
   matches**, the gateway returns the current status (idempotent read).
 - If the payload hash **does not match**, the gateway records an
-  `idempotency_mismatch` audit event (capped at 10 per actor per 5 minutes)
-  and returns 409.
+  `idempotency_mismatch` audit event and returns 409.
+
+**Mismatch cap (soft).** The mismatch cap (10 events per actor per 5 minutes)
+is a soft cap: the check is a COUNT query run before the write, so a burst of
+concurrent mismatches can overshoot by as many goroutines as there are
+concurrent requests. The cap is a DoS mitigation, not an exact guarantee.
+The in-transaction escalation and grind caps (enforced via `SELECT … FOR
+UPDATE` or CAS) remain exact.
 
 **Stored payload only.** The payload encrypted at proposal time is the
 authoritative payload for execution. The executor must retrieve and decrypt
 it from the gateway — it must never be re-sent in a retry request. This
 prevents payload substitution between proposal and execution.
 
-**`outcome_unknown` on crash.** If the executor acknowledgement is lost
-(no `succeeded`/`failed` event within the TTL), the action_run is marked
-`outcome_unknown` via the TTL expiry job. This state is terminal; the agent
-must re-propose with a new idempotency key to retry.
+**`outcome_unknown` (planned, Weekend 3).** `outcome_unknown` is not yet
+in the state machine. When implemented: if the executor acknowledgement is
+lost (no `execution_succeeded`/`execution_failed` event within the TTL), the
+TTL expiry job marks the run `outcome_unknown`. This state is terminal; the
+agent must re-propose with a new idempotency key to retry.
 
 ## Consequences
 
 - Executors must implement idempotent invocations to handle at-least-once delivery.
-- `outcome_unknown` is an expected steady-state event under crash recovery,
-  not an error; agents should monitor and re-propose rather than alarming on it.
-- The 10-mismatch cap prevents a rogue agent from flooding the audit log;
-  it is enforced in-transaction so it cannot be bypassed by concurrency.
+- The mismatch cap can be exceeded by a small burst; operators should treat
+  sustained 409 rates as a signal to investigate, not as a hard enforcement
+  ceiling.
+- Once `outcome_unknown` is implemented, it will be an expected steady-state
+  event under crash recovery, not an error.
