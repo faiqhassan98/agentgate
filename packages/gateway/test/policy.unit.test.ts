@@ -254,6 +254,107 @@ describe('resourceAllowlistRule', () => {
   it('tool with no resourceField → allow', () => {
     expect(resourceAllowlistRule('schema_test_strict', { x: 1 }, catalog).outcome).toBe('allow');
   });
+
+  // resourceKey (composite key) tests
+  describe('resourceKey composite key', () => {
+    let rkCatalog: ToolCatalog;
+
+    beforeAll(() => {
+      rkCatalog = new ToolCatalog();
+      rkCatalog.register('rk_tool', {
+        actionClass: 'write', riskTier: 2,
+        resourceKey: '{owner}/{repo}',
+        resourceAllowlist: ['myorg/myrepo'],
+        schema: {
+          type: 'object', additionalProperties: false, maxProperties: 2,
+          properties: {
+            owner: { type: 'string', maxLength: 39 },
+            repo:  { type: 'string', maxLength: 100 },
+          },
+        },
+      });
+      rkCatalog.register('rk_empty_tool', {
+        actionClass: 'write', riskTier: 2,
+        resourceKey: '{owner}/{repo}',
+        resourceAllowlist: [],
+        schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
+      });
+    });
+
+    it('composite key in allowlist → allow', () => {
+      const v = resourceAllowlistRule('rk_tool', { owner: 'myorg', repo: 'myrepo' }, rkCatalog);
+      expect(v.outcome).toBe('allow');
+    });
+
+    it('composite key not in allowlist → block', () => {
+      const v = resourceAllowlistRule('rk_tool', { owner: 'other', repo: 'myrepo' }, rkCatalog);
+      expect(v.outcome).toBe('block');
+      expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+    });
+
+    it('malformed key (missing field) → block', () => {
+      const v = resourceAllowlistRule('rk_tool', { owner: 'myorg' }, rkCatalog);
+      expect(v.outcome).toBe('block');
+      expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+    });
+
+    it('empty allowlist → block', () => {
+      const v = resourceAllowlistRule('rk_empty_tool', { owner: 'x', repo: 'y' }, rkCatalog);
+      expect(v.outcome).toBe('block');
+      expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+    });
+  });
+});
+
+// loadCatalog boot guard: write/destructive tools without resourceAllowlist
+describe('loadCatalog — resourceAllowlist boot guard', () => {
+  const { loadCatalog } = require('../src/tools/catalog');
+  const path = require('node:path');
+  const os = require('node:os');
+  const fs = require('node:fs');
+
+  function writeTemp(catalog: unknown): string {
+    const f = path.join(os.tmpdir(), `tools_test_${Date.now()}.json`);
+    fs.writeFileSync(f, JSON.stringify(catalog));
+    return f;
+  }
+
+  it('write tool without resourceAllowlist → throws at boot', () => {
+    const f = writeTemp({ tools: [{
+      name: 'bad_write',
+      actionClass: 'write', riskTier: 2,
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
+    }] });
+    expect(() => loadCatalog(f)).toThrow(/resourceAllowlist/);
+  });
+
+  it('destructive tool without resourceAllowlist → throws at boot', () => {
+    const f = writeTemp({ tools: [{
+      name: 'bad_destructive',
+      actionClass: 'destructive', riskTier: 3,
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
+    }] });
+    expect(() => loadCatalog(f)).toThrow(/resourceAllowlist/);
+  });
+
+  it('write tool with empty resourceAllowlist → boot succeeds', () => {
+    const f = writeTemp({ tools: [{
+      name: 'write_with_allowlist',
+      actionClass: 'write', riskTier: 2,
+      resourceAllowlist: [],
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
+    }] });
+    expect(() => loadCatalog(f)).not.toThrow();
+  });
+
+  it('read tool without resourceAllowlist → boot succeeds (read tools are exempt)', () => {
+    const f = writeTemp({ tools: [{
+      name: 'read_no_allowlist',
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0 },
+    }] });
+    expect(() => loadCatalog(f)).not.toThrow();
+  });
 });
 
 // ---------------------------------------------------------------------------

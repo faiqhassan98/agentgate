@@ -18,6 +18,7 @@
       "name": "test_write",
       "actionClass": "write",
       "riskTier": 2,
+      "resourceAllowlist": [],
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -41,6 +42,7 @@
       "name": "test_destructive",
       "actionClass": "destructive",
       "riskTier": 3,
+      "resourceAllowlist": [],
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -54,6 +56,7 @@
       "name": "write_tool",
       "actionClass": "write",
       "riskTier": 2,
+      "resourceAllowlist": [],
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -80,6 +83,7 @@
       "name": "destructive_tool",
       "actionClass": "destructive",
       "riskTier": 3,
+      "resourceAllowlist": [],
       "schema": {
         "type": "object",
         "additionalProperties": false,

@@ -12,7 +12,13 @@ export interface ToolDef {
   schema: Record<string, unknown>;
   /** If set, payload[resourceField] must be in resourceAllowlist. */
   resourceField?: string;
-  /** Allowed values for resourceField. Required when resourceField is set. */
+  /**
+   * Template that builds a composite resource key from payload fields, e.g. "{owner}/{repo}".
+   * Placeholders are resolved against the payload and the resulting string is checked against
+   * resourceAllowlist.  Applied in addition to, or instead of, resourceField.
+   */
+  resourceKey?: string;
+  /** Allowed values for resourceField or the resolved resourceKey. */
   resourceAllowlist?: string[];
   /** Whether PII fields are expected/permitted in this tool's payload. Default false. */
   piiAllowed?: boolean;

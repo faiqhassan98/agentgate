@@ -2,23 +2,58 @@ import { ReasonCode } from '../../errors/codes';
 import type { ToolCatalog } from '../../tools/registry';
 import type { PolicyVerdict } from '../types';
 
+/** Resolves a composite key template like "{owner}/{repo}" against the payload.
+ *  Returns null if any placeholder field is missing or not a string. */
+function resolveResourceKey(template: string, payload: unknown): string | null {
+  const p = payload as Record<string, unknown> | null | undefined;
+  if (!p) return null;
+  // Template comes from the trusted catalog, not from user input.
+  // Bounded quantifier: field name 1–64 chars.
+  const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_]{0,63})\}/g;
+  let result = template;
+  for (const match of template.matchAll(PLACEHOLDER)) {
+    const field = match[1]!;
+    const val = p[field];
+    if (val === undefined || val === null || typeof val !== 'string') return null;
+    result = result.replace(match[0], val);
+  }
+  return result;
+}
+
 /**
- * Checks payload[resourceField] against the tool's resourceAllowlist.
- * Missing, empty or disallowed value → block BLOCKED_RESOURCE_NOT_ALLOWED.
+ * Checks payload against the tool's resource allowlist.
+ *
+ * - If the tool defines resourceKey, the template is resolved from the payload
+ *   and the composite key is checked against resourceAllowlist.
+ * - If the tool defines resourceField, payload[resourceField] is checked.
+ * - If neither is set, the rule returns allow.
+ *
+ * Missing, unresolvable, or disallowed value → block BLOCKED_RESOURCE_NOT_ALLOWED.
  */
 export function resourceAllowlistRule(toolName: string, payload: unknown, catalog: ToolCatalog): PolicyVerdict {
   const def = catalog.lookup(toolName);
-  if (!def?.resourceField) {
+  if (!def) return { rule: 'resourceAllowlist', outcome: 'allow' };
+
+  const hasCheck = def.resourceKey !== undefined || def.resourceField !== undefined;
+  if (!hasCheck) {
     return { rule: 'resourceAllowlist', outcome: 'allow' };
   }
 
-  const { resourceField, resourceAllowlist } = def;
+  const { resourceAllowlist } = def;
   if (!resourceAllowlist || resourceAllowlist.length === 0) {
     return { rule: 'resourceAllowlist', outcome: 'block', reason: ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED };
   }
 
-  const value = (payload as Record<string, unknown>)?.[resourceField];
-  if (!value || typeof value !== 'string' || !resourceAllowlist.includes(value)) {
+  let resolved: string | null = null;
+
+  if (def.resourceKey !== undefined) {
+    resolved = resolveResourceKey(def.resourceKey, payload);
+  } else if (def.resourceField !== undefined) {
+    const value = (payload as Record<string, unknown>)?.[def.resourceField];
+    resolved = typeof value === 'string' ? value : null;
+  }
+
+  if (resolved === null || !resourceAllowlist.includes(resolved)) {
     return { rule: 'resourceAllowlist', outcome: 'block', reason: ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED };
   }
 

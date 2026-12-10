@@ -10,6 +10,7 @@ interface CatalogEntry {
   riskTier: 1 | 2 | 3;
   schema: Record<string, unknown>;
   resourceField?: string;
+  resourceKey?: string;
   resourceAllowlist?: string[];
   piiAllowed?: boolean;
 }
@@ -55,10 +56,25 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
       riskTier: entry.riskTier,
       schema: entry.schema,
       resourceField: entry.resourceField,
+      resourceKey: entry.resourceKey,
       resourceAllowlist: entry.resourceAllowlist,
       piiAllowed: entry.piiAllowed,
     };
     catalog.register(entry.name, def);
+  }
+
+  // Boot guard: every write or destructive tool must declare a resourceAllowlist so
+  // resource-scope is explicit.  Read tools without a resourceField or resourceKey
+  // are always allowed and exempt from this check.
+  for (const entry of parsed.tools) {
+    if (entry.actionClass === 'write' || entry.actionClass === 'destructive') {
+      if (entry.resourceAllowlist === undefined) {
+        throw new Error(
+          `loadCatalog: tool '${entry.name}' (${entry.actionClass}) must declare a resourceAllowlist` +
+          ` — write and destructive tools require an explicit resource scope`,
+        );
+      }
+    }
   }
 
   const version = createHash('sha256')

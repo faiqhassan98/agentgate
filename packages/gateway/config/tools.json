@@ -4,6 +4,7 @@
       "name": "get_issue",
       "actionClass": "read",
       "riskTier": 1,
+      "resourceKey": "{owner}/{repo}",
       "schema": {
         "type": "object",
         "additionalProperties": false,
@@ -20,7 +21,7 @@
       "name": "create_pull_request",
       "actionClass": "write",
       "riskTier": 2,
-      "resourceField": "repo",
+      "resourceKey": "{owner}/{repo}",
       "resourceAllowlist": [],
       "schema": {
         "type": "object",
@@ -41,7 +42,7 @@
       "name": "close_issue",
       "actionClass": "destructive",
       "riskTier": 3,
-      "resourceField": "repo",
+      "resourceKey": "{owner}/{repo}",
       "resourceAllowlist": [],
       "schema": {
         "type": "object",
