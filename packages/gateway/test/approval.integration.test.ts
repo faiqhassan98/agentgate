@@ -61,15 +61,15 @@ async function seedPendingRun(opts: {
   const payload   = JSON.stringify({ seeded: true });
   // Use the real hash of the canonical payload so the detail route's re-hash check passes
   const hash      = opts.hash ?? hashCanonical(payload);
-  const encrypted = encryptPayload(config.payloadEncryptionKey, payload, aad);
+  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, payload, aad);
 
   const { rows } = await pool.query<{ id: string; correlation_id: string }>(
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, current_state, risk_tier, ttl_expires_at)
-     VALUES ($1, $2, 'test_write', 'write', $3, $4, $5, 'pending_approval', 2, $6)
+        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at)
+     VALUES ($1, $2, 'test_write', 'write', $3, $4, $5, $6, 'pending_approval', 2, $7)
      RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), actorId, hash, encrypted, ttlAt],
+    [idemKey, randomUUID(), actorId, hash, encrypted, payloadKeyId, ttlAt],
   );
   const { id, correlation_id: correlationId } = rows[0];
   await pool.query(
@@ -86,8 +86,10 @@ beforeAll(async () => {
   process.env.AGENT_TOKEN    = AGENT_TOKEN;
   process.env.APPROVER_ID    = APPROVER_ID;
   process.env.APPROVER_TOKEN = APPROVER_TOKEN;
-  process.env.AUDIT_HMAC_KEY = AUDIT_KEY;
-  process.env.PAYLOAD_ENCRYPTION_KEY = ENC_KEY_HEX;
+  process.env.AUDIT_HMAC_KEYS = `k1:${AUDIT_KEY}`;
+  process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
+  process.env.PAYLOAD_KEYS = `k1:${ENC_KEY_HEX}`;
+  process.env.PAYLOAD_ACTIVE_KEY_ID = 'k1';
 
   config = loadConfig();
   pool   = new Pool({ connectionString: DB_URL });

@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import type { KeyRing } from '../config';
 import type { AuditEventInput } from './chain';
 import { appendAuditEvent } from './writer';
 
@@ -30,9 +31,9 @@ export class TxAudit {
     this.pending.push(input);
   }
 
-  async flush(client: PoolClient, key: string): Promise<void> {
+  async flush(client: PoolClient, keyRing: KeyRing<string>): Promise<void> {
     for (const input of this.pending) {
-      await appendAuditEvent(client, input, key, this.now);
+      await appendAuditEvent(client, input, keyRing, this.now);
     }
   }
 }

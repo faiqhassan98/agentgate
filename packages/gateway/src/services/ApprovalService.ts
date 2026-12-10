@@ -50,10 +50,11 @@ async function getStatus(pool: Pool, input: GetStatusInput): Promise<GetStatusRe
 async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<GetDetailResult> {
   const { rows } = await pool.query<{
     actor_id: string; idempotency_key: string; payload_encrypted: Buffer | null;
-    payload_hash: string; tool_name: string; action_class: string;
+    payload_hash: string; payload_key_id: string | null;
+    tool_name: string; action_class: string;
     ttl_expires_at: Date | null; current_state: string;
   }>(
-    `SELECT actor_id, idempotency_key, payload_encrypted, payload_hash,
+    `SELECT actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
             tool_name, action_class, ttl_expires_at, current_state
      FROM action_runs WHERE correlation_id = $1`,
     [input.correlationId],
@@ -67,7 +68,8 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
   let plaintext: string;
   try {
     const aad = makeAad(r.actor_id, r.idempotency_key);
-    plaintext = decryptPayload(config.payloadEncryptionKey, r.payload_encrypted, aad);
+    const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
+    plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
   } catch (err) {
     console.error('decryptPayload failed for correlation_id', input.correlationId, (err as Error).message);
     return { kind: 'decrypt_error' };
@@ -106,7 +108,7 @@ async function approve(pool: Pool, config: GatewayConfig, input: ApproveInput): 
     approverId: input.approverId,
     payloadHash: input.payloadHash,
     now: new Date(),
-  }, config.auditHmacKey);
+  }, config.auditHmacKeys);
 
   if (!result.ok) {
     if (result.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return { kind: 'self_approval_forbidden' };
@@ -128,7 +130,7 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
   const result = await applyEvent(pool, run.id, {
     type: 'reject',
     approverId: input.approverId,
-  }, config.auditHmacKey);
+  }, config.auditHmacKeys);
 
   if (!result.ok) return { kind: 'conflict', reason: result.reason };
   return { kind: 'rejected' };

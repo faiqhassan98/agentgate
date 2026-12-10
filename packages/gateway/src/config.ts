@@ -1,12 +1,36 @@
 import { timingSafeEqual, createHash } from 'node:crypto';
 
+// ---- Key ring ---------------------------------------------------------------
+
+/** A set of named keys with one designated active key for new writes. */
+export interface KeyRing<T> {
+  keys: Map<string, T>;
+  activeKeyId: string;
+}
+
+/** Creates a single-key ring. Convenience for tests that don't need key rotation. */
+export function makeKeyRing<T>(key: T, id = 'k1'): KeyRing<T> {
+  return { keys: new Map([[id, key]]), activeKeyId: id };
+}
+
+/** Active key for the ring; throws if the active ID is somehow absent (config bug). */
+export function activeKey<T>(ring: KeyRing<T>): T {
+  const k = ring.keys.get(ring.activeKeyId);
+  if (k === undefined) throw new Error(`key ring: active key ID '${ring.activeKeyId}' not found`);
+  return k;
+}
+
+const KEY_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+// ---- GatewayConfig ----------------------------------------------------------
+
 export interface GatewayConfig {
   agentId: string;
   agentTokenHash: Buffer;
   approverId: string;
   approverTokenHash: Buffer;
-  auditHmacKey: string;
-  payloadEncryptionKey: Buffer; // 32 bytes
+  auditHmacKeys: KeyRing<string>;
+  payloadKeys: KeyRing<Buffer>;
   databaseUrl: string;
   defaultTtlSeconds: number;
   /** Confidence threshold below which advisorySignalRule escalates. Default 0.8. */
@@ -18,8 +42,54 @@ export interface GatewayConfig {
   catalogVersion?: string;
 }
 
+// ---- loadConfig -------------------------------------------------------------
+
 function hashToken(token: string): Buffer {
   return createHash('sha256').update(token).digest();
+}
+
+function validateKeyId(id: string, varName: string): void {
+  if (!KEY_ID_RE.test(id)) {
+    throw new Error(`${varName}: ID '${id}' must match ^[A-Za-z0-9_-]{1,32}$`);
+  }
+}
+
+function parseHmacKeyRing(keysStr: string, activeId: string): KeyRing<string> {
+  validateKeyId(activeId, 'AUDIT_HMAC_ACTIVE_KEY_ID');
+  const keys = new Map<string, string>();
+  for (const entry of keysStr.split(',')) {
+    const colonIdx = entry.indexOf(':');
+    if (colonIdx === -1) throw new Error(`AUDIT_HMAC_KEYS: malformed entry (expected id:key)`);
+    const id = entry.slice(0, colonIdx).trim();
+    const raw = entry.slice(colonIdx + 1); // everything after first colon is the key
+    validateKeyId(id, 'AUDIT_HMAC_KEYS');
+    if (raw.length < 32) throw new Error(`AUDIT_HMAC_KEYS: key for ID '${id}' must be at least 32 characters`);
+    keys.set(id, raw);
+  }
+  if (!keys.has(activeId)) {
+    throw new Error(`AUDIT_HMAC_ACTIVE_KEY_ID '${activeId}' is not in AUDIT_HMAC_KEYS`);
+  }
+  return { keys, activeKeyId: activeId };
+}
+
+function parsePayloadKeyRing(keysStr: string, activeId: string): KeyRing<Buffer> {
+  validateKeyId(activeId, 'PAYLOAD_ACTIVE_KEY_ID');
+  const keys = new Map<string, Buffer>();
+  for (const entry of keysStr.split(',')) {
+    const colonIdx = entry.indexOf(':');
+    if (colonIdx === -1) throw new Error(`PAYLOAD_KEYS: malformed entry (expected id:hex64)`);
+    const id = entry.slice(0, colonIdx).trim();
+    const raw = entry.slice(colonIdx + 1).trim();
+    validateKeyId(id, 'PAYLOAD_KEYS');
+    if (!/^[0-9a-fA-F]{64}$/.test(raw)) {
+      throw new Error(`PAYLOAD_KEYS: key for ID '${id}' must be 64 hex chars (32 bytes)`);
+    }
+    keys.set(id, Buffer.from(raw, 'hex'));
+  }
+  if (!keys.has(activeId)) {
+    throw new Error(`PAYLOAD_ACTIVE_KEY_ID '${activeId}' is not in PAYLOAD_KEYS`);
+  }
+  return { keys, activeKeyId: activeId };
 }
 
 /** Loads and validates all required env vars. Throws on any problem. */
@@ -27,7 +97,8 @@ export function loadConfig(): GatewayConfig {
   const required = [
     'AGENT_ID', 'AGENT_TOKEN',
     'APPROVER_ID', 'APPROVER_TOKEN',
-    'AUDIT_HMAC_KEY', 'PAYLOAD_ENCRYPTION_KEY',
+    'AUDIT_HMAC_KEYS', 'AUDIT_HMAC_ACTIVE_KEY_ID',
+    'PAYLOAD_KEYS', 'PAYLOAD_ACTIVE_KEY_ID',
     'DATABASE_URL',
   ] as const;
 
@@ -40,18 +111,17 @@ export function loadConfig(): GatewayConfig {
   const agentToken    = get('AGENT_TOKEN');
   const approverId    = get('APPROVER_ID');
   const approverToken = get('APPROVER_TOKEN');
-  const auditHmacKey  = get('AUDIT_HMAC_KEY');
-  const encKeyHex     = get('PAYLOAD_ENCRYPTION_KEY');
   const databaseUrl   = get('DATABASE_URL');
 
   if (agentToken.length < 32) throw new Error('AGENT_TOKEN must be at least 32 characters');
   if (approverToken.length < 32) throw new Error('APPROVER_TOKEN must be at least 32 characters');
-  if (auditHmacKey.length < 32) throw new Error('AUDIT_HMAC_KEY must be at least 32 characters');
   if (agentToken === approverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
   if (agentId === approverId) throw new Error('AGENT_ID and APPROVER_ID must differ');
   if (/[\x00-\x1f\x7f]/.test(agentId)) throw new Error('AGENT_ID must not contain control characters');
   if (/[\x00-\x1f\x7f]/.test(approverId)) throw new Error('APPROVER_ID must not contain control characters');
-  if (!/^[0-9a-fA-F]{64}$/.test(encKeyHex)) throw new Error('PAYLOAD_ENCRYPTION_KEY must be 64 hex chars (32 bytes)');
+
+  const auditHmacKeys = parseHmacKeyRing(get('AUDIT_HMAC_KEYS'), get('AUDIT_HMAC_ACTIVE_KEY_ID'));
+  const payloadKeys   = parsePayloadKeyRing(get('PAYLOAD_KEYS'), get('PAYLOAD_ACTIVE_KEY_ID'));
 
   const ttlRaw = get('TTL_DEFAULT_SECONDS');
   const defaultTtlSeconds = ttlRaw ? Number(ttlRaw) : 300;
@@ -68,7 +138,7 @@ export function loadConfig(): GatewayConfig {
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
-    auditHmacKey, payloadEncryptionKey: Buffer.from(encKeyHex, 'hex'),
+    auditHmacKeys, payloadKeys,
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
   };
 }

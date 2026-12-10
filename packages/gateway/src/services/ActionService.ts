@@ -47,7 +47,7 @@ async function propose(
 
   const hash = hashCanonical(canonical);
   const aad = makeAad(actorId, idempotencyKey);
-  const encrypted = encryptPayload(config.payloadEncryptionKey, canonical, aad);
+  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, canonical, aad);
   const correlationId = randomUUID();
   const ttlExpiresAt = new Date(now.getTime() + config.defaultTtlSeconds * 1000);
 
@@ -63,12 +63,12 @@ async function propose(
     }>(
       `INSERT INTO action_runs
          (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, payload_encrypted, current_state, risk_tier, ttl_expires_at, catalog_version)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'proposed', $8, $9, $10)
+          payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9, $10, $11)
        ON CONFLICT (actor_id, idempotency_key) DO NOTHING
        RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
       [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
-       hash, encrypted, toolDef.riskTier, ttlExpiresAt, catalogVersion],
+       hash, encrypted, payloadKeyId, toolDef.riskTier, ttlExpiresAt, catalogVersion],
     );
 
     if (inserted.length === 0) {
@@ -108,7 +108,7 @@ async function propose(
     }, client);
 
     const result = await applyEventTx(
-      client, run.id, policyOutput.event, config.auditHmacKey,
+      client, run.id, policyOutput.event, config.auditHmacKeys,
       { policy: policyOutput.verdicts },
       txAudit,
     );
@@ -129,7 +129,7 @@ async function propose(
 
     // Flush all collected audit events just before COMMIT.
     // The chain-head FOR UPDATE lock is held only during this flush.
-    await txAudit.flush(client, config.auditHmacKey);
+    await txAudit.flush(client, config.auditHmacKeys);
     await client.query('COMMIT');
 
     if (result.state === 'pending_approval') {
@@ -198,7 +198,7 @@ async function handleIdempotentConflict(
           reason: ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH,
           attempted_hash: incomingHash,
         },
-      }, config.auditHmacKey);
+      }, config.auditHmacKeys);
       await auditClient.query('COMMIT');
     } catch (auditErr) {
       console.error('idempotency_mismatch audit write failed', (auditErr as Error).message);

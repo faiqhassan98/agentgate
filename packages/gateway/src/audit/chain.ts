@@ -1,4 +1,5 @@
 import { canonicalize, hmacHex } from './canonical';
+import type { KeyRing } from '../config';
 
 export const GENESIS_HASH = '0'.repeat(64);
 
@@ -16,6 +17,7 @@ export interface ChainedEvent extends AuditEventInput {
   seqNo: number;
   prevEventHash: string;
   eventHash: string;
+  hmacKeyId: string;
   createdAt: string; // ISO-8601, fixed before hashing
 }
 
@@ -32,28 +34,39 @@ export function hashedContent(e: Omit<ChainedEvent, 'eventHash'>): string {
     metadata: e.metadata ?? null,
     created_at: e.createdAt,
     prev_event_hash: e.prevEventHash,
+    hmac_key_id: e.hmacKeyId,
   });
 }
 
 export function chainEvent(
   input: AuditEventInput,
   head: { seqNo: number; eventHash: string },
-  key: string,
+  keyRing: KeyRing<string>,
   now: Date,
 ): ChainedEvent {
-  const base = { ...input, seqNo: head.seqNo + 1, prevEventHash: head.eventHash, createdAt: now.toISOString() };
+  const key = keyRing.keys.get(keyRing.activeKeyId);
+  if (!key) throw new Error(`audit key ring: active key ID '${keyRing.activeKeyId}' not found`);
+  const base = {
+    ...input,
+    seqNo: head.seqNo + 1,
+    prevEventHash: head.eventHash,
+    hmacKeyId: keyRing.activeKeyId,
+    createdAt: now.toISOString(),
+  };
   return { ...base, eventHash: hmacHex(key, hashedContent(base)) };
 }
 
 export type VerifyResult = { valid: true; count: number; head: string } | { valid: false; brokenAtSeq: number; why: string };
 
 /** Walks the chain by prev-hash linkage, in seq order. */
-export function verifyChain(events: ChainedEvent[], key: string): VerifyResult {
+export function verifyChain(events: ChainedEvent[], keyRing: KeyRing<string>): VerifyResult {
   let prev = GENESIS_HASH;
   let prevSeq = 0;
   for (const e of [...events].sort((a, b) => a.seqNo - b.seqNo)) {
     if (e.seqNo !== prevSeq + 1) return { valid: false, brokenAtSeq: e.seqNo, why: 'sequence gap (row deleted?)' };
     if (e.prevEventHash !== prev) return { valid: false, brokenAtSeq: e.seqNo, why: 'prev_event_hash mismatch' };
+    const key = keyRing.keys.get(e.hmacKeyId);
+    if (!key) return { valid: false, brokenAtSeq: e.seqNo, why: `unknown hmac_key_id '${e.hmacKeyId}'` };
     const { eventHash, ...rest } = e;
     if (hmacHex(key, hashedContent(rest)) !== eventHash) return { valid: false, brokenAtSeq: e.seqNo, why: 'event_hash mismatch (row altered)' };
     prev = eventHash;

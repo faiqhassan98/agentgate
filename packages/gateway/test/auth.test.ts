@@ -21,7 +21,8 @@ const AUDIT_KEY      = 'test-audit-key-that-is-32-chars!!'; // exactly 32
 function makeConfig(overrides: Partial<Record<string,string>> = {}): GatewayConfig {
   const env: Record<string,string> = {
     AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN,
-    AUDIT_HMAC_KEY: AUDIT_KEY, PAYLOAD_ENCRYPTION_KEY: ENC_KEY_HEX,
+    AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+    PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
     DATABASE_URL: 'postgres://localhost/test',
     ...overrides,
   };
@@ -52,7 +53,8 @@ function withEnv(vars: Record<string,string|undefined>, fn: () => void) {
 describe('loadConfig', () => {
   const full: Record<string,string> = {
     AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN,
-    AUDIT_HMAC_KEY: AUDIT_KEY, PAYLOAD_ENCRYPTION_KEY: ENC_KEY_HEX,
+    AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+    PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
     DATABASE_URL: 'postgres://localhost/test',
   };
 
@@ -92,20 +94,20 @@ describe('loadConfig', () => {
     });
   });
 
-  it('throws when AUDIT_HMAC_KEY is under 32 chars', () => {
-    withFull({ AUDIT_HMAC_KEY: 'too-short' }, () => {
-      expect(() => loadConfig()).toThrow(/AUDIT_HMAC_KEY must be at least 32/);
+  it('throws when AUDIT_HMAC_KEYS key is under 32 chars', () => {
+    withFull({ AUDIT_HMAC_KEYS: 'k1:too-short' }, () => {
+      expect(() => loadConfig()).toThrow(/at least 32/);
     });
   });
 
-  it('throws when AUDIT_HMAC_KEY is exactly 31 chars', () => {
-    withFull({ AUDIT_HMAC_KEY: 'a'.repeat(31) }, () => {
-      expect(() => loadConfig()).toThrow(/AUDIT_HMAC_KEY must be at least 32/);
+  it('throws when AUDIT_HMAC_KEYS key is exactly 31 chars', () => {
+    withFull({ AUDIT_HMAC_KEYS: `k1:${'a'.repeat(31)}` }, () => {
+      expect(() => loadConfig()).toThrow(/at least 32/);
     });
   });
 
   it('throws when a var is set to only whitespace', () => {
-    withFull({ AUDIT_HMAC_KEY: '   ' }, () => {
+    withFull({ AUDIT_HMAC_KEYS: '   ' }, () => {
       expect(() => loadConfig()).toThrow(/Missing required env vars/);
     });
   });
@@ -116,15 +118,15 @@ describe('loadConfig', () => {
     });
   });
 
-  it('throws when PAYLOAD_ENCRYPTION_KEY is not 64 hex chars', () => {
-    withFull({ PAYLOAD_ENCRYPTION_KEY: 'not-hex' }, () => {
-      expect(() => loadConfig()).toThrow(/PAYLOAD_ENCRYPTION_KEY must be 64 hex/);
+  it('throws when PAYLOAD_KEYS key is not 64 hex chars', () => {
+    withFull({ PAYLOAD_KEYS: 'k1:not-hex' }, () => {
+      expect(() => loadConfig()).toThrow(/must be 64 hex chars/);
     });
   });
 
-  it('throws when PAYLOAD_ENCRYPTION_KEY is 64 chars but not hex', () => {
-    withFull({ PAYLOAD_ENCRYPTION_KEY: 'z'.repeat(64) }, () => {
-      expect(() => loadConfig()).toThrow(/PAYLOAD_ENCRYPTION_KEY must be 64 hex/);
+  it('throws when PAYLOAD_KEYS key is 64 chars but not hex', () => {
+    withFull({ PAYLOAD_KEYS: `k1:${'z'.repeat(64)}` }, () => {
+      expect(() => loadConfig()).toThrow(/must be 64 hex chars/);
     });
   });
 

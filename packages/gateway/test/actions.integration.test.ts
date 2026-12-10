@@ -47,8 +47,10 @@ beforeAll(async () => {
   process.env.AGENT_TOKEN    = AGENT_TOKEN;
   process.env.APPROVER_ID    = APPROVER_ID;
   process.env.APPROVER_TOKEN = APPROVER_TOKEN;
-  process.env.AUDIT_HMAC_KEY = AUDIT_KEY;
-  process.env.PAYLOAD_ENCRYPTION_KEY = ENC_KEY_HEX;
+  process.env.AUDIT_HMAC_KEYS = `k1:${AUDIT_KEY}`;
+  process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
+  process.env.PAYLOAD_KEYS = `k1:${ENC_KEY_HEX}`;
+  process.env.PAYLOAD_ACTIVE_KEY_ID = 'k1';
 
   config = loadConfig();
   pool   = new Pool({ connectionString: DB_URL });

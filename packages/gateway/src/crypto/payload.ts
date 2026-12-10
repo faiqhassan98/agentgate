@@ -1,4 +1,5 @@
 import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import type { KeyRing } from '../config';
 import { payloadHash } from '../audit/canonical';
 
 const IV_BYTES = 12;
@@ -14,24 +15,39 @@ export function makeAad(actorId: string, idempotencyKey: string): string {
 }
 
 /**
- * Encrypts a canonical-JSON string with AES-256-GCM.
+ * Encrypts a canonical-JSON string with AES-256-GCM using the ring's active key.
  * Output layout: [12-byte IV][ciphertext][16-byte auth tag].
- * A fresh random IV is generated per call.
+ * Returns the ciphertext buffer and the key ID used, so callers can store it.
  */
-export function encryptPayload(key: Buffer, plaintext: string, aad: string): Buffer {
+export function encryptPayload(
+  keyRing: KeyRing<Buffer>,
+  plaintext: string,
+  aad: string,
+): { ciphertext: Buffer; keyId: string } {
+  const keyId = keyRing.activeKeyId;
+  const key = keyRing.keys.get(keyId);
+  if (!key) throw new Error(`payload key ring: active key ID '${keyId}' not found`);
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(Buffer.from(aad, 'utf8'));
   const body = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return Buffer.concat([iv, body, tag]);
+  return { ciphertext: Buffer.concat([iv, body, tag]), keyId };
 }
 
 /**
  * Decrypts a ciphertext produced by encryptPayload.
+ * keyId must be the ID stored alongside the ciphertext.
  * Throws if the auth tag does not verify (tampered, wrong key, or wrong AAD).
  */
-export function decryptPayload(key: Buffer, ciphertext: Buffer, aad: string): string {
+export function decryptPayload(
+  keyRing: KeyRing<Buffer>,
+  keyId: string,
+  ciphertext: Buffer,
+  aad: string,
+): string {
+  const key = keyRing.keys.get(keyId);
+  if (!key) throw new Error(`payload key ring: key ID '${keyId}' not found`);
   if (ciphertext.length < IV_BYTES + TAG_BYTES) {
     throw new Error('ciphertext too short');
   }
@@ -48,7 +64,12 @@ export function decryptPayload(key: Buffer, ciphertext: Buffer, aad: string): st
  * Decrypts the stored payload and returns its sha256 canonical hash.
  * Used just before execution to verify the stored payload matches the approved hash.
  */
-export function rehashStoredPayload(key: Buffer, ciphertext: Buffer, aad: string): string {
-  const plaintext = decryptPayload(key, ciphertext, aad);
+export function rehashStoredPayload(
+  keyRing: KeyRing<Buffer>,
+  keyId: string,
+  ciphertext: Buffer,
+  aad: string,
+): string {
+  const plaintext = decryptPayload(keyRing, keyId, ciphertext, aad);
   return payloadHash(JSON.parse(plaintext));
 }

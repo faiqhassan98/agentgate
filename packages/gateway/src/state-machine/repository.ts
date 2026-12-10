@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import type { KeyRing } from '../config';
 import { ReasonCode } from '../errors/codes';
 import { appendAuditEvent } from '../audit/writer';
 import type { TxAudit } from '../audit/TxAudit';
@@ -32,7 +33,7 @@ export type ApplyResult =
  * than appended immediately, keeping the chain-head lock window short.
  */
 export async function applyEventTx(
-  client: PoolClient, runId: string, ev: Event, auditKey: string,
+  client: PoolClient, runId: string, ev: Event, auditKey: KeyRing<string>,
   extraMetadata?: Record<string, unknown>,
   txAudit?: TxAudit,
 ): Promise<ApplyResult> {
@@ -81,7 +82,7 @@ export async function applyEventTx(
  * commits on success or rolls back on failure / error.
  */
 export async function applyEvent(
-  pool: Pool, runId: string, ev: Event, auditKey: string,
+  pool: Pool, runId: string, ev: Event, auditKey: KeyRing<string>,
 ): Promise<ApplyResult> {
   const client = await pool.connect();
   try {

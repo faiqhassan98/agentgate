@@ -12,6 +12,7 @@
 import { Pool } from 'pg';
 import { appendAuditEvent } from '../src/audit/writer';
 import { resetAndMigrate } from './helpers/migrate';
+import { makeKeyRing } from '../src/config';
 
 const DB_URL   = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
 const APP_PASS = 'test-app-password-not-for-prod';
@@ -60,7 +61,7 @@ test('agentgate_app can INSERT into audit_events via appendAuditEvent', async ()
         toolName: 'test_tool',
         payloadHash: 'a'.repeat(64),
       },
-      'app-role-test-key',
+      makeKeyRing('app-role-test-key'),
     );
     await client.query('COMMIT');
     expect(ev.seqNo).toBeGreaterThanOrEqual(1);

@@ -9,8 +9,10 @@ process.env.AGENT_ID               = 'agent-001';
 process.env.AGENT_TOKEN            = 'agent-token-that-is-32-chars-min';
 process.env.APPROVER_ID            = 'approver-001';
 process.env.APPROVER_TOKEN         = 'approver-token-that-is-32chars!!';
-process.env.AUDIT_HMAC_KEY         = 'test-audit-key-that-is-32-chars!!';
-process.env.PAYLOAD_ENCRYPTION_KEY = 'a'.repeat(64);
+process.env.AUDIT_HMAC_KEYS         = `k1:test-audit-key-that-is-32-chars!!`;
+process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
+process.env.PAYLOAD_KEYS            = `k1:${'a'.repeat(64)}`;
+process.env.PAYLOAD_ACTIVE_KEY_ID   = 'k1';
 process.env.DATABASE_URL           = 'postgres://localhost/test';
 
 // Mock pg so no real Postgres connection is ever attempted.

@@ -4,8 +4,9 @@ import { resetAndMigrate } from './helpers/migrate';
 import { verifyChain } from '../src/audit/chain';
 import { applyEvent } from '../src/state-machine/repository';
 import { ReasonCode } from '../src/errors/codes';
+import { makeKeyRing } from '../src/config';
 
-const KEY = 'integration-key';
+const KEY = makeKeyRing('integration-key');
 const url = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/agentgate_test';
 const admin = new Pool({ connectionString: url });
 const gw = new Pool({ connectionString: url, options: '-c role=gateway_role' });
