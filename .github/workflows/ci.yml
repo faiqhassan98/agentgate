@@ -24,8 +24,8 @@ jobs:
         run: npm run build
       - name: start-and-health-check
         run: |
-          # Ensure the server is killed on every exit path.
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          # Ensure the server process is killed and fully reaped on every exit path.
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT
 
           # Create a fresh DB so the smoke test never touches the already-populated
           # agentgate_test that the integration tests own.
@@ -39,8 +39,9 @@ jobs:
           psql "postgres://postgres:postgres@localhost:5432/agentgate_smoke" \
             -c "ALTER ROLE agentgate_app PASSWORD 'ci-smoke-pw'"
 
-          # Start the server in the background.
-          npm start &
+          # Start the server directly (not via npm) so SERVER_PID is the real node
+          # PID and no pipe is kept open by an npm wrapper process.
+          node dist/server.js > "$RUNNER_TEMP/server.log" 2>&1 &
           SERVER_PID=$!
 
           # Poll /health until ready (up to 15 s).
@@ -54,6 +55,7 @@ jobs:
           done
           if [ -z "$HEALTH_OK" ]; then
             echo "Health check failed after 15s"
+            tail -50 "$RUNNER_TEMP/server.log"
             exit 1
           fi
 
@@ -64,6 +66,7 @@ jobs:
             --data '{invalid-json')
           if [ "$STATUS" != "401" ]; then
             echo "Expected 401 for unauthenticated malformed JSON, got $STATUS"
+            tail -50 "$RUNNER_TEMP/server.log"
             exit 1
           fi
 
