@@ -5,6 +5,8 @@ import { appendAuditEvent } from '../audit/writer';
 import type { TxAudit } from '../audit/TxAudit';
 import { connectFromPool } from '../db/pool';
 import { Event, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
+import type { Clock } from '../clock';
+import { systemClock } from '../clock';
 
 interface Row {
   id: string; tool_name: string; actor_id: string; payload_hash: string;
@@ -25,11 +27,6 @@ export type ApplyResult =
  * Low-level: applies one event inside the caller's already-open transaction.
  * Does NOT call BEGIN / COMMIT / ROLLBACK — the caller owns those.
  * extraMetadata is merged into the audit event's metadata (e.g. policy verdicts).
- */
-/**
- * Low-level: applies one event inside the caller's already-open transaction.
- * Does NOT call BEGIN / COMMIT / ROLLBACK — the caller owns those.
- * extraMetadata is merged into the audit event's metadata (e.g. policy verdicts).
  * If txAudit is supplied the audit event is collected for deferred flush rather
  * than appended immediately, keeping the chain-head lock window short.
  */
@@ -37,6 +34,7 @@ export async function applyEventTx(
   client: PoolClient, runId: string, ev: Event, auditKey: KeyRing<string>,
   extraMetadata?: Record<string, unknown>,
   txAudit?: TxAudit,
+  clock: Clock = systemClock,
 ): Promise<ApplyResult> {
   const { rows } = await client.query<Row>(
     'SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by FROM action_runs WHERE id = $1',
@@ -72,7 +70,7 @@ export async function applyEventTx(
   if (txAudit) {
     txAudit.collect(auditInput);
   } else {
-    await appendAuditEvent(client, auditInput, auditKey, new Date());
+    await appendAuditEvent(client, auditInput, auditKey, clock.now());
   }
 
   return { ok: true, state: res.next.state, reason: res.reason };
@@ -84,11 +82,12 @@ export async function applyEventTx(
  */
 export async function applyEvent(
   pool: Pool, runId: string, ev: Event, auditKey: KeyRing<string>,
+  clock: Clock = systemClock,
 ): Promise<ApplyResult> {
   const client = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
-    const result = await applyEventTx(client, runId, ev, auditKey);
+    const result = await applyEventTx(client, runId, ev, auditKey, undefined, undefined, clock);
     if (result.ok) {
       await client.query('COMMIT');
     } else {

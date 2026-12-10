@@ -114,7 +114,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock, input: A
     approverId: input.approverId,
     payloadHash: input.payloadHash,
     now: clock.now(),
-  }, config.auditHmacKeys);
+  }, config.auditHmacKeys, clock);
 
   if (!result.ok) {
     if (result.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return { kind: 'self_approval_forbidden' };
