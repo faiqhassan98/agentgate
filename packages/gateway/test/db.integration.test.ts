@@ -34,7 +34,7 @@ test('100 concurrent appends produce one valid, gap-free chain', async () => {
     try {
       await c.query('BEGIN');
       await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'proposed',
-        actorId: `a${i}`, toolName: 't', payloadHash: 'p'.repeat(64) }, KEY, new Date());
+        actorId: `a${i}`, toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, new Date());
       await c.query('COMMIT');
     } finally { c.release(); }
   }));
@@ -49,9 +49,9 @@ test('100 concurrent appends produce one valid, gap-free chain', async () => {
 
 test('batchFlush: 3 events get consecutive seq_nos, correct chain, verifyChain passes', async () => {
   const inputs = [
-    { actionRunId: '00000000-0000-0000-0000-000000000001', eventType: 'proposed', actorId: 'b1', toolName: 't', payloadHash: 'p'.repeat(64) },
-    { actionRunId: '00000000-0000-0000-0000-000000000002', eventType: 'escalated', actorId: 'b1', toolName: 't', payloadHash: 'p'.repeat(64) },
-    { actionRunId: '00000000-0000-0000-0000-000000000003', eventType: 'executed',  actorId: 'b1', toolName: 't', payloadHash: 'p'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000001', eventType: 'proposed', actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000002', eventType: 'escalated', actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000003', eventType: 'executed',  actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
   ];
   const c = await gw.connect();
   try {
@@ -86,7 +86,7 @@ test('batchFlush: empty batch is a no-op — head lock not taken even when anoth
 });
 
 test('concurrent batchFlush calls produce non-decreasing created_at in seq_no order', async () => {
-  const baseInput = { eventType: 'proposed', toolName: 't', payloadHash: 'p'.repeat(64) };
+  const baseInput = { eventType: 'proposed', toolName: 't', payloadHash: 'a'.repeat(64) };
   // Record seq_no before so we only check events this test adds.
   const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
   const startSeq = Number(before.rows[0].seq_no);
@@ -121,8 +121,8 @@ test('rolled-back append leaves no gap', async () => {
   const c = await gw.connect();
   try {
     await c.query('BEGIN');
-    await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'x',
-      actorId: 'a', toolName: 't', payloadHash: 'p'.repeat(64) }, KEY, new Date());
+    await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'proposed',
+      actorId: 'a', toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, new Date());
     await c.query('ROLLBACK');
     expect(verifyChain(await loadChain(c), KEY).valid).toBe(true);
   } finally { c.release(); }
