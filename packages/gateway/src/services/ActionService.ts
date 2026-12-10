@@ -4,6 +4,7 @@ import type { GatewayConfig } from '../config';
 import { canonicalize, hashCanonical } from '../audit/canonical';
 import { encryptPayload, makeAad } from '../crypto/payload';
 import { appendAuditEvent } from '../audit/writer';
+import { TxAudit } from '../audit/TxAudit';
 import { applyEventTx } from '../state-machine/repository';
 import { lookupTool } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
@@ -73,8 +74,10 @@ async function propose(
     }
 
     const run = inserted[0];
+    const txAudit = new TxAudit(now);
 
-    await appendAuditEvent(client, {
+    // Collect 'proposed' event — will be flushed just before COMMIT.
+    txAudit.collect({
       actionRunId: run.id,
       eventType: 'proposed',
       actorId,
@@ -82,8 +85,10 @@ async function propose(
       payloadHash: hash,
       payloadRedacted: null,
       metadata: { idempotency_key: idempotencyKey, action_class: toolDef.actionClass, risk_tier: toolDef.riskTier },
-    }, config.auditHmacKey);
+    });
 
+    // Policy evaluation (advisory lock taken here) + state transition.
+    // Audit events from applyEventTx are also collected via txAudit.
     const policyOutput = await policy({
       toolName,
       actionClass: toolDef.actionClass,
@@ -95,12 +100,15 @@ async function propose(
       now,
     }, client);
 
-    const result = await applyEventTx(client, run.id, policyOutput.event, config.auditHmacKey, {
-      policy: policyOutput.verdicts,
-    });
+    const result = await applyEventTx(
+      client, run.id, policyOutput.event, config.auditHmacKey,
+      { policy: policyOutput.verdicts },
+      txAudit,
+    );
 
     if (!result.ok) {
       await client.query('ROLLBACK');
+      // txAudit collected events are discarded on ROLLBACK — no chain gap.
       return { kind: 'conflict', reason: result.reason };
     }
 
@@ -112,6 +120,9 @@ async function propose(
       );
     }
 
+    // Flush all collected audit events just before COMMIT.
+    // The chain-head FOR UPDATE lock is held only during this flush.
+    await txAudit.flush(client, config.auditHmacKey);
     await client.query('COMMIT');
 
     if (result.state === 'pending_approval') {
@@ -166,6 +177,7 @@ async function handleIdempotentConflict(
       return { kind: 'idempotent_mismatch_capped' };
     }
 
+    // Write mismatch audit in its own committed transaction (separate from the rolled-back one).
     const auditClient = await pool.connect();
     try {
       await auditClient.query('BEGIN');

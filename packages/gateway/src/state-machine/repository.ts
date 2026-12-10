@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import { ReasonCode } from '../errors/codes';
 import { appendAuditEvent } from '../audit/writer';
+import type { TxAudit } from '../audit/TxAudit';
 import { Event, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
 
 interface Row {
@@ -23,9 +24,17 @@ export type ApplyResult =
  * Does NOT call BEGIN / COMMIT / ROLLBACK — the caller owns those.
  * extraMetadata is merged into the audit event's metadata (e.g. policy verdicts).
  */
+/**
+ * Low-level: applies one event inside the caller's already-open transaction.
+ * Does NOT call BEGIN / COMMIT / ROLLBACK — the caller owns those.
+ * extraMetadata is merged into the audit event's metadata (e.g. policy verdicts).
+ * If txAudit is supplied the audit event is collected for deferred flush rather
+ * than appended immediately, keeping the chain-head lock window short.
+ */
 export async function applyEventTx(
   client: PoolClient, runId: string, ev: Event, auditKey: string,
   extraMetadata?: Record<string, unknown>,
+  txAudit?: TxAudit,
 ): Promise<ApplyResult> {
   const { rows } = await client.query<Row>(
     'SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by FROM action_runs WHERE id = $1',
@@ -52,12 +61,17 @@ export async function applyEventTx(
     await client.query('DELETE FROM pending_approval WHERE action_run_id = $1', [runId]);
   }
 
-  await appendAuditEvent(client, {
+  const auditInput = {
     actionRunId: runId, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
     toolName: run.tool_name, payloadHash: run.payload_hash,
     // Built-in fields (from/to/reason) are placed LAST so extraMetadata cannot overwrite them.
     metadata: { ...extraMetadata, from: run.current_state, to: res.next.state, reason: res.reason ?? null },
-  }, auditKey);
+  };
+  if (txAudit) {
+    txAudit.collect(auditInput);
+  } else {
+    await appendAuditEvent(client, auditInput, auditKey);
+  }
 
   return { ok: true, state: res.next.state, reason: res.reason };
 }

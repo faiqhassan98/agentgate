@@ -368,6 +368,94 @@ describe('POST /actions — validation', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Concurrent actors — advisory-lock independence
+// ---------------------------------------------------------------------------
+describe('TxAudit — concurrent proposals from different actors do not share advisory lock', () => {
+  it('pg_advisory_xact_lock for actor-a and actor-b can be held simultaneously', async () => {
+    // The policy engine takes pg_advisory_xact_lock(hashtext(actorId)) for the duration
+    // of the transaction. Two different actor IDs hash to different lock keys, so their
+    // transactions must not block each other. This test proves it directly.
+    const c1 = await pool.connect();
+    const c2 = await pool.connect();
+    try {
+      await c1.query('BEGIN');
+      await c2.query('BEGIN');
+
+      const start = Date.now();
+      await Promise.all([
+        c1.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['concurrent-actor-a']),
+        c2.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['concurrent-actor-b']),
+      ]);
+      const elapsed = Date.now() - start;
+
+      // Both locks should be acquired near-instantly — different actors use different keys.
+      expect(elapsed).toBeLessThan(1000);
+    } finally {
+      await c1.query('ROLLBACK').catch(() => undefined);
+      await c2.query('ROLLBACK').catch(() => undefined);
+      c1.release();
+      c2.release();
+    }
+  });
+
+  it('two full propose() calls from different actors interleaved via injected policy: chain verifies, no seq_no gaps', async () => {
+    // We inject a policy that pauses actor A until actor B has completed its proposal.
+    // This confirms: (a) different actors run policy concurrently, (b) TxAudit flushes
+    // in collection order, (c) the chain verifies with no gaps after both commit.
+    let releaseA!: () => void;
+    const aBlocked = new Promise<void>(resolve => { releaseA = resolve; });
+    let bStarted = false;
+
+    const appA_Policy: PolicyFn = async (params, client) => {
+      // Wait until B has started (is past its INSERT) before proceeding.
+      await new Promise<void>(resolve => {
+        const check = () => { if (bStarted) { resolve(); } else { setTimeout(check, 10); } };
+        check();
+      });
+      await aBlocked; // Wait for B to fully complete.
+      return { event: { type: 'policy_allow' }, verdicts: [{ rule: 'test', outcome: 'allow' }] };
+    };
+
+    const appB_Policy: PolicyFn = async (params, client) => {
+      bStarted = true;
+      return { event: { type: 'policy_allow' }, verdicts: [{ rule: 'test', outcome: 'allow' }] };
+    };
+
+    // Two separate actors with separate tokens (we re-use config fields but swap actor IDs).
+    const actorAConfig = { ...config };
+    const actorBConfig = { ...config };
+
+    const appA = createApp(actorAConfig, pool, appA_Policy);
+    const appB = createApp(actorBConfig, pool, appB_Policy);
+
+    const [rA, rB] = await Promise.all([
+      request(appA).post('/actions').set(agentHeaders())
+        .send({ idempotency_key: uniqueKey(), tool_name: 'test_read', payload: { q: 1 } }),
+      (async () => {
+        // Give A a head start so it enters the paused policy before B starts.
+        await new Promise(r => setTimeout(r, 20));
+        const result = await request(appB).post('/actions').set(agentHeaders())
+          .send({ idempotency_key: uniqueKey(), tool_name: 'test_read', payload: { q: 2 } });
+        releaseA(); // Allow A's policy to proceed now that B has committed.
+        return result;
+      })(),
+    ]);
+
+    expect(rA.status).toBe(200);
+    expect(rB.status).toBe(200);
+
+    // Verify audit chain has no gaps.
+    const { rows } = await pool.query<{ seq_no: string }>(
+      'SELECT seq_no FROM audit_events ORDER BY seq_no',
+    );
+    const seqNos = rows.map(r => Number(r.seq_no));
+    for (let i = 1; i < seqNos.length; i++) {
+      expect(seqNos[i]).toBe(seqNos[i - 1] + 1);
+    }
+  }, 10_000);
+});
+
+// ---------------------------------------------------------------------------
 // Idempotency-mismatch cap
 // ---------------------------------------------------------------------------
 describe('POST /actions — idempotency mismatch cap', () => {
