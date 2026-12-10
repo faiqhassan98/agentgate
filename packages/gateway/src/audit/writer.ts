@@ -37,17 +37,17 @@ export async function batchFlush(
 
   const cols =
     '(seq_no,action_run_id,event_type,actor_id,tool_name,payload_hash,' +
-    'payload_redacted,metadata,prev_event_hash,event_hash,hmac_key_id,created_at)';
+    'payload_redacted,metadata,prev_event_hash,event_hash,hmac_key_id,created_at,hash_version)';
   const ph = events
     .map((_, i) => {
-      const o = i * 12;
-      return `($${o+1},$${o+2},$${o+3},$${o+4},$${o+5},$${o+6},$${o+7},$${o+8},$${o+9},$${o+10},$${o+11},$${o+12})`;
+      const o = i * 13;
+      return `($${o+1},$${o+2},$${o+3},$${o+4},$${o+5},$${o+6},$${o+7},$${o+8},$${o+9},$${o+10},$${o+11},$${o+12},$${o+13})`;
     })
     .join(',');
   const vals = events.flatMap(ev => [
     ev.seqNo, ev.actionRunId, ev.eventType, ev.actorId, ev.toolName, ev.payloadHash,
     ev.payloadRedacted ?? null, ev.metadata ?? null, ev.prevEventHash, ev.eventHash,
-    ev.hmacKeyId, ev.createdAt,
+    ev.hmacKeyId, ev.createdAt, ev.hashVersion,
   ]);
 
   await client.query(`INSERT INTO audit_events ${cols} VALUES ${ph}`, vals);
@@ -80,5 +80,6 @@ export async function loadChain(client: PoolClient): Promise<ChainedEvent[]> {
     prevEventHash: r.prev_event_hash, eventHash: r.event_hash,
     hmacKeyId: r.hmac_key_id ?? 'k1',
     createdAt: new Date(r.created_at).toISOString(),
+    hashVersion: r.hash_version ?? 1,
   }));
 }
