@@ -179,6 +179,36 @@ test('whole chain still verifies after all of the above', async () => {
 // touching the DB
 // ---------------------------------------------------------------------------
 
+test('assertJsonbSafe guard fires BEFORE the FOR UPDATE lock (no lock contention on bad input)', async () => {
+  // Connection A holds the chain-head lock. If assertJsonbSafe ran after the lock
+  // SELECT, connection B would block (or time out). It must throw immediately.
+  const cA = await gw.connect();
+  const cB = await gw.connect();
+  try {
+    await cA.query('BEGIN');
+    await cA.query('SELECT seq_no FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+
+    await cB.query('BEGIN');
+    await cB.query("SET LOCAL lock_timeout = '300ms'");
+
+    // Must throw JsonbUnsafeError, NOT a lock_timeout error.
+    await expect(batchFlush(cB, [{
+      actionRunId: '00000000-0000-0000-0000-000000000000',
+      eventType: 'proposed',
+      actorId: 'guard-test',
+      toolName: 't',
+      payloadHash: 'a'.repeat(64),
+      metadata: { bad: '\uD800' },
+    }], KEY, systemClock)).rejects.toThrow(JsonbUnsafeError);
+
+    await cA.query('ROLLBACK');
+    await cB.query('ROLLBACK');
+  } finally {
+    cA.release();
+    cB.release();
+  }
+}, 5000);
+
 test('batchFlush with lone-surrogate metadata throws JsonbUnsafeError, DB unchanged', async () => {
   const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
   const startSeq = Number(before.rows[0].seq_no);
