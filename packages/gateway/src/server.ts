@@ -74,12 +74,17 @@ export async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`${signal} received — shutting down`);
+    // Stop accepting new connections; idle keep-alive connections close immediately.
+    server.closeIdleConnections();
     server.close(async () => {
       try { await pool.end(); } catch { /* ignore */ }
       process.exit(0);
     });
-    // Force-exit if graceful drain takes too long
-    setTimeout(() => { process.exit(1); }, 15_000).unref();
+    // After grace period: drop remaining active connections and force-exit.
+    setTimeout(() => {
+      server.closeAllConnections();
+      process.exit(1);
+    }, 15_000).unref();
   }
 
   process.on('SIGTERM', () => { shutdown('SIGTERM').catch(() => process.exit(1)); });

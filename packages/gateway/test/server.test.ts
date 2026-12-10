@@ -44,6 +44,8 @@ jest.mock('node:http', () => ({
     get listen() { return mockListen; },
     set listen(_v) {},
     close: jest.fn(),
+    closeIdleConnections: jest.fn(),
+    closeAllConnections: jest.fn(),
     requestTimeout: 0,
     headersTimeout: 0,
     keepAliveTimeout: 0,
