@@ -352,6 +352,27 @@ describe('piiFieldCheckRule — adversarial timing (ReDoS guard)', () => {
     check({ body: s });
     expect(Date.now() - t0).toBeLessThan(300);
   });
+
+  it('260 KB of "a@" repeats (many @, 1-char local parts) scans in under 300 ms', () => {
+    const s = 'a@'.repeat(130_000); // 260 KB, 130k '@' signs
+    const t0 = Date.now();
+    check({ body: s });
+    expect(Date.now() - t0).toBeLessThan(300);
+  });
+
+  it('261 KB of "a.@" repeats (many @, 2-char local parts) scans in under 300 ms', () => {
+    const s = 'a.@'.repeat(87_000); // ~261 KB, 87k '@' signs
+    const t0 = Date.now();
+    check({ body: s });
+    expect(Date.now() - t0).toBeLessThan(300);
+  });
+
+  it('single @ + 260 KB hyphenated domain scans in under 300 ms', () => {
+    const s = 'x@' + 'a-'.repeat(130_000); // single @, huge domain suffix without dots
+    const t0 = Date.now();
+    check({ body: s });
+    expect(Date.now() - t0).toBeLessThan(300);
+  });
 });
 
 // ---------------------------------------------------------------------------
