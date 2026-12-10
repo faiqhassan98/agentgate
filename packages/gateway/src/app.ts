@@ -3,6 +3,8 @@ import type { Request, Response, NextFunction } from 'express';
 import type { Pool } from 'pg';
 import type { GatewayConfig } from './config';
 import { authenticate } from './auth/middleware';
+import { EnvTokenIdentityProvider } from './auth/identity';
+import type { IdentityProvider } from './auth/identity';
 import { isUnavailableError } from './db/pool';
 import { actionsRouter } from './routes/actions';
 import { approvalRouter } from './routes/approval';
@@ -19,6 +21,7 @@ export function createApp(
   catalog: ToolCatalog,
   policy?: PolicyFn,
   clock?: Clock,
+  idp?: IdentityProvider,
 ): express.Application {
   const resolvedPolicy = policy ?? createPolicyEngine(config, catalog);
   const actionService  = createActionService(pool, config, resolvedPolicy, catalog, clock);
@@ -32,7 +35,7 @@ export function createApp(
 
   app.get('/health', (_req, res) => { res.json({ ok: true }); });
 
-  app.use(authenticate(config));
+  app.use(authenticate(idp ?? new EnvTokenIdentityProvider(config)));
 
   app.use('/actions',  actionsRouter(actionService));
   app.use('/approval', approvalRouter(approvalService));

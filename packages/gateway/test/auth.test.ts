@@ -3,6 +3,7 @@ import express from 'express';
 import type { Pool } from 'pg';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { authenticate, requireRole } from '../src/auth/middleware';
+import { EnvTokenIdentityProvider } from '../src/auth/identity';
 import { createApp } from '../src/app';
 import { ToolCatalog } from '../src/tools/registry';
 
@@ -237,7 +238,7 @@ describe('requireRole middleware', () => {
     const cfg = makeConfig();
     app = express();
     app.use(express.json());
-    app.use(authenticate(cfg));
+    app.use(authenticate(new EnvTokenIdentityProvider(cfg)));
 
     app.get('/agent-only',    requireRole('agent'),    (_req, res) => res.json({ ok: true }));
     app.post('/approve-only', requireRole('approver'), (_req, res) => res.json({ ok: true }));
