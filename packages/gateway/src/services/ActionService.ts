@@ -12,6 +12,8 @@ import { ReasonCode } from '../errors/codes';
 import { TERMINAL_STATES } from '../state-machine/machine';
 import type { State } from '../state-machine/machine';
 import type { PolicyFn } from '../policy/types';
+import type { Clock } from '../clock';
+import { systemClock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
 
 export interface ActionService {
@@ -23,8 +25,9 @@ export function createActionService(
   config: GatewayConfig,
   policy: PolicyFn,
   catalog: ToolCatalog,
+  clock: Clock = systemClock,
 ): ActionService {
-  return { propose: (input) => propose(pool, config, policy, catalog, input) };
+  return { propose: (input) => propose(pool, config, policy, catalog, clock, input) };
 }
 
 async function propose(
@@ -32,10 +35,11 @@ async function propose(
   config: GatewayConfig,
   policy: PolicyFn,
   catalog: ToolCatalog,
+  clock: Clock,
   input: ProposeInput,
 ): Promise<ProposeResult> {
   const { actorId, idempotencyKey, toolName, payload, advisorySignal } = input;
-  const now = input.now ?? new Date();
+  const now = input.now ?? clock.now();
 
   const toolDef = catalog.lookup(toolName);
   if (!toolDef) return { kind: 'tool_not_found' };

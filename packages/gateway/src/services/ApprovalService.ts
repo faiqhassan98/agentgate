@@ -4,6 +4,8 @@ import { decryptPayload, makeAad } from '../crypto/payload';
 import { hashCanonical } from '../audit/canonical';
 import { applyEvent } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
+import type { Clock } from '../clock';
+import { systemClock } from '../clock';
 import type {
   ApproveInput, ApproveResult,
   GetDetailInput, GetDetailResult,
@@ -18,11 +20,15 @@ export interface ApprovalService {
   reject(input: RejectInput): Promise<RejectResult>;
 }
 
-export function createApprovalService(pool: Pool, config: GatewayConfig): ApprovalService {
+export function createApprovalService(
+  pool: Pool,
+  config: GatewayConfig,
+  clock: Clock = systemClock,
+): ApprovalService {
   return {
     getStatus: (input) => getStatus(pool, input),
     getDetail: (input) => getDetail(pool, config, input),
-    approve:   (input) => approve(pool, config, input),
+    approve:   (input) => approve(pool, config, clock, input),
     reject:    (input) => reject(pool, config, input),
   };
 }
@@ -99,7 +105,7 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
   };
 }
 
-async function approve(pool: Pool, config: GatewayConfig, input: ApproveInput): Promise<ApproveResult> {
+async function approve(pool: Pool, config: GatewayConfig, clock: Clock, input: ApproveInput): Promise<ApproveResult> {
   const run = await findRun(pool, input.correlationId);
   if (!run) return { kind: 'not_found' };
 
@@ -107,7 +113,7 @@ async function approve(pool: Pool, config: GatewayConfig, input: ApproveInput): 
     type: 'approve',
     approverId: input.approverId,
     payloadHash: input.payloadHash,
-    now: new Date(),
+    now: clock.now(),
   }, config.auditHmacKeys);
 
   if (!result.ok) {
