@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import type { Pool, PoolClient } from 'pg';
+import type { Pool } from 'pg';
 import { connectFromPool, isUnavailableError } from '../db/pool';
 import { applyEventTx } from '../state-machine/repository';
 import type { RepoConfig } from '../state-machine/repository';
@@ -25,85 +25,91 @@ interface CycleStats {
   durationMs: number;
 }
 
+/** Max DELETE batches per purge step per cycle (prevents one purge from monopolising a cycle). */
+const MAX_PURGE_BATCHES_PER_CYCLE = 20;
+
 export function createSweeper(
   pool: Pool,
   config: SweeperConfig & RepoConfig,
 ): Sweeper {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopping = false;
-  let stopResolve: (() => void) | null = null;
+  let inFlight: Promise<void> | null = null;
   let currentDelay = config.sweeperIntervalMs;
-  let consecutiveFailures = 0;
+
+  const isStopping = (): boolean => stopping;
 
   async function runOnce(): Promise<void> {
     const t0 = performance.now();
     const stats: CycleStats = { expired: 0, staled: 0, rateCapPurged: 0, runsPurged: 0, errors: 0, durationMs: 0 };
 
-    try {
-      stats.expired = await sweepExpiredApprovals(pool, config);
-    } catch (err) {
-      stats.errors++;
-      logStep('sweepExpiredApprovals', err);
+    if (!isStopping()) {
+      try {
+        stats.expired = await sweepExpiredApprovals(pool, config, isStopping);
+      } catch (err) {
+        stats.errors++;
+        logStep('sweepExpiredApprovals', err);
+      }
     }
 
-    try {
-      stats.staled = await sweepStaleExecuting(pool, config);
-    } catch (err) {
-      stats.errors++;
-      logStep('sweepStaleExecuting', err);
+    if (!isStopping()) {
+      try {
+        stats.staled = await sweepStaleExecuting(pool, config, isStopping);
+      } catch (err) {
+        stats.errors++;
+        logStep('sweepStaleExecuting', err);
+      }
     }
 
-    try {
-      stats.rateCapPurged = await purgeRateCap(pool, config.sweeperBatchSize);
-    } catch (err) {
-      stats.errors++;
-      logStep('purgeRateCap', err);
+    if (!isStopping()) {
+      try {
+        stats.rateCapPurged = await purgeRateCap(pool, config.sweeperBatchSize, isStopping);
+      } catch (err) {
+        stats.errors++;
+        logStep('purgeRateCap', err);
+      }
     }
 
-    try {
-      stats.runsPurged = await purgeTerminalRuns(pool, config.retentionDays, config.sweeperBatchSize);
-    } catch (err) {
-      stats.errors++;
-      logStep('purgeTerminalRuns', err);
+    if (!isStopping()) {
+      try {
+        stats.runsPurged = await purgeTerminalRuns(pool, config.retentionDays, config.sweeperBatchSize, isStopping);
+      } catch (err) {
+        stats.errors++;
+        logStep('purgeTerminalRuns', err);
+      }
     }
 
     stats.durationMs = Math.round(performance.now() - t0);
     console.log(JSON.stringify({ level: 'info', step: 'sweep_cycle', ...stats }));
 
     if (stats.errors > 0) {
-      consecutiveFailures++;
       currentDelay = Math.min(currentDelay * 2, 60_000);
     } else {
-      consecutiveFailures = 0;
       currentDelay = config.sweeperIntervalMs;
     }
   }
 
-  function schedule(): void {
-    if (stopping) {
-      if (stopResolve) stopResolve();
-      return;
-    }
-    timer = setTimeout(async () => {
-      try {
-        await runOnce();
-      } finally {
-        schedule();
-      }
+  function scheduleNext(): void {
+    if (stopping) return;
+    timer = setTimeout(() => {
+      timer = null;
+      inFlight = runOnce().finally(() => {
+        inFlight = null;
+        scheduleNext();
+      });
     }, currentDelay);
     if (timer.unref) timer.unref();
   }
 
   return {
     start() {
-      // Jitter: delay first run by 0..50% of the interval
       const jitter = Math.floor(Math.random() * config.sweeperIntervalMs * 0.5);
-      timer = setTimeout(async () => {
-        try {
-          await runOnce();
-        } finally {
-          schedule();
-        }
+      timer = setTimeout(() => {
+        timer = null;
+        inFlight = runOnce().finally(() => {
+          inFlight = null;
+          scheduleNext();
+        });
       }, jitter);
       if (timer.unref) timer.unref();
     },
@@ -114,10 +120,7 @@ export function createSweeper(
         clearTimeout(timer);
         timer = null;
       }
-      return new Promise(resolve => {
-        stopResolve = resolve;
-        resolve();
-      });
+      return inFlight ?? Promise.resolve();
     },
   };
 }
@@ -134,94 +137,131 @@ function logStep(step: string, err: unknown): void {
   }));
 }
 
-// Exported for integration testing only — do not call from application code.
-export async function sweepExpiredApprovals(pool: Pool, config: SweeperConfig & RepoConfig): Promise<number> {
-  const client = await connectFromPool(pool);
+/**
+ * Expire pending_approval runs whose TTL has passed.
+ * Uses one short transaction per run so the audit chain-head lock is held only
+ * during a single audit append, not for the full batch.
+ */
+export async function sweepExpiredApprovals(
+  pool: Pool,
+  config: SweeperConfig & RepoConfig,
+  isStopping: () => boolean = () => false,
+): Promise<number> {
   let expired = 0;
-  try {
-    await client.query('BEGIN');
-    const { rows } = await client.query<{ id: string }>(
-      `SELECT id FROM action_runs
-       WHERE current_state = 'pending_approval'
-         AND ttl_expires_at <= clock_timestamp()
-       FOR UPDATE SKIP LOCKED
-       LIMIT $1`,
-      [config.sweeperBatchSize],
-    );
+  const failedIds: string[] = [];
 
-    for (const row of rows) {
-      await client.query('SAVEPOINT sp');
-      try {
-        const result = await applyEventTx(client, row.id, { type: 'expire' }, config);
-        if (result.ok) {
-          await client.query('RELEASE SAVEPOINT sp');
-          expired++;
-        } else {
-          await client.query('ROLLBACK TO SAVEPOINT sp');
-          await client.query('RELEASE SAVEPOINT sp');
-        }
-      } catch (err) {
-        await client.query('ROLLBACK TO SAVEPOINT sp');
-        await client.query('RELEASE SAVEPOINT sp');
-        logStep('expire_run', err);
+  for (let i = 0; i < config.sweeperBatchSize; i++) {
+    if (isStopping()) break;
+
+    const client = await connectFromPool(pool);
+    let rowId: string | null = null;
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query<{ id: string }>(
+        `SELECT id FROM action_runs
+         WHERE current_state = 'pending_approval'
+           AND ttl_expires_at <= clock_timestamp()
+           AND NOT (id = ANY($1::uuid[]))
+         FOR UPDATE SKIP LOCKED
+         LIMIT 1`,
+        [failedIds],
+      );
+
+      if (rows.length === 0) {
+        await client.query('ROLLBACK');
+        break;
       }
-    }
+      rowId = rows[0].id;
 
-    await client.query('COMMIT');
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw err;
-  } finally {
-    client.release();
+      const result = await applyEventTx(
+        client, rowId, { type: 'expire' }, config,
+        { source: 'expiry_sweeper' },
+      );
+      if (result.ok) {
+        await client.query('COMMIT');
+        expired++;
+      } else {
+        await client.query('ROLLBACK');
+        failedIds.push(rowId);
+      }
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      if (rowId) failedIds.push(rowId);
+      logStep('expire_run', err);
+    } finally {
+      client.release();
+    }
   }
+
   return expired;
 }
 
-export async function sweepStaleExecuting(pool: Pool, config: SweeperConfig & RepoConfig): Promise<number> {
-  const client = await connectFromPool(pool);
+/**
+ * Mark long-running executing runs as outcome_unknown.
+ * Uses one short transaction per run.
+ */
+export async function sweepStaleExecuting(
+  pool: Pool,
+  config: SweeperConfig & RepoConfig,
+  isStopping: () => boolean = () => false,
+): Promise<number> {
   let staled = 0;
-  try {
-    await client.query('BEGIN');
-    const { rows } = await client.query<{ id: string }>(
-      `SELECT id FROM action_runs
-       WHERE current_state = 'executing'
-         AND updated_at <= clock_timestamp() - make_interval(secs => $1)
-       FOR UPDATE SKIP LOCKED
-       LIMIT $2`,
-      [config.executingStaleSeconds, config.sweeperBatchSize],
-    );
+  const failedIds: string[] = [];
 
-    for (const row of rows) {
-      await client.query('SAVEPOINT sp');
-      try {
-        const result = await applyEventTx(client, row.id, { type: 'mark_stale' }, config);
-        if (result.ok) {
-          await client.query('RELEASE SAVEPOINT sp');
-          staled++;
-        } else {
-          await client.query('ROLLBACK TO SAVEPOINT sp');
-          await client.query('RELEASE SAVEPOINT sp');
-        }
-      } catch (err) {
-        await client.query('ROLLBACK TO SAVEPOINT sp');
-        await client.query('RELEASE SAVEPOINT sp');
-        logStep('mark_stale_run', err);
+  for (let i = 0; i < config.sweeperBatchSize; i++) {
+    if (isStopping()) break;
+
+    const client = await connectFromPool(pool);
+    let rowId: string | null = null;
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query<{ id: string }>(
+        `SELECT id FROM action_runs
+         WHERE current_state = 'executing'
+           AND updated_at <= clock_timestamp() - make_interval(secs => $1)
+           AND NOT (id = ANY($2::uuid[]))
+         FOR UPDATE SKIP LOCKED
+         LIMIT 1`,
+        [config.executingStaleSeconds, failedIds],
+      );
+
+      if (rows.length === 0) {
+        await client.query('ROLLBACK');
+        break;
       }
-    }
+      rowId = rows[0].id;
 
-    await client.query('COMMIT');
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw err;
-  } finally {
-    client.release();
+      const result = await applyEventTx(
+        client, rowId, { type: 'mark_stale' }, config,
+        { source: 'stale_sweeper' },
+      );
+      if (result.ok) {
+        await client.query('COMMIT');
+        staled++;
+      } else {
+        await client.query('ROLLBACK');
+        failedIds.push(rowId);
+      }
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      if (rowId) failedIds.push(rowId);
+      logStep('mark_stale_run', err);
+    } finally {
+      client.release();
+    }
   }
+
   return staled;
 }
 
-export async function purgeRateCap(pool: Pool, batchSize: number): Promise<number> {
+export async function purgeRateCap(
+  pool: Pool,
+  batchSize: number,
+  isStopping: () => boolean = () => false,
+): Promise<number> {
   let total = 0;
-  while (true) {
+  for (let batch = 0; batch < MAX_PURGE_BATCHES_PER_CYCLE; batch++) {
+    if (isStopping()) break;
     const { rows } = await pool.query<{ cnt: string }>(
       `WITH deleted AS (
          DELETE FROM rate_cap
@@ -240,9 +280,15 @@ export async function purgeRateCap(pool: Pool, batchSize: number): Promise<numbe
   return total;
 }
 
-export async function purgeTerminalRuns(pool: Pool, retentionDays: number, batchSize: number): Promise<number> {
+export async function purgeTerminalRuns(
+  pool: Pool,
+  retentionDays: number,
+  batchSize: number,
+  isStopping: () => boolean = () => false,
+): Promise<number> {
   let total = 0;
-  while (true) {
+  for (let batch = 0; batch < MAX_PURGE_BATCHES_PER_CYCLE; batch++) {
+    if (isStopping()) break;
     const { rows } = await pool.query<{ cnt: string }>(
       `WITH deleted AS (
          DELETE FROM action_runs

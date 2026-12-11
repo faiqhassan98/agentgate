@@ -173,6 +173,100 @@ describe('loadConfig', () => {
       expect(() => loadConfig()).not.toThrow();
     });
   });
+
+  // --- EXPIRY_SWEEP_INTERVAL_MS ---
+  it('throws when EXPIRY_SWEEP_INTERVAL_MS is below 1000', () => {
+    withFull({ EXPIRY_SWEEP_INTERVAL_MS: '999' }, () => {
+      expect(() => loadConfig()).toThrow(/EXPIRY_SWEEP_INTERVAL_MS/);
+    });
+  });
+
+  it('throws when EXPIRY_SWEEP_INTERVAL_MS is 0', () => {
+    withFull({ EXPIRY_SWEEP_INTERVAL_MS: '0' }, () => {
+      expect(() => loadConfig()).toThrow(/EXPIRY_SWEEP_INTERVAL_MS/);
+    });
+  });
+
+  it('throws when EXPIRY_SWEEP_INTERVAL_MS is a non-integer', () => {
+    withFull({ EXPIRY_SWEEP_INTERVAL_MS: '1000.5' }, () => {
+      expect(() => loadConfig()).toThrow(/EXPIRY_SWEEP_INTERVAL_MS/);
+    });
+  });
+
+  it('accepts EXPIRY_SWEEP_INTERVAL_MS of exactly 1000', () => {
+    withFull({ EXPIRY_SWEEP_INTERVAL_MS: '1000' }, () => {
+      expect(() => loadConfig()).not.toThrow();
+    });
+  });
+
+  // --- EXPIRY_SWEEP_BATCH_SIZE ---
+  it('throws when EXPIRY_SWEEP_BATCH_SIZE is 0', () => {
+    withFull({ EXPIRY_SWEEP_BATCH_SIZE: '0' }, () => {
+      expect(() => loadConfig()).toThrow(/EXPIRY_SWEEP_BATCH_SIZE/);
+    });
+  });
+
+  it('throws when EXPIRY_SWEEP_BATCH_SIZE is 1001', () => {
+    withFull({ EXPIRY_SWEEP_BATCH_SIZE: '1001' }, () => {
+      expect(() => loadConfig()).toThrow(/EXPIRY_SWEEP_BATCH_SIZE/);
+    });
+  });
+
+  it('throws when EXPIRY_SWEEP_BATCH_SIZE is a non-integer', () => {
+    withFull({ EXPIRY_SWEEP_BATCH_SIZE: '50.5' }, () => {
+      expect(() => loadConfig()).toThrow(/EXPIRY_SWEEP_BATCH_SIZE/);
+    });
+  });
+
+  it('accepts EXPIRY_SWEEP_BATCH_SIZE of 1', () => {
+    withFull({ EXPIRY_SWEEP_BATCH_SIZE: '1' }, () => {
+      expect(() => loadConfig()).not.toThrow();
+    });
+  });
+
+  it('accepts EXPIRY_SWEEP_BATCH_SIZE of 1000', () => {
+    withFull({ EXPIRY_SWEEP_BATCH_SIZE: '1000' }, () => {
+      expect(() => loadConfig()).not.toThrow();
+    });
+  });
+
+  // --- EXECUTING_STALE_SECONDS ---
+  it('throws when EXECUTING_STALE_SECONDS is below 30', () => {
+    withFull({ EXECUTING_STALE_SECONDS: '29' }, () => {
+      expect(() => loadConfig()).toThrow(/EXECUTING_STALE_SECONDS/);
+    });
+  });
+
+  it('throws when EXECUTING_STALE_SECONDS is a non-integer', () => {
+    withFull({ EXECUTING_STALE_SECONDS: '30.5' }, () => {
+      expect(() => loadConfig()).toThrow(/EXECUTING_STALE_SECONDS/);
+    });
+  });
+
+  it('accepts EXECUTING_STALE_SECONDS of exactly 30', () => {
+    withFull({ EXECUTING_STALE_SECONDS: '30' }, () => {
+      expect(() => loadConfig()).not.toThrow();
+    });
+  });
+
+  // --- RETENTION_DAYS ---
+  it('throws when RETENTION_DAYS is 0', () => {
+    withFull({ RETENTION_DAYS: '0' }, () => {
+      expect(() => loadConfig()).toThrow(/RETENTION_DAYS/);
+    });
+  });
+
+  it('throws when RETENTION_DAYS is a non-integer', () => {
+    withFull({ RETENTION_DAYS: '7.5' }, () => {
+      expect(() => loadConfig()).toThrow(/RETENTION_DAYS/);
+    });
+  });
+
+  it('accepts RETENTION_DAYS of 1', () => {
+    withFull({ RETENTION_DAYS: '1' }, () => {
+      expect(() => loadConfig()).not.toThrow();
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

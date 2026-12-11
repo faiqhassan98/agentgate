@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { makeKeyRing, loadConfig, GatewayConfig } from '../src/config';
@@ -13,6 +14,7 @@ import {
   purgeRateCap, purgeTerminalRuns,
   type SweeperConfig,
 } from '../src/sweeper';
+import { applyEvent } from '../src/state-machine/repository';
 import type { RepoConfig } from '../src/state-machine/repository';
 import { randomUUID } from 'node:crypto';
 
@@ -28,6 +30,7 @@ const ENC_KEY_HEX    = 'a'.repeat(64);
 
 let admin: Pool;
 let gw: Pool;
+let gwLockTimeout: Pool;
 let config: GatewayConfig;
 
 const SWEEP_CFG: SweeperConfig & RepoConfig = {
@@ -49,8 +52,10 @@ beforeAll(async () => {
   process.env.PAYLOAD_KEYS = `k1:${ENC_KEY_HEX}`;
   process.env.PAYLOAD_ACTIVE_KEY_ID = 'k1';
 
-  admin  = new Pool({ connectionString: DB_URL });
-  gw     = new Pool({ connectionString: DB_URL, options: '-c role=gateway_role' });
+  admin          = new Pool({ connectionString: DB_URL });
+  gw             = new Pool({ connectionString: DB_URL, options: '-c role=gateway_role' });
+  // lock_timeout=2s: if SKIP LOCKED is removed the mutation fails fast rather than hanging.
+  gwLockTimeout  = new Pool({ connectionString: DB_URL, options: '-c role=gateway_role -c lock_timeout=2s' });
   config = loadConfig();
   await resetAndMigrate(admin);
 });
@@ -58,6 +63,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await admin.end();
   await gw.end();
+  await gwLockTimeout.end();
 });
 
 // ---------------------------------------------------------------------------
@@ -129,7 +135,8 @@ test('sweeper skips locked row; after unlock exactly one expired event', async (
   await locker.query('SELECT id FROM action_runs WHERE id = $1 FOR UPDATE', [id]);
 
   // Sweep should skip this row (SKIP LOCKED) and expire 0 runs.
-  const skipped = await sweepExpiredApprovals(gw, SWEEP_CFG);
+  // gwLockTimeout has lock_timeout=2s: if SKIP LOCKED is removed, the mutation fails fast.
+  const skipped = await sweepExpiredApprovals(gwLockTimeout, SWEEP_CFG);
   expect(skipped).toBe(0);
 
   // Release the lock.
@@ -438,4 +445,162 @@ describe('API surface for outcome_unknown', () => {
       .send({ binding_hash: 'a'.repeat(64) });
     expect(res.status).toBe(409);
   });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Late execution audit event has { late: true } in metadata
+// ---------------------------------------------------------------------------
+
+async function insertExecutingWithPayload(): Promise<string> {
+  const { rows } = await admin.query<{ id: string }>(
+    `INSERT INTO action_runs
+       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+        payload_hash, current_state, risk_tier, updated_at, payload_encrypted)
+     VALUES (gen_random_uuid()::text, gen_random_uuid()::text,
+             'github.create_pull_request', 'write', 'swp-pay-actor',
+             repeat('a',64), 'executing', 2,
+             clock_timestamp() - make_interval(secs => $1),
+             decode('deadbeef', 'hex'))
+     RETURNING id`,
+    [SWEEP_CFG.executingStaleSeconds + 10],
+  );
+  return rows[0].id;
+}
+
+test('late execution_succeeded on outcome_unknown writes audit event with late:true', async () => {
+  const id = await insertExecutingRun({ stale: true });
+  await sweepStaleExecuting(gw, SWEEP_CFG);
+  expect(await getRunState(id)).toBe('outcome_unknown');
+
+  await applyEvent(gw, id, { type: 'execution_succeeded' }, SWEEP_CFG);
+
+  const { rows } = await gw.query<{ metadata: Record<string, unknown> }>(
+    `SELECT metadata FROM audit_events WHERE action_run_id = $1 AND event_type = 'executed'`,
+    [id],
+  );
+  expect(rows.length).toBe(1);
+  expect(rows[0].metadata.late).toBe(true);
+});
+
+test('normal executing + execution_succeeded does NOT inject late:true', async () => {
+  const id = await insertExecutingRun({ stale: false });
+  await applyEvent(gw, id, { type: 'execution_succeeded' }, SWEEP_CFG);
+
+  const { rows } = await gw.query<{ metadata: Record<string, unknown> }>(
+    `SELECT metadata FROM audit_events WHERE action_run_id = $1 AND event_type = 'executed'`,
+    [id],
+  );
+  expect(rows.length).toBe(1);
+  expect(rows[0].metadata.late).toBeUndefined();
+});
+
+// ---------------------------------------------------------------------------
+// 10. payload_encrypted is NULL after mark_stale
+// ---------------------------------------------------------------------------
+
+test('payload_encrypted is NULL after sweepStaleExecuting (mark_stale)', async () => {
+  const id = await insertExecutingWithPayload();
+
+  const { rows: before } = await admin.query<{ payload_encrypted: Buffer | null }>(
+    `SELECT payload_encrypted FROM action_runs WHERE id = $1`, [id],
+  );
+  expect(before[0].payload_encrypted).not.toBeNull();
+
+  await sweepStaleExecuting(gw, SWEEP_CFG);
+
+  const { rows: after } = await admin.query<{ payload_encrypted: Buffer | null }>(
+    `SELECT payload_encrypted FROM action_runs WHERE id = $1`, [id],
+  );
+  expect(after[0].payload_encrypted).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// 11. retention_delete_at is set for every terminal path
+// ---------------------------------------------------------------------------
+
+async function insertProposedRun(): Promise<string> {
+  const { rows } = await admin.query<{ id: string }>(
+    `INSERT INTO action_runs
+       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+        payload_hash, current_state, risk_tier)
+     VALUES (gen_random_uuid()::text, gen_random_uuid()::text,
+             'github.create_pull_request', 'write', 'swp-ret-actor',
+             repeat('a',64), 'proposed', 2)
+     RETURNING id`,
+  );
+  return rows[0].id;
+}
+
+test('rejected run gets retention_delete_at set', async () => {
+  const { id } = await insertExpiredPending();
+  await applyEvent(gw, id, { type: 'reject', approverId: APPROVER_ID }, SWEEP_CFG);
+
+  const { rows } = await admin.query<{ retention_delete_at: Date | null }>(
+    `SELECT retention_delete_at FROM action_runs WHERE id = $1`, [id],
+  );
+  expect(rows[0]?.retention_delete_at).not.toBeNull();
+});
+
+test('blocked run gets retention_delete_at set', async () => {
+  const id = await insertProposedRun();
+  await applyEvent(gw, id, { type: 'policy_block', reason: ReasonCode.BLOCKED_DESTRUCTIVE }, SWEEP_CFG);
+
+  const { rows } = await admin.query<{ retention_delete_at: Date | null }>(
+    `SELECT retention_delete_at FROM action_runs WHERE id = $1`, [id],
+  );
+  expect(rows[0]?.retention_delete_at).not.toBeNull();
+});
+
+test('executed run gets retention_delete_at set', async () => {
+  const id = await insertExecutingRun({ stale: false });
+  await applyEvent(gw, id, { type: 'execution_succeeded' }, SWEEP_CFG);
+
+  const { rows } = await admin.query<{ retention_delete_at: Date | null }>(
+    `SELECT retention_delete_at FROM action_runs WHERE id = $1`, [id],
+  );
+  expect(rows[0]?.retention_delete_at).not.toBeNull();
+});
+
+test('non-terminal run does NOT get retention_delete_at', async () => {
+  const id = await insertExecutingRun({ stale: false });
+
+  const { rows } = await admin.query<{ retention_delete_at: Date | null }>(
+    `SELECT retention_delete_at FROM action_runs WHERE id = $1`, [id],
+  );
+  expect(rows[0]?.retention_delete_at).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// 12. Performance: 200 expired runs + concurrent propose() calls
+// ---------------------------------------------------------------------------
+
+describe('Performance: sweeper over 200 runs with concurrent propose', () => {
+  let perfApp: ReturnType<typeof createApp>;
+
+  beforeAll(() => {
+    const catalog = loadCatalog(FIXTURES_CATALOG).catalog;
+    perfApp = createApp(config, gw, catalog);
+  });
+
+  test('propose latency stays below 500 ms while sweeping 200 expired runs', async () => {
+    await Promise.all(Array.from({ length: 200 }, () => insertExpiredPending()));
+
+    const latencies: number[] = [];
+
+    const sweepPromise = sweepExpiredApprovals(gw, { ...SWEEP_CFG, sweeperBatchSize: 200 });
+
+    const proposePromises = Array.from({ length: 10 }, async () => {
+      const t0 = performance.now();
+      await request(perfApp)
+        .post('/actions')
+        .set('Authorization', `Bearer ${AGENT_TOKEN}`)
+        .send({ idempotency_key: randomUUID(), tool_name: 'test_write', payload: { x: 1 } });
+      latencies.push(performance.now() - t0);
+    });
+
+    await Promise.all([sweepPromise, ...proposePromises]);
+
+    const maxLatency = Math.max(...latencies);
+    expect(maxLatency).toBeLessThan(500);
+  }, 60_000);
 });
