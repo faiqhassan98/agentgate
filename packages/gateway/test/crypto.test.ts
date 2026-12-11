@@ -102,6 +102,31 @@ describe('makeAad collision resistance', () => {
   it('null and non-empty catalog_version produce different AAD', () => {
     expect(makeAad('a', 'b', TOOL, null)).not.toBe(makeAad('a', 'b', TOOL, 'v1'));
   });
+
+  it('non-ASCII actor uses byte length prefix, not char length', () => {
+    // '€' is 1 char but 3 UTF-8 bytes; prefix must reflect byte count
+    const aad = makeAad('€', 'key', TOOL, null);
+    expect(aad.startsWith('3:€')).toBe(true);
+  });
+
+  it('non-ASCII actor and ASCII actor with same char-length produce different AAD', () => {
+    // 'é' is 1 char but 2 bytes; 'e' is 1 char and 1 byte
+    expect(makeAad('é', 'key', TOOL, null)).not.toBe(makeAad('e', 'key', TOOL, null));
+  });
+
+  it('non-ASCII encrypt/decrypt round-trip succeeds', () => {
+    const aad = makeAad('actor-中文', 'idem-éclé', TOOL, 'vé');
+    const { ciphertext } = encryptPayload(KEY_RING, '"hello"', aad);
+    expect(decryptPayload(KEY_RING, 'k1', ciphertext, aad)).toBe('"hello"');
+  });
+
+  it('non-ASCII actor ciphertext fails to decrypt with ASCII actor of same string length', () => {
+    // 'ñ' (2 bytes) vs 'n' (1 byte) — same char count, different byte length → different AAD
+    const aadNonAscii = makeAad('actorñ', 'key', TOOL, null);
+    const aadAscii    = makeAad('actorn', 'key', TOOL, null);
+    const { ciphertext } = encryptPayload(KEY_RING, '"x"', aadNonAscii);
+    expect(() => decryptPayload(KEY_RING, 'k1', ciphertext, aadAscii)).toThrow();
+  });
 });
 
 describe('rehashStoredPayload', () => {

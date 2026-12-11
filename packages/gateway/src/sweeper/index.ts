@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { connectFromPool, isUnavailableError } from '../db/pool';
 import { applyEventTx } from '../state-machine/repository';
 import type { RepoConfig } from '../state-machine/repository';
@@ -153,7 +153,14 @@ export async function sweepExpiredApprovals(
   for (let i = 0; i < config.sweeperBatchSize; i++) {
     if (isStopping()) break;
 
-    const client = await connectFromPool(pool);
+    let client: PoolClient;
+    try {
+      client = await connectFromPool(pool);
+    } catch (err) {
+      if (isUnavailableError(err)) break;
+      throw err;
+    }
+
     let rowId: string | null = null;
     try {
       await client.query('BEGIN');
@@ -187,6 +194,7 @@ export async function sweepExpiredApprovals(
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       if (rowId) failedIds.push(rowId);
+      if (isUnavailableError(err)) break;
       logStep('expire_run', err);
     } finally {
       client.release();
@@ -211,7 +219,14 @@ export async function sweepStaleExecuting(
   for (let i = 0; i < config.sweeperBatchSize; i++) {
     if (isStopping()) break;
 
-    const client = await connectFromPool(pool);
+    let client: PoolClient;
+    try {
+      client = await connectFromPool(pool);
+    } catch (err) {
+      if (isUnavailableError(err)) break;
+      throw err;
+    }
+
     let rowId: string | null = null;
     try {
       await client.query('BEGIN');
@@ -245,6 +260,7 @@ export async function sweepStaleExecuting(
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       if (rowId) failedIds.push(rowId);
+      if (isUnavailableError(err)) break;
       logStep('mark_stale_run', err);
     } finally {
       client.release();

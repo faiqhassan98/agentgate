@@ -16,6 +16,8 @@ import type { PolicyFn } from './policy/types';
 import type { Clock } from './clock';
 import { preAuthAdmission } from './middleware/admission';
 import { createActorThrottle } from './middleware/actorThrottle';
+import { authLogger } from './middleware/authLogger';
+import { createIpAuthBucket } from './middleware/ipAuthBucket';
 
 function log5xx(
   status: number,
@@ -50,15 +52,26 @@ export function createApp(
   const actionService  = createActionService(pool, config, resolvedPolicy, catalog, clock);
   const approvalService = createApprovalService(pool, config, clock);
 
+  const ipBucket = createIpAuthBucket({
+    burst: config.authFailBurst,
+    perMinute: config.authFailPerMin,
+  });
+
   const app = express();
 
   app.disable('x-powered-by');
+  if (config.trustProxyHops > 0) app.set('trust proxy', config.trustProxyHops);
 
   // /health is registered first so it is exempt from admission and auth.
   app.get('/health', (_req, res) => { res.json({ ok: true }); });
 
   // Pre-auth: reject oversized or non-JSON bodies before reading them.
   app.use(preAuthAdmission());
+
+  // Auth logger and IP bucket must run before authenticate so their finish
+  // listeners are attached before authenticate can send a 401.
+  app.use(authLogger());
+  app.use(ipBucket.middleware);
 
   // Authentication and throttling must run before the body is parsed so that
   // an unauthenticated request with a malformed body returns 401, not 400/413.

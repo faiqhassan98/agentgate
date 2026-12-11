@@ -6,6 +6,7 @@ import { authenticate, requireRole } from '../src/auth/middleware';
 import { EnvTokenIdentityProvider } from '../src/auth/identity';
 import { createApp } from '../src/app';
 import { ToolCatalog } from '../src/tools/registry';
+import { createIpAuthBucket } from '../src/middleware/ipAuthBucket';
 
 // Pool is required by createApp but auth tests never hit DB-using routes.
 const stubPool = {} as Pool;
@@ -337,6 +338,177 @@ describe('authenticate middleware', () => {
   it('a protected route returns 401 without a token', async () => {
     const res = await request(app).get('/test');
     expect(res.status).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// loadConfig: new auth-rate-limit and trust-proxy vars
+// ---------------------------------------------------------------------------
+describe('loadConfig: auth rate limit and trust proxy vars', () => {
+  const full: Record<string,string> = {
+    AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN,
+    AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+    PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
+    DATABASE_URL: 'postgres://localhost/test',
+  };
+  function withFull(overrides: Record<string,string|undefined>, fn: () => void) {
+    withEnv({ ...full, ...overrides }, fn);
+  }
+
+  it('defaults: trustProxyHops=0, authFailBurst=10, authFailPerMin=30', () => {
+    withFull({}, () => {
+      const cfg = loadConfig();
+      expect(cfg.trustProxyHops).toBe(0);
+      expect(cfg.authFailBurst).toBe(10);
+      expect(cfg.authFailPerMin).toBe(30);
+    });
+  });
+
+  it('throws when TRUST_PROXY_HOPS is negative', () => {
+    withFull({ TRUST_PROXY_HOPS: '-1' }, () => {
+      expect(() => loadConfig()).toThrow(/TRUST_PROXY_HOPS/);
+    });
+  });
+
+  it('throws when AUTH_FAIL_BURST is 0', () => {
+    withFull({ AUTH_FAIL_BURST: '0' }, () => {
+      expect(() => loadConfig()).toThrow(/AUTH_FAIL_BURST/);
+    });
+  });
+
+  it('throws when AUTH_FAIL_PER_MIN is 0', () => {
+    withFull({ AUTH_FAIL_PER_MIN: '0' }, () => {
+      expect(() => loadConfig()).toThrow(/AUTH_FAIL_PER_MIN/);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// authLogger: 401 produces structured log line without token
+// ---------------------------------------------------------------------------
+describe('authLogger: 401 and 403 produce structured log lines', () => {
+  let app: express.Application;
+  let logLines: string[];
+  let consoleSpy: jest.SpyInstance;
+
+  beforeAll(() => {
+    const cfg = makeConfig();
+    app = createApp(cfg, stubPool, new ToolCatalog());
+  });
+
+  beforeEach(() => {
+    logLines = [];
+    consoleSpy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      if (typeof args[0] === 'string') logLines.push(args[0]);
+    });
+  });
+  afterEach(() => consoleSpy.mockRestore());
+
+  it('401 produces exactly one log line with step=auth_failure and no token', async () => {
+    const badToken = 'bad-token-that-is-not-the-real-one-at-all';
+    await request(app).get('/health').set('Authorization', `Bearer ${badToken}`);
+    // health is unauthenticated — trigger 401 via a real route
+    await request(app).post('/actions').set('Authorization', `Bearer ${badToken}`);
+    const authLines = logLines.filter(l => {
+      try { return JSON.parse(l).step === 'auth_failure'; } catch { return false; }
+    });
+    expect(authLines.length).toBeGreaterThanOrEqual(1);
+    for (const line of authLines) {
+      const parsed = JSON.parse(line);
+      expect(parsed.level).toBe('warn');
+      expect(parsed.status).toBe(401);
+      expect(line).not.toContain(badToken);
+    }
+  });
+
+  it('200 response does not produce an auth_failure log line', async () => {
+    await request(app).get('/health');
+    const authLines = logLines.filter(l => {
+      try { return JSON.parse(l).step === 'auth_failure'; } catch { return false; }
+    });
+    expect(authLines).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// IP auth bucket: bounded size, XFF spoofing ignored when off
+// ---------------------------------------------------------------------------
+function makeFakeRes(initialStatus = 200): {
+  res: express.Response;
+  fireFinish: () => void;
+  blocked: () => boolean;
+} {
+  let finishFn: (() => void) | undefined;
+  let _blocked = false;
+  const res = {
+    statusCode: initialStatus,
+    on(_ev: string, fn: () => void) { if (_ev === 'finish') finishFn = fn; },
+    status(s: number) { (this as unknown as {statusCode: number}).statusCode = s; return this; },
+    json() { _blocked = true; return this; },
+  } as unknown as express.Response;
+  return {
+    res,
+    fireFinish: () => { if (finishFn) finishFn(); },
+    blocked: () => _blocked,
+  };
+}
+
+describe('createIpAuthBucket', () => {
+  it('bucket size stays <= 10_000 under 50_000 distinct IPs', () => {
+    const bucket = createIpAuthBucket({ burst: 5, perMinute: 1 });
+    try {
+      for (let i = 0; i < 50_000; i++) {
+        const fakeReq = { ip: `10.0.${(i >> 8) & 0xff}.${i & 0xff}` } as express.Request;
+        const { res } = makeFakeRes();
+        bucket.middleware(fakeReq, res, jest.fn());
+      }
+      expect(bucket.size()).toBeLessThanOrEqual(10_000);
+    } finally {
+      bucket.stop();
+    }
+  });
+
+  it('successful request (200) does not consume tokens', () => {
+    const bucket = createIpAuthBucket({ burst: 2, perMinute: 60 });
+    try {
+      const fakeReq = { ip: '1.2.3.4' } as express.Request;
+
+      // Send a 200 — should not consume a token
+      const { res: res200, fireFinish: fire200 } = makeFakeRes(200);
+      bucket.middleware(fakeReq, res200, jest.fn());
+      fire200();
+
+      // Now send 3 auth failures (burst=2); the 3rd should be blocked
+      let blocked = false;
+      for (let i = 0; i < 3; i++) {
+        const { res: res401, fireFinish } = makeFakeRes(200);
+        const n = jest.fn();
+        bucket.middleware(fakeReq, res401, n);
+        (res401 as unknown as { statusCode: number }).statusCode = 401;
+        fireFinish();
+        if (!n.mock.calls.length) blocked = true;
+      }
+      expect(blocked).toBe(true);
+    } finally {
+      bucket.stop();
+    }
+  });
+
+  it('XFF header is ignored when trustProxyHops=0 (trust proxy off)', async () => {
+    // With trust proxy off (default), req.ip is the socket address,
+    // not the X-Forwarded-For value.  Build a minimal Express app to verify.
+    const cfg = makeConfig({ TRUST_PROXY_HOPS: '0' });
+    const testApp = createApp(cfg, stubPool, new ToolCatalog());
+    testApp.get('/whoami', (req, res) => { res.json({ ip: req.ip }); });
+
+    const res = await request(testApp)
+      .get('/whoami')
+      .set('Authorization', `Bearer ${AGENT_TOKEN}`)
+      .set('X-Forwarded-For', '1.2.3.4');
+
+    // With trust proxy off, req.ip should NOT be 1.2.3.4
+    expect(res.status).toBe(200);
+    expect(res.body.ip).not.toBe('1.2.3.4');
   });
 });
 

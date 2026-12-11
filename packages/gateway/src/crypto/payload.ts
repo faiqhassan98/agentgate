@@ -17,7 +17,7 @@ export function makeAad(
   toolName: string, catalogVersion: string | null,
 ): string {
   const cv = catalogVersion ?? '';
-  return `${actorId.length}:${actorId}${idempotencyKey.length}:${idempotencyKey}${toolName.length}:${toolName}${cv.length}:${cv}`;
+  return `${Buffer.byteLength(actorId, 'utf8')}:${actorId}${Buffer.byteLength(idempotencyKey, 'utf8')}:${idempotencyKey}${Buffer.byteLength(toolName, 'utf8')}:${toolName}${Buffer.byteLength(cv, 'utf8')}:${cv}`;
 }
 
 /**

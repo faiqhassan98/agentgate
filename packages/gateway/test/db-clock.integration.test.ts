@@ -89,6 +89,9 @@ const svcConfig: GatewayConfig = {
   sweeperBatchSize: 100,
   executingStaleSeconds: 300,
   retentionDays: 30,
+  trustProxyHops: 0,
+  authFailBurst: 10,
+  authFailPerMin: 30,
 };
 
 const svcPolicy = createPolicyEngine(svcConfig, svcCatalog);

@@ -61,6 +61,12 @@ export interface GatewayConfig {
   executingStaleSeconds: number;
   /** Days to retain terminal runs before purge (RETENTION_DAYS, default 30, min 1). */
   retentionDays: number;
+  /** Number of trusted reverse-proxy hops for req.ip (TRUST_PROXY_HOPS, default 0 = off). */
+  trustProxyHops: number;
+  /** Max auth-failure tokens per IP before 429 (AUTH_FAIL_BURST, default 10). */
+  authFailBurst: number;
+  /** Auth-failure token refill rate per minute per IP (AUTH_FAIL_PER_MIN, default 30). */
+  authFailPerMin: number;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -211,6 +217,24 @@ export function loadConfig(): GatewayConfig {
     throw new Error('RETENTION_DAYS must be an integer >= 1');
   }
 
+  const trustProxyRaw = get('TRUST_PROXY_HOPS');
+  const trustProxyHops = trustProxyRaw ? Number(trustProxyRaw) : 0;
+  if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
+    throw new Error('TRUST_PROXY_HOPS must be a non-negative integer');
+  }
+
+  const authFailBurstRaw = get('AUTH_FAIL_BURST');
+  const authFailBurst = authFailBurstRaw ? Number(authFailBurstRaw) : 10;
+  if (!Number.isInteger(authFailBurst) || authFailBurst < 1) {
+    throw new Error('AUTH_FAIL_BURST must be a positive integer');
+  }
+
+  const authFailPerMinRaw = get('AUTH_FAIL_PER_MIN');
+  const authFailPerMin = authFailPerMinRaw ? Number(authFailPerMinRaw) : 30;
+  if (!Number.isInteger(authFailPerMin) || authFailPerMin < 1) {
+    throw new Error('AUTH_FAIL_PER_MIN must be a positive integer');
+  }
+
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
@@ -218,6 +242,7 @@ export function loadConfig(): GatewayConfig {
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
     dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
     sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
+    trustProxyHops, authFailBurst, authFailPerMin,
   };
 }
 

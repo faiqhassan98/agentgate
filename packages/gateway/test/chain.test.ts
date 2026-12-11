@@ -1,6 +1,8 @@
+import type { PoolClient } from 'pg';
 import { canonicalize, hashCanonical } from '../src/audit/canonical';
 import { chainEvent, verifyChain, GENESIS_HASH, ChainedEvent, CURRENT_HASH_VERSION } from '../src/audit/chain';
 import { makeKeyRing } from '../src/config';
+import { loadChain } from '../src/audit/writer';
 
 const KEY = 'test-key';
 const KEY_RING = makeKeyRing(KEY);
@@ -76,5 +78,48 @@ describe('hash_version', () => {
     expect(verifyChain(events, KEY_RING)).toMatchObject({
       valid: false, brokenAtSeq: 2,
     });
+  });
+});
+
+describe('loadChain: does not apply ?? fallbacks', () => {
+  it('returns the actual hmac_key_id from the row (not a hardcoded fallback)', async () => {
+    const fakeRow = {
+      seq_no: '1', action_run_id: 'run-1', event_type: 'executed',
+      actor_id: 'actor', tool_name: 'tool', payload_hash: 'h'.repeat(64),
+      payload_redacted: null, metadata: null,
+      prev_event_hash: 'prev', event_hash: 'hash',
+      hmac_key_id: 'custom-key-id',
+      created_at: new Date('2026-01-01').toISOString(),
+      hash_version: 3,
+    };
+    const client = {
+      query: () => Promise.resolve({ rows: [fakeRow] }),
+    } as unknown as PoolClient;
+
+    const events = await loadChain(client);
+    expect(events[0].hmacKeyId).toBe('custom-key-id');
+    expect(events[0].hashVersion).toBe(3);
+  });
+
+  it('propagates undefined hmac_key_id without substituting a fallback', async () => {
+    // Simulates a DB driver returning null/undefined for a column.
+    // With `?? 'k1'` fallback the result would be 'k1'; without it, undefined.
+    const fakeRow = {
+      seq_no: '1', action_run_id: 'run-1', event_type: 'executed',
+      actor_id: 'actor', tool_name: 'tool', payload_hash: 'h'.repeat(64),
+      payload_redacted: null, metadata: null,
+      prev_event_hash: 'prev', event_hash: 'hash',
+      hmac_key_id: undefined,         // NULL from DB driver
+      created_at: new Date('2026-01-01').toISOString(),
+      hash_version: undefined,        // NULL from DB driver
+    };
+    const client = {
+      query: () => Promise.resolve({ rows: [fakeRow] }),
+    } as unknown as PoolClient;
+
+    const events = await loadChain(client);
+    // Without fallback: undefined passes through → not 'k1' or 1
+    expect(events[0].hmacKeyId).toBeUndefined();
+    expect(events[0].hashVersion).toBeUndefined();
   });
 });

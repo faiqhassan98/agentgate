@@ -1,7 +1,8 @@
 import type { Pool, PoolClient } from 'pg';
-import { createSweeper, type SweeperConfig } from '../src/sweeper';
+import { createSweeper, sweepExpiredApprovals, sweepStaleExecuting, type SweeperConfig } from '../src/sweeper';
 import type { RepoConfig } from '../src/state-machine/repository';
 import { makeKeyRing } from '../src/config';
+import { PoolTimeoutError } from '../src/db/pool';
 
 const LOOP_CFG: SweeperConfig & RepoConfig = {
   sweeperIntervalMs: 1000,
@@ -227,6 +228,95 @@ test('stop() before first timer fires cancels all cycles', async () => {
 // ---------------------------------------------------------------------------
 // (d) No unhandledRejection during a failed cycle
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// (8c) isStopping() check inside sweep loop prevents new iterations
+// ---------------------------------------------------------------------------
+
+test('sweepExpiredApprovals: isStopping() mid-loop breaks immediately', async () => {
+  // Pool returns one row on first call, but isStopping becomes true after first
+  let callCount = 0;
+  let stopping = false;
+
+  const fakeClient: Partial<PoolClient> = {
+    query: (q: unknown) => {
+      const sql = typeof q === 'string' ? q : (q as { text?: string }).text ?? '';
+      if (sql.includes('ROLLBACK')) return Promise.resolve(fakeQueryResult());
+      // SELECT returns one row first time, then stopping is set
+      return Promise.resolve(fakeQueryResult(sql.includes('SKIP LOCKED') ? [{ id: 'run-1' }] : []));
+    },
+    release: () => {},
+  };
+
+  const pool = {
+    connect: () => {
+      callCount++;
+      stopping = true; // Set stopping after first connect so the loop breaks
+      return Promise.resolve(fakeClient as PoolClient);
+    },
+    query: () => Promise.resolve(fakeQueryResult([{ cnt: '0' }])),
+    end: () => Promise.resolve(),
+  } as unknown as Pool;
+
+  const result = await sweepExpiredApprovals(pool, LOOP_CFG, () => stopping);
+  // Loop breaks after 1 iteration because isStopping() returns true at start of iteration 2
+  expect(callCount).toBe(1);
+  void result;
+});
+
+// ---------------------------------------------------------------------------
+// (9) isUnavailableError causes loop to break
+// ---------------------------------------------------------------------------
+
+test('sweepExpiredApprovals: isUnavailableError breaks loop, does not logStep', async () => {
+  const unavailErr = new PoolTimeoutError(new Error('simulated timeout'));
+
+  let connectCallCount = 0;
+  const pool = {
+    connect: () => {
+      connectCallCount++;
+      return Promise.reject(unavailErr);
+    },
+    query: () => Promise.resolve(fakeQueryResult([{ cnt: '0' }])),
+    end: () => Promise.resolve(),
+  } as unknown as Pool;
+
+  const errorLines: string[] = [];
+  jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    if (typeof args[0] === 'string') errorLines.push(args[0]);
+  });
+
+  const result = await sweepExpiredApprovals(pool, { ...LOOP_CFG, sweeperBatchSize: 10 });
+
+  jest.restoreAllMocks();
+
+  // Should break on first unavailable error — only 1 connect attempt
+  expect(connectCallCount).toBe(1);
+  expect(result).toBe(0);
+  // isUnavailableError breaks before logStep; no error log line emitted
+  const errorLogLines = errorLines.filter(l => {
+    try { return JSON.parse(l).level === 'error'; } catch { return false; }
+  });
+  expect(errorLogLines).toHaveLength(0);
+});
+
+test('sweepStaleExecuting: isUnavailableError breaks loop', async () => {
+  const unavailErr = new PoolTimeoutError(new Error('simulated timeout'));
+
+  let connectCallCount = 0;
+  const pool = {
+    connect: () => {
+      connectCallCount++;
+      return Promise.reject(unavailErr);
+    },
+    query: () => Promise.resolve(fakeQueryResult([{ cnt: '0' }])),
+    end: () => Promise.resolve(),
+  } as unknown as Pool;
+
+  const result = await sweepStaleExecuting(pool, { ...LOOP_CFG, sweeperBatchSize: 10 });
+  expect(connectCallCount).toBe(1);
+  expect(result).toBe(0);
+});
 
 test('failed cycle emits no unhandledRejection', async () => {
   jest.useFakeTimers();

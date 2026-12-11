@@ -112,8 +112,8 @@ export async function loadChain(client: PoolClient): Promise<ChainedEvent[]> {
     actorId: r.actor_id, toolName: r.tool_name, payloadHash: r.payload_hash,
     payloadRedacted: r.payload_redacted ?? undefined, metadata: r.metadata ?? undefined,
     prevEventHash: r.prev_event_hash, eventHash: r.event_hash,
-    hmacKeyId: r.hmac_key_id ?? 'k1',
+    hmacKeyId: r.hmac_key_id,
     createdAt: new Date(r.created_at).toISOString(),
-    hashVersion: r.hash_version ?? 1,
+    hashVersion: r.hash_version,
   }));
 }
