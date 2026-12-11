@@ -67,6 +67,8 @@ export interface GatewayConfig {
   authFailBurst: number;
   /** Auth-failure token refill rate per minute per IP (AUTH_FAIL_PER_MIN, default 30). */
   authFailPerMin: number;
+  /** Send Strict-Transport-Security header (HSTS=on, default false). */
+  hsts: boolean;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -235,6 +237,8 @@ export function loadConfig(): GatewayConfig {
     throw new Error('AUTH_FAIL_PER_MIN must be a positive integer');
   }
 
+  const hsts = get('HSTS').toLowerCase() === 'on';
+
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
@@ -242,7 +246,7 @@ export function loadConfig(): GatewayConfig {
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
     dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
     sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
-    trustProxyHops, authFailBurst, authFailPerMin,
+    trustProxyHops, authFailBurst, authFailPerMin, hsts,
   };
 }
 

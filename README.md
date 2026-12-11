@@ -16,7 +16,7 @@ docker compose up -d postgres
 cd packages/gateway && npm ci
 
 # 3. Apply migrations (uses DATABASE_ADMIN_URL — superuser connection)
-#    Copy .env.example → .env and fill in DATABASE_ADMIN_URL and the app credentials.
+#    Copy the root .env.example → packages/gateway/.env and fill in the credentials.
 npm run migrate
 
 # 4. Set the agentgate_app password

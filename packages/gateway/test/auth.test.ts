@@ -431,27 +431,8 @@ describe('authLogger: 401 and 403 produce structured log lines', () => {
 });
 
 // ---------------------------------------------------------------------------
-// IP auth bucket: bounded size, XFF spoofing ignored when off
+// IP auth bucket: gate API, bounded size, XFF spoofing
 // ---------------------------------------------------------------------------
-function makeFakeRes(initialStatus = 200): {
-  res: express.Response;
-  fireFinish: () => void;
-  blocked: () => boolean;
-} {
-  let finishFn: (() => void) | undefined;
-  let _blocked = false;
-  const res = {
-    statusCode: initialStatus,
-    on(_ev: string, fn: () => void) { if (_ev === 'finish') finishFn = fn; },
-    status(s: number) { (this as unknown as {statusCode: number}).statusCode = s; return this; },
-    json() { _blocked = true; return this; },
-  } as unknown as express.Response;
-  return {
-    res,
-    fireFinish: () => { if (finishFn) finishFn(); },
-    blocked: () => _blocked,
-  };
-}
 
 describe('createIpAuthBucket', () => {
   it('bucket size stays <= 10_000 under 50_000 distinct IPs', () => {
@@ -459,8 +440,7 @@ describe('createIpAuthBucket', () => {
     try {
       for (let i = 0; i < 50_000; i++) {
         const fakeReq = { ip: `10.0.${(i >> 8) & 0xff}.${i & 0xff}` } as express.Request;
-        const { res } = makeFakeRes();
-        bucket.middleware(fakeReq, res, jest.fn());
+        bucket.gate.onAuthFailure(fakeReq);
       }
       expect(bucket.size()).toBeLessThanOrEqual(10_000);
     } finally {
@@ -468,30 +448,81 @@ describe('createIpAuthBucket', () => {
     }
   });
 
-  it('successful request (200) does not consume tokens', () => {
-    const bucket = createIpAuthBucket({ burst: 2, perMinute: 60 });
+  it('gate returns limited:false and consumes token while tokens are available', () => {
+    const bucket = createIpAuthBucket({ burst: 2, perMinute: 1 });
     try {
       const fakeReq = { ip: '1.2.3.4' } as express.Request;
-
-      // Send a 200 — should not consume a token
-      const { res: res200, fireFinish: fire200 } = makeFakeRes(200);
-      bucket.middleware(fakeReq, res200, jest.fn());
-      fire200();
-
-      // Now send 3 auth failures (burst=2); the 3rd should be blocked
-      let blocked = false;
-      for (let i = 0; i < 3; i++) {
-        const { res: res401, fireFinish } = makeFakeRes(200);
-        const n = jest.fn();
-        bucket.middleware(fakeReq, res401, n);
-        (res401 as unknown as { statusCode: number }).statusCode = 401;
-        fireFinish();
-        if (!n.mock.calls.length) blocked = true;
-      }
-      expect(blocked).toBe(true);
+      const r1 = bucket.gate.onAuthFailure(fakeReq);
+      expect(r1.limited).toBe(false);
+      const r2 = bucket.gate.onAuthFailure(fakeReq);
+      expect(r2.limited).toBe(false);
     } finally {
       bucket.stop();
     }
+  });
+
+  it('gate returns limited:true with retryAfterSec > 0 when tokens exhausted', () => {
+    const bucket = createIpAuthBucket({ burst: 2, perMinute: 1 });
+    try {
+      const fakeReq = { ip: '5.6.7.8' } as express.Request;
+      bucket.gate.onAuthFailure(fakeReq); // -1 token
+      bucket.gate.onAuthFailure(fakeReq); // -1 token (now 0)
+      const r3 = bucket.gate.onAuthFailure(fakeReq); // tokens < 1
+      expect(r3.limited).toBe(true);
+      expect(r3.retryAfterSec).toBeGreaterThan(0);
+    } finally {
+      bucket.stop();
+    }
+  });
+
+  it('valid credentials are never throttled even when bucket is exhausted', async () => {
+    // burst=1 so a single bad-auth exhausts the bucket
+    const cfg = makeConfig({ AUTH_FAIL_BURST: '1', AUTH_FAIL_PER_MIN: '1' });
+    const testApp = createApp(cfg, stubPool, new ToolCatalog());
+
+    // Exhaust the bucket for 127.0.0.1 (supertest socket IP)
+    await request(testApp).post('/actions'); // 401 → bucket now exhausted
+    // Confirm bucket is exhausted
+    const throttled = await request(testApp).post('/actions'); // should be 429
+    expect(throttled.status).toBe(429);
+
+    // Valid agent token MUST still be accepted (never consults the bucket)
+    // /health is unauthenticated — test via /actions which requires auth
+    const good = await request(testApp)
+      .post('/actions')
+      .set('Authorization', `Bearer ${AGENT_TOKEN}`)
+      .send({ idempotency_key: 'x'.repeat(8), tool_name: 'any', payload: {} });
+    // Will be rejected by route logic (no DB), but NOT a 429 or 401
+    expect(good.status).not.toBe(429);
+    expect(good.status).not.toBe(401);
+  });
+
+  it('403 (wrong role) does not consume a token', async () => {
+    // burst=2: exhaust with 2 auth failures, then confirm 403 did not consume
+    const cfg = makeConfig({ AUTH_FAIL_BURST: '2', AUTH_FAIL_PER_MIN: '1' });
+    const testApp = createApp(cfg, stubPool, new ToolCatalog());
+    // Add an approver-only route for the test
+    testApp.get('/approver-only', (req, res, next) => {
+      if (req.identity?.role !== 'approver') { res.status(403).json({ error: 'Forbidden' }); return; }
+      res.json({ ok: true });
+      void next;
+    });
+
+    // Consume 1 token (bad auth)
+    await request(testApp).post('/actions'); // 401 → 1 token consumed
+
+    // 403 path: valid agent credentials on approver route — gate.onAuthFailure never called
+    const r403 = await request(testApp)
+      .get('/approver-only')
+      .set('Authorization', `Bearer ${AGENT_TOKEN}`);
+    expect(r403.status).toBe(403); // role mismatch, not rate limit
+
+    // Consume 2nd token (bad auth)
+    await request(testApp).post('/actions'); // 401 → 2nd token consumed
+
+    // 3rd bad auth → 429 (exhausted after 2 auth failures, not 2+1)
+    const r429 = await request(testApp).post('/actions');
+    expect(r429.status).toBe(429);
   });
 
   it('XFF header is ignored when trustProxyHops=0 (trust proxy off)', async () => {

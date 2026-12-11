@@ -1,12 +1,11 @@
-import type { Request, Response, NextFunction } from 'express';
+import type { Request } from 'express';
+import { performance } from 'node:perf_hooks';
 
 const IP_BUCKET_MAX_ENTRIES = 10_000;
 const IP_BUCKET_IDLE_TTL_MS = 10 * 60 * 1000; // 10 min
-const IP_BUCKET_SWEEP_INTERVAL_MS = 60_000;    // 1 min
 
-interface BucketEntry {
-  tokens: number;
-  lastAccessMs: number;
+export interface AuthFailureGate {
+  onAuthFailure(req: Request): { limited: boolean; retryAfterSec: number };
 }
 
 export interface IpAuthBucketConfig {
@@ -15,77 +14,85 @@ export interface IpAuthBucketConfig {
 }
 
 export interface IpAuthBucket {
-  middleware: (req: Request, res: Response, next: NextFunction) => void;
+  gate: AuthFailureGate;
   size: () => number;
   stop: () => void;
 }
 
+interface BucketEntry {
+  tokens: number;
+  lastAccessMs: number; // performance.now() value
+}
+
 export function createIpAuthBucket(config: IpAuthBucketConfig): IpAuthBucket {
+  // Map insertion order = LRU: delete+set on access keeps newest at the back,
+  // oldest at the front for O(1) eviction.
   const buckets = new Map<string, BucketEntry>();
 
-  function evictExpired(): void {
-    const now = Date.now();
-    for (const [ip, entry] of buckets) {
-      if (now - entry.lastAccessMs > IP_BUCKET_IDLE_TTL_MS) {
-        buckets.delete(ip);
-      }
+  function evictExpiredSingle(ip: string, entry: BucketEntry, now: number): void {
+    if (now - entry.lastAccessMs > IP_BUCKET_IDLE_TTL_MS) {
+      buckets.delete(ip);
     }
   }
 
-  function evictOldest(): void {
-    let oldestKey = '';
-    let oldestTime = Infinity;
+  function evictAllExpired(now: number): void {
     for (const [ip, entry] of buckets) {
-      if (entry.lastAccessMs < oldestTime) {
-        oldestTime = entry.lastAccessMs;
-        oldestKey = ip;
-      }
+      evictExpiredSingle(ip, entry, now);
     }
-    if (oldestKey) buckets.delete(oldestKey);
   }
 
   function getOrCreate(ip: string): BucketEntry {
-    const now = Date.now();
-    evictExpired();
+    const now = performance.now();
+    const existing = buckets.get(ip);
 
-    let entry = buckets.get(ip);
-    if (!entry) {
-      if (buckets.size >= IP_BUCKET_MAX_ENTRIES) evictOldest();
-      entry = { tokens: config.burst, lastAccessMs: now };
-      buckets.set(ip, entry);
-    } else {
-      const elapsedSec = (now - entry.lastAccessMs) / 1000;
-      const refill = elapsedSec * (config.perMinute / 60);
-      entry.tokens = Math.min(config.burst, entry.tokens + refill);
-      entry.lastAccessMs = now;
+    if (existing) {
+      // Lazy TTL check for the accessed entry
+      if (now - existing.lastAccessMs > IP_BUCKET_IDLE_TTL_MS) {
+        buckets.delete(ip);
+        // Fall through to create a fresh entry
+      } else {
+        // Move to back (LRU update): remove then re-insert preserves insertion order
+        buckets.delete(ip);
+        const elapsedSec = (now - existing.lastAccessMs) / 1000;
+        const refill = elapsedSec * (config.perMinute / 60);
+        existing.tokens = Math.min(config.burst, existing.tokens + refill);
+        existing.lastAccessMs = now;
+        buckets.set(ip, existing);
+        return existing;
+      }
     }
+
+    if (buckets.size >= IP_BUCKET_MAX_ENTRIES) {
+      // Evict oldest (front of Map)
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey !== undefined) buckets.delete(oldestKey);
+    }
+
+    const entry: BucketEntry = { tokens: config.burst, lastAccessMs: now };
+    buckets.set(ip, entry);
     return entry;
   }
 
-  const timer = setInterval(evictExpired, IP_BUCKET_SWEEP_INTERVAL_MS);
+  const timer = setInterval(() => evictAllExpired(performance.now()), 60_000);
   if (timer.unref) timer.unref();
 
-  const middleware = (req: Request, res: Response, next: NextFunction): void => {
-    const ip = req.ip ?? '0.0.0.0';
-    const entry = getOrCreate(ip);
+  const gate: AuthFailureGate = {
+    onAuthFailure(req: Request): { limited: boolean; retryAfterSec: number } {
+      const ip = req.ip ?? '0.0.0.0';
+      const entry = getOrCreate(ip);
 
-    if (entry.tokens < 1) {
-      res.status(429).json({ error: 'AUTH_RATE_LIMITED' });
-      return;
-    }
-
-    res.on('finish', () => {
-      if (res.statusCode === 401) {
-        const e = buckets.get(ip);
-        if (e) e.tokens = Math.max(0, e.tokens - 1);
+      if (entry.tokens < 1) {
+        const retryAfterSec = Math.ceil(60 / config.perMinute);
+        return { limited: true, retryAfterSec };
       }
-    });
 
-    next();
+      entry.tokens -= 1;
+      return { limited: false, retryAfterSec: 0 };
+    },
   };
 
   return {
-    middleware,
+    gate,
     size: () => buckets.size,
     stop: () => clearInterval(timer),
   };

@@ -21,9 +21,6 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // so it can be re-serialised as ISO 8601. This is I/O parsing, not an app-clock call.
   'audit/writer.ts:new Date(r.created_at)',
 
-  // Per-IP auth bucket TTL eviction — this is in-process cache management (not DB state),
-  // so wall-clock time is the correct authority here.
-  'middleware/ipAuthBucket.ts:Date.now()',
 ];
 
 function srcRoot(): string {

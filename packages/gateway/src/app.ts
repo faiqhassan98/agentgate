@@ -18,6 +18,7 @@ import { preAuthAdmission } from './middleware/admission';
 import { createActorThrottle } from './middleware/actorThrottle';
 import { authLogger } from './middleware/authLogger';
 import { createIpAuthBucket } from './middleware/ipAuthBucket';
+import { securityHeaders } from './middleware/securityHeaders';
 
 function log5xx(
   status: number,
@@ -62,20 +63,20 @@ export function createApp(
   app.disable('x-powered-by');
   if (config.trustProxyHops > 0) app.set('trust proxy', config.trustProxyHops);
 
+  // Security headers on every response (before any other middleware).
+  app.use(securityHeaders(config));
+
   // /health is registered first so it is exempt from admission and auth.
   app.get('/health', (_req, res) => { res.json({ ok: true }); });
 
   // Pre-auth: reject oversized or non-JSON bodies before reading them.
   app.use(preAuthAdmission());
 
-  // Auth logger and IP bucket must run before authenticate so their finish
-  // listeners are attached before authenticate can send a 401.
+  // Auth logger must run before authenticate so its finish listener fires before the 401.
   app.use(authLogger());
-  app.use(ipBucket.middleware);
 
-  // Authentication and throttling must run before the body is parsed so that
-  // an unauthenticated request with a malformed body returns 401, not 400/413.
-  app.use(authenticate(idp ?? new EnvTokenIdentityProvider(config)));
+  // Authentication: IP failure gate is passed so valid credentials never consult the bucket.
+  app.use(authenticate(idp ?? new EnvTokenIdentityProvider(config), ipBucket.gate));
 
   // Post-auth: per-actor in-flight limit and token bucket.
   app.use(createActorThrottle({

@@ -93,6 +93,7 @@ const svcConfig: GatewayConfig = {
   trustProxyHops: 0,
   authFailBurst: 10,
   authFailPerMin: 30,
+  hsts: false,
 };
 
 const svcPolicy = createPolicyEngine(svcConfig, svcCatalog);
