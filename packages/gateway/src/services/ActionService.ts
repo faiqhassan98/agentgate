@@ -146,10 +146,14 @@ async function propose(
     }
 
     if (result.state === 'pending_approval') {
+      // Read ttl_expires_at back from the DB row to avoid JS Date ms-precision truncation:
+      // Postgres stores microseconds; passing run.ttl_expires_at (a JS Date) back as a
+      // parameter would silently truncate to milliseconds. The SELECT subquery copies the
+      // exact stored value, so both tables hold bit-for-bit identical timestamps.
       await client.query(
         `INSERT INTO pending_approval (correlation_id, action_run_id, payload_hash, ttl_expires_at)
-         VALUES ($1, $2, $3, $4)`,
-        [run.correlation_id, run.id, hash, run.ttl_expires_at],
+         SELECT $1, $2, $3, ttl_expires_at FROM action_runs WHERE id = $2`,
+        [run.correlation_id, run.id, hash],
       );
     }
 

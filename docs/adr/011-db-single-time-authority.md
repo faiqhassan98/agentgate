@@ -21,7 +21,8 @@ Multiple gateway instances running on different hosts will have JS clocks that d
    `COALESCE($n::timestamptz, clock_timestamp()) + make_interval(secs => $ttl)`.  
    Production passes `NULL`; tests may pass a `Date` override.
 
-2. **TTL check for `approve` / `expire`**: the repository reads `clock_timestamp() AS db_now` in the same `SELECT … FOR UPDATE` statement that locks the run row. This value is injected into the pure state machine as `now: Date`. The machine's `approve` and `expire` events have `now: Date` required (not optional) so a missing clock value is a compile-time error, not a silent pass.
+2. **TTL check for `approve` / `expire`**: the repository reads `clock_timestamp() AS db_now` in the same `SELECT … FOR UPDATE` statement that locks the run row. This value is injected into the pure state machine as `now: Date`. The machine's `approve` and `expire` events have `now: Date` required (not optional) so a missing clock value is a compile-time error, not a silent pass.  
+   **The injected `Clock` has NO effect on approve/expire TTL decisions.**  Passing an overridden `Clock` to `createApprovalService` does not alter the TTL comparison; `db_now` always comes from `clock_timestamp()` read at row-lock time.  Tests must move the stored `ttl_expires_at` via SQL (not via a fake `Clock`) to exercise the expiry path.
 
 3. **Policy windows** (rate cap, escalation cap, grind cap, mismatch cap, circuit-breaker reset): all use `COALESCE($n::timestamptz, clock_timestamp())` in SQL.  
    The rate-cap minute bucket uses `DATE_TRUNC('minute', COALESCE($n::timestamptz, clock_timestamp()))`.
