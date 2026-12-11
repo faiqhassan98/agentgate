@@ -77,7 +77,9 @@ export async function applyEventTx(
   // NULL out the encrypted payload once it can no longer be needed: terminal states and
   // 'blocked' (never executed). Keep it for 'approved' (executor needs it) and 'executing'.
   const erasePayload = ['executed', 'failed', 'rejected', 'expired', 'blocked', 'outcome_unknown'].includes(res.next.state);
-  const isTerminal = TERMINAL_STATES.has(res.next.state);
+  // outcome_unknown is pre-terminal: it can still receive late results, so retention_delete_at
+  // must not be set here — it will be set when the final executed/failed state is reached.
+  const isTerminal = TERMINAL_STATES.has(res.next.state) && res.next.state !== 'outcome_unknown';
 
   const params: unknown[] = [res.next.state, res.next.approvedBy, runId, run.current_state];
   let retentionSql = '';

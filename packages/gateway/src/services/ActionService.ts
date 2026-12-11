@@ -180,7 +180,8 @@ async function propose(
 // Namespace constant for advisory locks used by the idempotency mismatch cap.
 // Two-int form: pg_advisory_xact_lock(classid, hashtext(actor_id)).
 // Using a different classid from the policy engine prevents unintended serialisation.
-const IDEM_MISMATCH_LOCK_NS = 1229867329; // 0x494D4341 'IMCA'
+// Exported so integration tests can take the same lock to verify serialisation.
+export const IDEM_MISMATCH_LOCK_NS = 1229867329; // 0x494D4341 'IMCA'
 
 /**
  * Called when ON CONFLICT DO NOTHING produced no row — an existing run with the

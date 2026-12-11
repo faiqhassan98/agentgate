@@ -8,6 +8,8 @@ import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
+import { adminSeed } from './helpers/adminSeed';
+import { IDEM_MISMATCH_LOCK_NS } from '../src/services/ActionService';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -201,7 +203,7 @@ describe('POST /actions — idempotency', () => {
     expect(r1.status).toBe(200);
 
     // Manually advance to executed via DB (simulating execution completing)
-    await pool.query(
+    await adminSeed(pool,
       `UPDATE action_runs SET current_state = 'executed' WHERE correlation_id = $1`,
       [r1.body.correlation_id],
     );
@@ -557,6 +559,93 @@ describe('POST /actions — idempotency mismatch cap', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Capped event written exactly once (not on every request at cap)
+// Uses a dedicated actor token so the cap window is isolated from other tests.
+// ---------------------------------------------------------------------------
+describe('POST /actions — idempotency mismatch cap: audit event written once', () => {
+  it('idempotency_mismatch_capped event appears exactly once after two requests at cap', async () => {
+    // Fresh actor so this window is isolated from the previous cap test.
+    const capOnceToken = 'cap-once-actor-token-32charsXXX!!';
+    const capOnceId    = 'cap-once-actor-001';
+    const savedAgentToken = process.env.AGENT_TOKEN;
+    const savedAgentId    = process.env.AGENT_ID;
+    process.env.AGENT_TOKEN = capOnceToken;
+    process.env.AGENT_ID    = capOnceId;
+    const capOnceConfig = loadConfig();
+    process.env.AGENT_TOKEN = savedAgentToken;
+    process.env.AGENT_ID    = savedAgentId;
+    const capOnceApp = createApp(capOnceConfig, pool, catalog);
+    const headers = { Authorization: `Bearer ${capOnceToken}` };
+    const baseKey = uniqueKey();
+
+    // Create the stable run
+    await request(capOnceApp).post('/actions').set(headers)
+      .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 1 } });
+
+    // 10 mismatches to reach the cap (last triggers 429)
+    for (let i = 2; i <= 11; i++) {
+      await request(capOnceApp).post('/actions').set(headers)
+        .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: i } });
+    }
+
+    // Two more requests at cap — capped event must still appear exactly once
+    await request(capOnceApp).post('/actions').set(headers)
+      .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 99 } });
+    await request(capOnceApp).post('/actions').set(headers)
+      .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 100 } });
+
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+        WHERE actor_id = $1 AND event_type = 'idempotency_mismatch_capped'`,
+      [capOnceId],
+    );
+    expect(Number(rows[0].cnt)).toBe(1);
+  });
+
+  // The advisory lock serialises concurrent cap checks so the capped event is
+  // written exactly once even under high concurrency.
+  it('concurrent requests at cap produce exactly one idempotency_mismatch_capped event', async () => {
+    const capConcToken = 'cap-conc-actor-token-32chars!!!!';
+    const capConcId    = 'cap-conc-actor-001';
+    const savedAgentToken = process.env.AGENT_TOKEN;
+    const savedAgentId    = process.env.AGENT_ID;
+    process.env.AGENT_TOKEN = capConcToken;
+    process.env.AGENT_ID    = capConcId;
+    const capConcConfig = loadConfig();
+    process.env.AGENT_TOKEN = savedAgentToken;
+    process.env.AGENT_ID    = savedAgentId;
+    const capConcApp = createApp(capConcConfig, pool, catalog);
+    const headers = { Authorization: `Bearer ${capConcToken}` };
+    const baseKey = uniqueKey();
+
+    // Create the stable run
+    await request(capConcApp).post('/actions').set(headers)
+      .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 1 } });
+
+    // 10 sequential mismatches to reach the cap
+    for (let i = 2; i <= 11; i++) {
+      await request(capConcApp).post('/actions').set(headers)
+        .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: i } });
+    }
+
+    // 30 concurrent requests at cap — without advisory lock the race produces > 1 event
+    await Promise.all(
+      Array.from({ length: 30 }, (_, i) =>
+        request(capConcApp).post('/actions').set(headers)
+          .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 100 + i } }),
+      ),
+    );
+
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+        WHERE actor_id = $1 AND event_type = 'idempotency_mismatch_capped'`,
+      [capConcId],
+    );
+    expect(Number(rows[0].cnt)).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // handleIdempotentConflict: no second client acquired while one is held
 // (runs after the cap test so its mismatch events don't corrupt that test)
 // ---------------------------------------------------------------------------
@@ -594,6 +683,51 @@ describe('POST /actions — idempotency mismatch: single-client constraint', () 
 
     await tightPool.end();
   }, 15_000);
+});
+
+// ---------------------------------------------------------------------------
+// Advisory lock: mismatching propose is blocked while lock holder holds the lock
+// ---------------------------------------------------------------------------
+describe('POST /actions — advisory lock serialises mismatch cap check', () => {
+  it('mismatching propose is blocked until the lock holder releases', async () => {
+    // Create the initial stable run
+    const app = makeApp();
+    const baseKey = uniqueKey();
+    await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 1 } });
+
+    // Open a second connection and take the advisory lock for this actor.
+    // lock_timeout=3s so a failing test does not hang indefinitely.
+    const locker = await pool.connect();
+    try {
+      await locker.query(`SET lock_timeout = '3s'`);
+      await locker.query('BEGIN');
+      await locker.query(
+        `SELECT pg_advisory_xact_lock($1, hashtext($2))`,
+        [IDEM_MISMATCH_LOCK_NS, AGENT_ID],
+      );
+
+      // Start a mismatching propose (different payload) — should block waiting for the lock.
+      const proposePromise = request(app).post('/actions').set(agentHeaders())
+        .send({ idempotency_key: baseKey, tool_name: 'test_write', payload: { x: 2 } });
+
+      // 300 ms grace: the propose must NOT have completed yet.
+      const raceResult = await Promise.race([
+        proposePromise.then(() => 'done' as const),
+        new Promise<'waiting'>(resolve => setTimeout(() => resolve('waiting'), 300)),
+      ]);
+      expect(raceResult).toBe('waiting');
+
+      // Release the lock holder.
+      await locker.query('COMMIT');
+
+      // Now the propose should complete (within 1 s).
+      const res = await proposePromise;
+      expect([409, 429]).toContain(res.status);
+    } finally {
+      locker.release();
+    }
+  }, 10_000);
 });
 
 // ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ import { resetAndMigrate } from './helpers/migrate';
 import { applyEvent } from '../src/state-machine/repository';
 import { reconcileRunsWithChain } from '../src/audit/reconcile';
 import { makeKeyRing } from '../src/config';
+import { adminSeed } from './helpers/adminSeed';
 
 const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
 const APP_PASS = 'test-app-password-not-for-prod';
@@ -101,7 +102,7 @@ describe('DELETE trigger: chk_action_runs_delete', () => {
 
   it('executed with future retention_delete_at: delete is blocked', async () => {
     const id = await seedRun('executed');
-    await admin.query(
+    await adminSeed(admin,
       `UPDATE action_runs SET retention_delete_at = clock_timestamp() + interval '30 days' WHERE id = $1`, [id]);
     await expect(admin.query(`DELETE FROM action_runs WHERE id = $1`, [id]))
       .rejects.toThrow(/illegal delete/);
@@ -109,7 +110,7 @@ describe('DELETE trigger: chk_action_runs_delete', () => {
 
   it('executed with past retention_delete_at: delete succeeds', async () => {
     const id = await seedRun('executed');
-    await admin.query(
+    await adminSeed(admin,
       `UPDATE action_runs SET retention_delete_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [id]);
     await expect(admin.query(`DELETE FROM action_runs WHERE id = $1`, [id])).resolves.toBeDefined();
     const { rows } = await admin.query(`SELECT id FROM action_runs WHERE id = $1`, [id]);
@@ -289,7 +290,7 @@ describe('reconcileRunsWithChain', () => {
     } finally { c.release(); }
   });
 
-  it('detects out-of-band state change (trigger bypass)', async () => {
+  it('detects out-of-band state change (trigger-bypass)', async () => {
     const { rows: inserted } = await admin.query<{ id: string }>(
       `INSERT INTO action_runs
          (idempotency_key, correlation_id, tool_name, action_class, actor_id,
@@ -320,5 +321,128 @@ describe('reconcileRunsWithChain', () => {
       expect(myMismatch[0].runState).toBe('failed');
       expect(myMismatch[0].lastAuditTo).toBe('executing');
     } finally { c.release(); }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// UPDATE trigger: migration 014 guards
+// ---------------------------------------------------------------------------
+
+describe('UPDATE trigger: migration 014 guards', () => {
+  // --- ttl_expires_at: immutable after insert ---
+
+  it('changing ttl_expires_at is blocked', async () => {
+    const id = await seedRun('proposed');
+    await expect(admin.query(
+      `UPDATE action_runs SET ttl_expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, [id],
+    )).rejects.toThrow(/immutable column/);
+  });
+
+  // --- action_class: immutable after insert ---
+
+  it('changing action_class is blocked', async () => {
+    const id = await seedRun('proposed');
+    await expect(admin.query(
+      `UPDATE action_runs SET action_class = 'read' WHERE id = $1`, [id],
+    )).rejects.toThrow(/immutable column/);
+  });
+
+  // --- risk_tier: immutable after insert ---
+
+  it('changing risk_tier is blocked', async () => {
+    const id = await seedRun('proposed');
+    await expect(admin.query(
+      `UPDATE action_runs SET risk_tier = 1 WHERE id = $1`, [id],
+    )).rejects.toThrow(/immutable column/);
+  });
+
+  // --- retention_delete_at guards ---
+
+  it('setting retention_delete_at without a state transition is blocked', async () => {
+    // Run is already in 'executed' (terminal) but state does NOT change in this UPDATE
+    const id = await seedRun('executed');
+    await expect(admin.query(
+      `UPDATE action_runs SET retention_delete_at = clock_timestamp() + interval '30 days' WHERE id = $1`, [id],
+    )).rejects.toThrow(/terminal state transition/);
+  });
+
+  it('setting retention_delete_at to a past timestamp is blocked', async () => {
+    // Even in a valid terminal transition, past value must be rejected
+    const id = await seedRun('pending_approval');
+    await expect(admin.query(
+      `UPDATE action_runs SET current_state = 'rejected',
+         retention_delete_at = clock_timestamp() - interval '1 second'
+       WHERE id = $1`, [id],
+    )).rejects.toThrow(/must be in the future/);
+  });
+
+  it('changing retention_delete_at once already set is blocked', async () => {
+    const id = await seedRun('pending_approval');
+    // Set it once via a valid terminal transition
+    await admin.query(
+      `UPDATE action_runs SET current_state = 'rejected',
+         retention_delete_at = clock_timestamp() + interval '30 days'
+       WHERE id = $1`, [id],
+    );
+    // Attempt to change it again — trigger checks retention_delete_at before the
+    // terminal-state guard, so the "immutable once set" error fires first.
+    await expect(admin.query(
+      `UPDATE action_runs SET retention_delete_at = clock_timestamp() + interval '60 days' WHERE id = $1`, [id],
+    )).rejects.toThrow(/immutable once set/);
+  });
+
+  // --- approved_by guards ---
+
+  it('setting approved_by without a state change is blocked', async () => {
+    const id = await seedRun('pending_approval');
+    await expect(admin.query(
+      `UPDATE action_runs SET approved_by = 'approver-1' WHERE id = $1`, [id],
+    )).rejects.toThrow(/no_self_approval|immutability/);
+  });
+
+  it('setting approved_by in a non-approval transition is blocked', async () => {
+    // proposed → executing does not involve approval
+    const id = await seedRun('proposed');
+    await expect(admin.query(
+      `UPDATE action_runs SET current_state = 'executing', approved_by = 'approver-1' WHERE id = $1`, [id],
+    )).rejects.toThrow(/no_self_approval|immutability/);
+  });
+
+  // --- positive: normal approve flow ---
+
+  it('setting approved_by in pending_approval→approved transition is allowed', async () => {
+    const id = await seedRun('pending_approval');
+    await expect(admin.query(
+      `UPDATE action_runs SET current_state = 'approved', approved_by = 'approver-1' WHERE id = $1`, [id],
+    )).resolves.toBeDefined();
+    const { rows } = await admin.query(
+      `SELECT current_state, approved_by FROM action_runs WHERE id = $1`, [id]);
+    expect(rows[0].current_state).toBe('approved');
+    expect(rows[0].approved_by).toBe('approver-1');
+  });
+
+  it('setting approved_by a second time (once approved) is blocked', async () => {
+    const id = await seedRun('pending_approval');
+    await admin.query(
+      `UPDATE action_runs SET current_state = 'approved', approved_by = 'approver-1' WHERE id = $1`, [id]);
+    // Attempt to change it again (state stays approved — not a valid transition anyway)
+    await expect(admin.query(
+      `UPDATE action_runs SET approved_by = 'approver-2' WHERE id = $1`, [id],
+    )).rejects.toThrow(/no_self_approval|immutability/);
+  });
+
+  // --- positive: terminal transition with retention_delete_at ---
+
+  it('setting retention_delete_at in a terminal transition is allowed', async () => {
+    const id = await seedRun('pending_approval');
+    await expect(admin.query(
+      `UPDATE action_runs SET current_state = 'rejected',
+         retention_delete_at = clock_timestamp() + interval '30 days'
+       WHERE id = $1`, [id],
+    )).resolves.toBeDefined();
+    const { rows } = await admin.query(
+      `SELECT current_state, retention_delete_at FROM action_runs WHERE id = $1`, [id]);
+    expect(rows[0].current_state).toBe('rejected');
+    expect(rows[0].retention_delete_at).not.toBeNull();
   });
 });

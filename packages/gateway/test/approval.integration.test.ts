@@ -13,6 +13,7 @@ import { bindingHash } from '../src/audit/canonical';
 import { createApprovalService } from '../src/services/ApprovalService';
 import type { Clock } from '../src/clock';
 import { randomUUID } from 'node:crypto';
+import { adminSeed } from './helpers/adminSeed';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -90,26 +91,8 @@ async function seedPendingRun(opts: {
   return { id, correlationId, hash };
 }
 
-/**
- * Runs SQL that would violate the DB triggers (tamper tests) with
- * session_replication_role = replica, which bypasses BEFORE triggers.
- * Only setup/tamper statements used by fail-closed tests live here;
- * all assertions remain unchanged.
- */
-async function adminSeed(sql: string, params: unknown[] = []): Promise<void> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query("SET LOCAL session_replication_role = replica");
-    await client.query(sql, params);
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
-}
+// adminSeed is imported from ./helpers/adminSeed and bound to this test's pool
+const seed = (sql: string, params: unknown[] = []) => adminSeed(pool, sql, params);
 
 beforeAll(async () => {
   process.env.DATABASE_URL   = DB_URL;
@@ -339,7 +322,7 @@ describe('POST /approval/:id/approve', () => {
     const { correlationId, hash, id } = await seedPendingRun({});
     // Tamper the tool_name in DB — the stored AAD was built with 'test_write',
     // so decryption with 'tampered_tool' in AAD will fail the GCM auth tag.
-    await adminSeed(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
+    await seed(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -351,7 +334,7 @@ describe('POST /approval/:id/approve', () => {
   it('tampered catalog_version in DB makes approve fail closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
     const { correlationId, hash, id } = await seedPendingRun({});
     // catalog_version was null at seed time; changing it means AAD mismatch on decrypt.
-    await adminSeed(`UPDATE action_runs SET catalog_version = 'injected-v9' WHERE id = $1`, [id]);
+    await seed(`UPDATE action_runs SET catalog_version = 'injected-v9' WHERE id = $1`, [id]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -393,7 +376,7 @@ describe('POST /approval/:id/reject', () => {
 
   it('reject already-rejected run → 409 INVALID_TRANSITION', async () => {
     const { correlationId } = await seedPendingRun({});
-    await pool.query(`UPDATE action_runs SET current_state = 'rejected' WHERE correlation_id = $1`, [correlationId]);
+    await seed(`UPDATE action_runs SET current_state = 'rejected' WHERE correlation_id = $1`, [correlationId]);
 
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/reject`)
@@ -453,7 +436,7 @@ describe('approval router — :id UUID validation', () => {
 describe('409 for STATE_CONFLICT and INVALID_TRANSITION', () => {
   it('approve on a blocked run → 409 INVALID_TRANSITION', async () => {
     const { correlationId, hash } = await seedPendingRun({});
-    await adminSeed(`UPDATE action_runs SET current_state = 'blocked' WHERE correlation_id = $1`, [correlationId]);
+    await seed(`UPDATE action_runs SET current_state = 'blocked' WHERE correlation_id = $1`, [correlationId]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -485,7 +468,7 @@ describe('POST /approval/:id/approve — binding_hash normalisation', () => {
 describe('GET /approval/:id/detail — integrity checks', () => {
   it('tampered tool_name in DB makes detail fail closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
     const { correlationId, id } = await seedPendingRun({});
-    await adminSeed(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
+    await seed(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     // decrypt fails (wrong AAD) → 500 internal; or integrity_failed → 409
     // Either way, not 200
@@ -494,7 +477,7 @@ describe('GET /approval/:id/detail — integrity checks', () => {
 
   it('tampered catalog_version in DB makes detail fail closed', async () => {
     const { correlationId, id } = await seedPendingRun({});
-    await adminSeed(`UPDATE action_runs SET catalog_version = 'injected' WHERE id = $1`, [id]);
+    await seed(`UPDATE action_runs SET catalog_version = 'injected' WHERE id = $1`, [id]);
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     expect([409, 500]).toContain(res.status);
   });
@@ -506,7 +489,7 @@ describe('GET /approval/:id/detail — integrity checks', () => {
 describe('POST /approval/:id/approve — fail-closed integrity (missing ciphertext)', () => {
   it('wiping payload_encrypted on a pending run → 409 PAYLOAD_INTEGRITY_FAILED (run not approved)', async () => {
     const { correlationId, hash, id } = await seedPendingRun({});
-    await pool.query(`UPDATE action_runs SET payload_encrypted = NULL WHERE id = $1`, [id]);
+    await seed(`UPDATE action_runs SET payload_encrypted = NULL WHERE id = $1`, [id]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -524,7 +507,7 @@ describe('POST /approval/:id/approve — fail-closed integrity (missing cipherte
     // only applies at the code level.  This test proves that a stored key_id pointing to a
     // non-existent key causes a fail-closed integrity error — the ciphertext is NOT decryptable.
     const { correlationId, hash, id } = await seedPendingRun({});
-    await pool.query(`UPDATE action_runs SET payload_key_id = 'unknown-key' WHERE id = $1`, [id]);
+    await seed(`UPDATE action_runs SET payload_key_id = 'unknown-key' WHERE id = $1`, [id]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -663,7 +646,7 @@ describe('GET /approval/:id/detail — payload_hash tamper detected', () => {
     const { correlationId, hash, id } = await seedPendingRun({});
     // Replace stored hash with a valid 64-hex string that is NOT the real hash
     const tampered = hash.replace(/^./, hash[0] === 'a' ? 'b' : 'a');
-    await adminSeed(`UPDATE action_runs SET payload_hash = $1 WHERE id = $2`, [tampered, id]);
+    await seed(`UPDATE action_runs SET payload_hash = $1 WHERE id = $2`, [tampered, id]);
     const res = await request(makeApp())
       .get(`/approval/${correlationId}/detail`)
       .set(approverHeaders());
@@ -804,6 +787,14 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
          AND metadata->>'reason' = $2`,
       [correlationId, ReasonCode.PAYLOAD_HASH_MISMATCH]);
     expect(Number(rejectedRows[0].cnt)).toBe(1);
+
+    // The rejected event must carry metadata.strikes = 3
+    const { rows: strikeMeta } = await pool.query<{ metadata: Record<string, unknown> }>(
+      `SELECT metadata FROM audit_events
+       WHERE event_type = 'rejected'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId]);
+    expect(strikeMeta[0].metadata['strikes']).toBe(3);
   });
 
   it('correct hash after 2 strikes approves the run', async () => {

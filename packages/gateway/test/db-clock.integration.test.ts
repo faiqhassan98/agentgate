@@ -16,6 +16,7 @@ import { Pool } from 'pg';
 import { batchFlush, loadChain } from '../src/audit/writer';
 import { verifyChain } from '../src/audit/chain';
 import { resetAndMigrate } from './helpers/migrate';
+import { adminSeed } from './helpers/adminSeed';
 import { makeKeyRing, type GatewayConfig } from '../src/config';
 import type { Clock } from '../src/clock';
 import { withDbNow_TEST_ONLY } from '../src/state-machine/repository';
@@ -348,7 +349,7 @@ test('approve rejects expired TTL even when JS Date is 10 min in the past', asyn
   expect(r2.kind).toBe('pending_approval');
   if (r2.kind !== 'pending_approval') return;
 
-  await admin.query(
+  await adminSeed(admin,
     `UPDATE action_runs
      SET ttl_expires_at = clock_timestamp() - interval '1 second'
      WHERE correlation_id = $1`,
