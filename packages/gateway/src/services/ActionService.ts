@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
 import { connectFromPool } from '../db/pool';
@@ -177,6 +177,11 @@ async function propose(
   }
 }
 
+// Namespace constant for advisory locks used by the idempotency mismatch cap.
+// Two-int form: pg_advisory_xact_lock(classid, hashtext(actor_id)).
+// Using a different classid from the policy engine prevents unintended serialisation.
+const IDEM_MISMATCH_LOCK_NS = 1229867329; // 0x494D4341 'IMCA'
+
 /**
  * Called when ON CONFLICT DO NOTHING produced no row — an existing run with the
  * same (actor_id, idempotency_key) pair already exists.
@@ -221,23 +226,60 @@ async function handleIdempotentConflict(
     // Roll back the original transaction; client is now outside any transaction.
     await client.query('ROLLBACK');
 
-    // Cap check — reuse the same client (no active transaction needed).
-    // Window computed in DB time via COALESCE so instances with skewed JS clocks agree.
+    // Open a fresh transaction for the cap check + audit write.
+    // Per-actor advisory lock serialises concurrent mismatches so the cap count
+    // is accurate and exactly one idempotency_mismatch_capped event is written
+    // per actor per MISMATCH_WINDOW_MS (no race between concurrent requests).
+    await client.query('BEGIN');
+    await client.query(
+      `SELECT pg_advisory_xact_lock($1, hashtext($2))`,
+      [IDEM_MISMATCH_LOCK_NS, actorId],
+    );
+
+    // Count mismatch events for this actor in the current window (inside lock).
     const { rows: capRows } = await client.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
          AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
       [actorId, clockOverride, MISMATCH_WINDOW_MS / 1000],
     );
+
     if (Number(capRows[0].cnt) >= MISMATCH_CAP) {
+      // Check if a capped event was already written in this window.
+      const { rows: cappedRows } = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM audit_events
+         WHERE actor_id = $1 AND event_type = 'idempotency_mismatch_capped'
+           AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+        [actorId, clockOverride, MISMATCH_WINDOW_MS / 1000],
+      );
+      if (Number(cappedRows[0].cnt) === 0) {
+        try {
+          await appendAuditEvent(client, {
+            actionRunId: ex.id,
+            eventType: 'idempotency_mismatch_capped',
+            actorId,
+            toolName: ex.tool_name,
+            payloadHash: ex.payload_hash,
+            metadata: { reason: ReasonCode.IDEMPOTENCY_MISMATCH_CAP },
+          }, config.auditHmacKeys, clock);
+        } catch (auditErr) {
+          console.error('idempotency_mismatch_capped audit write failed', (auditErr as Error).message);
+        }
+      }
+      await client.query('COMMIT');
       return { kind: 'idempotent_mismatch_capped' };
     }
 
-    // Write mismatch audit in a fresh transaction on the same client.
-    // Pass the clock (not a pre-computed Date) so the timestamp is taken
-    // after the audit chain-head FOR UPDATE lock, consistent with batchFlush.
+    // Below cap: structured log line + write mismatch event.
+    const keyFingerprint = createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 8);
+    console.log(JSON.stringify({
+      level: 'warn',
+      step: 'idempotency_mismatch',
+      actor: actorId,
+      keyFingerprint,
+    }));
+
     try {
-      await client.query('BEGIN');
       await appendAuditEvent(client, {
         actionRunId: ex.id,
         eventType: 'idempotency_mismatch',

@@ -59,6 +59,7 @@ export async function applyEventTx(
   extraMetadata?: Record<string, unknown>,
   txAudit?: TxAudit,
   clock?: Clock,
+  reasonOverride?: ReasonCode,
 ): Promise<ApplyResult> {
   const { rows } = await client.query<Row>(
     `SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by,
@@ -107,7 +108,8 @@ export async function applyEventTx(
     metadata: {
       ...(isLate ? { late: true } : {}),
       ...extraMetadata,
-      from: run.current_state, to: res.next.state, reason: res.reason ?? null,
+      from: run.current_state, to: res.next.state,
+      reason: reasonOverride ?? res.reason ?? null,
     },
   };
   if (txAudit) {

@@ -282,7 +282,7 @@ export async function purgeRateCap(
 
 export async function purgeTerminalRuns(
   pool: Pool,
-  retentionDays: number,
+  _retentionDays: number,
   batchSize: number,
   isStopping: () => boolean = () => false,
 ): Promise<number> {
@@ -295,13 +295,11 @@ export async function purgeTerminalRuns(
          WHERE id IN (
            SELECT id FROM action_runs
            WHERE current_state IN ('executed', 'failed', 'blocked', 'rejected', 'expired')
-             AND COALESCE(retention_delete_at,
-                          updated_at + make_interval(days => $1::integer))
-                 <= clock_timestamp()
-           LIMIT $2
+             AND retention_delete_at <= clock_timestamp()
+           LIMIT $1
          ) RETURNING 1
        ) SELECT count(*) AS cnt FROM deleted`,
-      [retentionDays, batchSize],
+      [batchSize],
     );
     const deleted = Number(rows[0]?.cnt ?? 0);
     total += deleted;

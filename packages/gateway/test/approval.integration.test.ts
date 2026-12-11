@@ -90,6 +90,27 @@ async function seedPendingRun(opts: {
   return { id, correlationId, hash };
 }
 
+/**
+ * Runs SQL that would violate the DB triggers (tamper tests) with
+ * session_replication_role = replica, which bypasses BEFORE triggers.
+ * Only setup/tamper statements used by fail-closed tests live here;
+ * all assertions remain unchanged.
+ */
+async function adminSeed(sql: string, params: unknown[] = []): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SET LOCAL session_replication_role = replica");
+    await client.query(sql, params);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 beforeAll(async () => {
   process.env.DATABASE_URL   = DB_URL;
   process.env.AGENT_ID       = AGENT_ID;
@@ -318,7 +339,7 @@ describe('POST /approval/:id/approve', () => {
     const { correlationId, hash, id } = await seedPendingRun({});
     // Tamper the tool_name in DB — the stored AAD was built with 'test_write',
     // so decryption with 'tampered_tool' in AAD will fail the GCM auth tag.
-    await pool.query(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
+    await adminSeed(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -330,7 +351,7 @@ describe('POST /approval/:id/approve', () => {
   it('tampered catalog_version in DB makes approve fail closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
     const { correlationId, hash, id } = await seedPendingRun({});
     // catalog_version was null at seed time; changing it means AAD mismatch on decrypt.
-    await pool.query(`UPDATE action_runs SET catalog_version = 'injected-v9' WHERE id = $1`, [id]);
+    await adminSeed(`UPDATE action_runs SET catalog_version = 'injected-v9' WHERE id = $1`, [id]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -432,7 +453,7 @@ describe('approval router — :id UUID validation', () => {
 describe('409 for STATE_CONFLICT and INVALID_TRANSITION', () => {
   it('approve on a blocked run → 409 INVALID_TRANSITION', async () => {
     const { correlationId, hash } = await seedPendingRun({});
-    await pool.query(`UPDATE action_runs SET current_state = 'blocked' WHERE correlation_id = $1`, [correlationId]);
+    await adminSeed(`UPDATE action_runs SET current_state = 'blocked' WHERE correlation_id = $1`, [correlationId]);
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())
@@ -464,7 +485,7 @@ describe('POST /approval/:id/approve — binding_hash normalisation', () => {
 describe('GET /approval/:id/detail — integrity checks', () => {
   it('tampered tool_name in DB makes detail fail closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
     const { correlationId, id } = await seedPendingRun({});
-    await pool.query(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
+    await adminSeed(`UPDATE action_runs SET tool_name = 'tampered_tool' WHERE id = $1`, [id]);
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     // decrypt fails (wrong AAD) → 500 internal; or integrity_failed → 409
     // Either way, not 200
@@ -473,7 +494,7 @@ describe('GET /approval/:id/detail — integrity checks', () => {
 
   it('tampered catalog_version in DB makes detail fail closed', async () => {
     const { correlationId, id } = await seedPendingRun({});
-    await pool.query(`UPDATE action_runs SET catalog_version = 'injected' WHERE id = $1`, [id]);
+    await adminSeed(`UPDATE action_runs SET catalog_version = 'injected' WHERE id = $1`, [id]);
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     expect([409, 500]).toContain(res.status);
   });
@@ -642,7 +663,7 @@ describe('GET /approval/:id/detail — payload_hash tamper detected', () => {
     const { correlationId, hash, id } = await seedPendingRun({});
     // Replace stored hash with a valid 64-hex string that is NOT the real hash
     const tampered = hash.replace(/^./, hash[0] === 'a' ? 'b' : 'a');
-    await pool.query(`UPDATE action_runs SET payload_hash = $1 WHERE id = $2`, [tampered, id]);
+    await adminSeed(`UPDATE action_runs SET payload_hash = $1 WHERE id = $2`, [tampered, id]);
     const res = await request(makeApp())
       .get(`/approval/${correlationId}/detail`)
       .set(approverHeaders());
@@ -702,4 +723,152 @@ describe('ApprovalService.approve — audit timestamp taken after chain-head loc
     expect(spyCalledAt).toBeDefined();
     expect(spyCalledAt!).toBeGreaterThanOrEqual(releaseTime);
   }, 10000);
+});
+
+// ---------------------------------------------------------------------------
+// Approval hash mismatch: 3-strike soft rejection
+// ---------------------------------------------------------------------------
+describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
+  const WRONG_HASH = 'b'.repeat(64);
+
+  it('1st mismatch: run stays pending_approval, audit event written, 409 returned', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: WRONG_HASH });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.PAYLOAD_HASH_MISMATCH);
+
+    const { rows } = await pool.query<{ current_state: string }>(
+      `SELECT current_state FROM action_runs WHERE correlation_id = $1`, [correlationId]);
+    expect(rows[0].current_state).toBe('pending_approval');
+
+    const { rows: evtRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'approval_hash_mismatch'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId]);
+    expect(Number(evtRows[0].cnt)).toBe(1);
+  });
+
+  it('2nd mismatch: run stays pending_approval, 2 mismatch events', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const app = makeApp();
+    for (let i = 0; i < 2; i++) {
+      await request(app)
+        .post(`/approval/${correlationId}/approve`)
+        .set(approverHeaders())
+        .send({ binding_hash: WRONG_HASH });
+    }
+
+    const { rows } = await pool.query<{ current_state: string }>(
+      `SELECT current_state FROM action_runs WHERE correlation_id = $1`, [correlationId]);
+    expect(rows[0].current_state).toBe('pending_approval');
+
+    const { rows: evtRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'approval_hash_mismatch'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId]);
+    expect(Number(evtRows[0].cnt)).toBe(2);
+  });
+
+  it('3rd mismatch: run transitions to rejected, audit events = 3 mismatch + 1 rejected', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const app = makeApp();
+    for (let i = 0; i < 3; i++) {
+      const res = await request(app)
+        .post(`/approval/${correlationId}/approve`)
+        .set(approverHeaders())
+        .send({ binding_hash: WRONG_HASH });
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe(ReasonCode.PAYLOAD_HASH_MISMATCH);
+    }
+
+    const { rows } = await pool.query<{ current_state: string }>(
+      `SELECT current_state FROM action_runs WHERE correlation_id = $1`, [correlationId]);
+    expect(rows[0].current_state).toBe('rejected');
+
+    const { rows: mismatchRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'approval_hash_mismatch'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId]);
+    expect(Number(mismatchRows[0].cnt)).toBe(3);
+
+    const { rows: rejectedRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'rejected'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)
+         AND metadata->>'reason' = $2`,
+      [correlationId, ReasonCode.PAYLOAD_HASH_MISMATCH]);
+    expect(Number(rejectedRows[0].cnt)).toBe(1);
+  });
+
+  it('correct hash after 2 strikes approves the run', async () => {
+    const { correlationId, hash } = await seedPendingRun({});
+    const app = makeApp();
+
+    // Two wrong hashes
+    for (let i = 0; i < 2; i++) {
+      await request(app)
+        .post(`/approval/${correlationId}/approve`)
+        .set(approverHeaders())
+        .send({ binding_hash: WRONG_HASH });
+    }
+
+    // Correct hash on 3rd attempt
+    const res = await request(app)
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('approved');
+  });
+
+  it('5 concurrent wrong-hash approvals: exactly 3 mismatch events, 1 rejected event', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const app = makeApp();
+
+    await Promise.all(
+      Array.from({ length: 5 }, () =>
+        request(app)
+          .post(`/approval/${correlationId}/approve`)
+          .set(approverHeaders())
+          .send({ binding_hash: WRONG_HASH }),
+      ),
+    );
+
+    const { rows: mismatchRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'approval_hash_mismatch'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId]);
+    expect(Number(mismatchRows[0].cnt)).toBe(3);
+
+    const { rows: rejectedRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'rejected'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId]);
+    expect(Number(rejectedRows[0].cnt)).toBe(1);
+  }, 15_000);
+
+  it('expired run with wrong hash expires (not a strike)', async () => {
+    const { correlationId } = await seedPendingRun({ ttlOffsetMs: -1000 });
+    const res = await request(makeApp())
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: WRONG_HASH });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(ReasonCode.APPROVAL_EXPIRED);
+
+    const { rows: mismatchRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'approval_hash_mismatch'
+         AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
+      [correlationId]);
+    expect(Number(mismatchRows[0].cnt)).toBe(0);
+  });
 });

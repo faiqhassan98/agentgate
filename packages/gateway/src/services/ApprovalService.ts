@@ -1,9 +1,11 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
 import { decryptPayload, makeAad, rehashStoredPayload } from '../crypto/payload';
 import { bindingHash } from '../audit/canonical';
-import { applyEvent } from '../state-machine/repository';
+import { appendAuditEvent } from '../audit/writer';
+import { applyEvent, applyEventTx } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
+import { connectFromPool } from '../db/pool';
 import type { Clock } from '../clock';
 import type {
   ApproveInput, ApproveResult,
@@ -110,17 +112,20 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
   const run = await findRun(pool, input.correlationId);
   if (!run) return { kind: 'not_found' };
 
-  // Integrity check: re-derive the binding hash from stored ciphertext before accepting approval.
-  // For pending_approval runs, missing ciphertext or unresolvable key is a fail-closed integrity error.
+  // Cannot approve a run whose outcome is unknown — requires operator resolution.
+  if (run.current_state === 'outcome_unknown') return { kind: 'outcome_unknown' };
+
   if (run.current_state === 'pending_approval') {
+    // Integrity check: re-derive binding hash from stored ciphertext.
     if (!run.payload_encrypted) {
       console.error('PAYLOAD_INTEGRITY_FAILED: missing ciphertext on approve for correlation_id', input.correlationId);
       return { kind: 'integrity_failed' };
     }
     const keyId = run.payload_key_id ?? config.payloadKeys.activeKeyId;
+    let recomputed: string;
     try {
       const aad = makeAad(run.actor_id, run.idempotency_key, run.tool_name, run.catalog_version);
-      const recomputed = rehashStoredPayload(
+      recomputed = rehashStoredPayload(
         config.payloadKeys, keyId, run.payload_encrypted, aad,
         run.tool_name, run.catalog_version,
       );
@@ -132,25 +137,35 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
       console.error('integrity check failed on approve for correlation_id', input.correlationId, (err as Error).message);
       return { kind: 'integrity_failed' };
     }
+
+    // TTL check FIRST (using DB time captured in findRun) — an expired run with a
+    // wrong hash must expire, not count a mismatch strike.
+    if (run.ttl_expires_at !== null && run.db_now > run.ttl_expires_at) {
+      const expireResult = await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
+      if (!expireResult.ok) return { kind: 'conflict', reason: expireResult.reason };
+      return { kind: 'approval_expired' };
+    }
+
+    // CATALOG_CHANGED: fail closed if catalog version has changed since proposal.
+    const runCatalogVersion = run.catalog_version ?? null;
+    const activeCatalogVersion = config.catalogVersion ?? null;
+    if (runCatalogVersion !== activeCatalogVersion) {
+      const catResult = await applyEvent(pool, run.id, { type: 'catalog_mismatch' }, config, clock);
+      if (!catResult.ok) return { kind: 'conflict', reason: catResult.reason };
+      return { kind: 'catalog_changed' };
+    }
+
+    // Hash check: wrong hash → record a strike; 3 strikes → reject.
+    if (input.bindingHash !== recomputed) {
+      return handleHashMismatch(pool, config, clock, run, input);
+    }
   }
 
-  // Cannot approve a run whose outcome is unknown — requires operator resolution.
-  if (run.current_state === 'outcome_unknown') return { kind: 'outcome_unknown' };
-
-  // CATALOG_CHANGED: fail closed if the tool catalog has been updated since this run was proposed.
-  const runCatalogVersion = run.catalog_version ?? null;
-  const activeCatalogVersion = config.catalogVersion ?? null;
-  if (runCatalogVersion !== activeCatalogVersion) {
-    const catResult = await applyEvent(pool, run.id, { type: 'catalog_mismatch' }, config, clock);
-    if (!catResult.ok) return { kind: 'conflict', reason: catResult.reason };
-    return { kind: 'catalog_changed' };
-  }
-
+  // Hash matched (or run is not pending_approval) — apply the approve event.
   const result = await applyEvent(pool, run.id, {
     type: 'approve',
     approverId: input.approverId,
     payloadHash: input.bindingHash,
-    // no `now` — repository injects clock_timestamp() from the DB row lock query
   }, config, clock);
 
   if (!result.ok) {
@@ -159,10 +174,95 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
   }
 
   switch (result.state) {
-    case 'approved':  return { kind: 'approved' };
-    case 'expired':   return { kind: 'approval_expired' };
-    case 'rejected':  return { kind: 'payload_hash_mismatch' };
-    default:          return { kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION };
+    case 'approved': return { kind: 'approved' };
+    case 'expired':  return { kind: 'approval_expired' };
+    // Defence in depth: machine-level hash check still runs.
+    case 'rejected': return { kind: 'payload_hash_mismatch' };
+    default:         return { kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION };
+  }
+}
+
+/**
+ * Records an approval_hash_mismatch audit event and, on the third strike,
+ * rejects the run — all inside one transaction holding FOR UPDATE on the run row
+ * so concurrent strikes are serial.
+ */
+async function handleHashMismatch(
+  pool: Pool,
+  config: GatewayConfig,
+  clock: Clock | undefined,
+  run: RunRow,
+  input: ApproveInput,
+): Promise<ApproveResult> {
+  const client: PoolClient = await connectFromPool(pool);
+  try {
+    await client.query('BEGIN');
+
+    // Re-lock the row; re-verify state and TTL under the lock.
+    const { rows: lockRows } = await client.query<{
+      current_state: string; ttl_expires_at: Date | null; db_now: Date;
+    }>(
+      `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
+       FROM action_runs WHERE id = $1 FOR UPDATE`,
+      [run.id],
+    );
+    if (!lockRows[0]) {
+      await client.query('ROLLBACK');
+      return { kind: 'not_found' };
+    }
+    const locked = lockRows[0];
+
+    if (locked.current_state !== 'pending_approval') {
+      await client.query('ROLLBACK');
+      if (locked.current_state === 'expired') return { kind: 'approval_expired' };
+      return { kind: 'payload_hash_mismatch' };
+    }
+    if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
+      await client.query('ROLLBACK');
+      await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
+      return { kind: 'approval_expired' };
+    }
+
+    // Append the mismatch event inside this transaction.
+    await appendAuditEvent(client, {
+      actionRunId: run.id,
+      eventType: 'approval_hash_mismatch',
+      actorId: input.approverId,
+      toolName: run.tool_name,
+      payloadHash: run.payload_hash,
+      metadata: { approver_id: input.approverId },
+    }, config.auditHmacKeys, clock);
+
+    // Count strikes, including the one just written.
+    const { rows: countRows } = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE action_run_id = $1 AND event_type = 'approval_hash_mismatch'`,
+      [run.id],
+    );
+    const strikes = Number(countRows[0].cnt);
+
+    if (strikes >= 3) {
+      // Third strike: apply reject with PAYLOAD_HASH_MISMATCH reason in the same tx.
+      // applyEventTx does its own SELECT FOR UPDATE; re-locking the same row in the
+      // same transaction is safe in PostgreSQL (idempotent row lock).
+      await applyEventTx(
+        client, run.id,
+        { type: 'reject', approverId: input.approverId },
+        config,
+        { strikes },
+        undefined,
+        clock,
+        ReasonCode.PAYLOAD_HASH_MISMATCH,
+      );
+    }
+
+    await client.query('COMMIT');
+    return { kind: 'payload_hash_mismatch' };
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    client.release();
   }
 }
 
@@ -189,12 +289,15 @@ interface RunRow {
   payload_encrypted: Buffer | null;
   payload_key_id: string | null;
   current_state: string;
+  ttl_expires_at: Date | null;
+  db_now: Date;
 }
 
 async function findRun(pool: Pool, correlationId: string): Promise<RunRow | null> {
   const { rows } = await pool.query<RunRow>(
     `SELECT id, actor_id, idempotency_key, tool_name, catalog_version,
-            payload_hash, payload_encrypted, payload_key_id, current_state
+            payload_hash, payload_encrypted, payload_key_id, current_state,
+            ttl_expires_at, clock_timestamp() AS db_now
      FROM action_runs WHERE correlation_id = $1`,
     [correlationId],
   );
