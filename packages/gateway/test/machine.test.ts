@@ -55,8 +55,45 @@ describe('state machine', () => {
       .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
   });
 
-  it.each(['executed', 'failed', 'blocked', 'rejected', 'expired'] as const)('terminal %s never transitions', s => {
-    expect(transition(pending({ state: s }), { type: 'execution_succeeded' }))
+  it.each(['executed', 'failed', 'blocked', 'rejected', 'expired', 'outcome_unknown'] as const)('terminal %s never transitions via execution_succeeded (except outcome_unknown late result)', s => {
+    if (s === 'outcome_unknown') {
+      expect(transition(pending({ state: s }), { type: 'execution_succeeded' }))
+        .toMatchObject({ ok: true, next: { state: 'executed' } });
+    } else {
+      expect(transition(pending({ state: s }), { type: 'execution_succeeded' }))
+        .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
+    }
+  });
+
+  it('executing + mark_stale → outcome_unknown', () => {
+    const r = transition(pending({ state: 'executing' }), { type: 'mark_stale' });
+    expect(r).toMatchObject({ ok: true, next: { state: 'outcome_unknown' }, auditEvent: 'outcome_unknown' });
+  });
+
+  it('mark_stale on non-executing states → INVALID_TRANSITION', () => {
+    for (const s of ['proposed', 'pending_approval', 'approved'] as const) {
+      expect(transition(pending({ state: s }), { type: 'mark_stale' }))
+        .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
+    }
+  });
+
+  it('outcome_unknown + execution_succeeded → executed (late)', () => {
+    const r = transition(pending({ state: 'outcome_unknown' }), { type: 'execution_succeeded' });
+    expect(r).toMatchObject({ ok: true, next: { state: 'executed' }, auditEvent: 'executed' });
+  });
+
+  it('outcome_unknown + execution_failed → failed (late)', () => {
+    const r = transition(pending({ state: 'outcome_unknown' }), { type: 'execution_failed', error: 'timeout' });
+    expect(r).toMatchObject({ ok: true, next: { state: 'failed' }, reason: ReasonCode.EXECUTION_FAILED });
+  });
+
+  it('outcome_unknown + approve → INVALID_TRANSITION', () => {
+    expect(transition(pending({ state: 'outcome_unknown' }), { type: 'approve', approverId: 'human-1', payloadHash: 'h1', now: T0 }))
+      .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
+  });
+
+  it('outcome_unknown + expire → INVALID_TRANSITION', () => {
+    expect(transition(pending({ state: 'outcome_unknown' }), { type: 'expire', now: T0 }))
       .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
   });
 });

@@ -81,6 +81,7 @@ export function approvalRouter(service: ApprovalService): express.Router {
         case 'payload_hash_mismatch':  res.status(409).json({ error: ReasonCode.PAYLOAD_HASH_MISMATCH }); return;
         case 'integrity_failed':       res.status(409).json({ error: ReasonCode.PAYLOAD_INTEGRITY_FAILED }); return;
         case 'catalog_changed':        res.status(409).json({ error: ReasonCode.CATALOG_CHANGED }); return;
+        case 'outcome_unknown':        res.status(409).json({ error: ReasonCode.OUTCOME_UNKNOWN }); return;
         case 'conflict':               res.status(409).json({ error: result.reason }); return;
         case 'approved':               res.status(200).json({ status: 'approved' }); return;
       }

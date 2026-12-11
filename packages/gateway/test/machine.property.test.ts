@@ -1,5 +1,5 @@
 import fc from 'fast-check';
-import { transition, Event, RunSnapshot, State, TERMINAL_STATES } from '../src/state-machine/machine';
+import { transition, Event, RunSnapshot, State, TERMINAL_STATES, AuditEventType } from '../src/state-machine/machine';
 import { ReasonCode } from '../src/errors/codes';
 
 const T0 = Date.UTC(2026, 0, 1);
@@ -19,6 +19,7 @@ const arbEvent: fc.Arbitrary<Event> = fc.oneof(
   fc.constant<Event>({ type: 'execution_succeeded' }),
   fc.constant<Event>({ type: 'execution_failed', error: 'boom' }),
   fc.constant<Event>({ type: 'catalog_mismatch' }),
+  fc.constant<Event>({ type: 'mark_stale' }),
 );
 
 describe('state machine invariants (property-based)', () => {
@@ -33,8 +34,15 @@ describe('state machine invariants (property-based)', () => {
         const before = run;
         const r = transition(run, ev);
 
-        // 1. Terminal states never transition again.
-        if (TERMINAL_STATES.has(before.state)) { expect(r.ok).toBe(false); continue; }
+        // 1. Terminal states never transition again, EXCEPT outcome_unknown accepts late execution results.
+        if (TERMINAL_STATES.has(before.state)) {
+          if (before.state === 'outcome_unknown' &&
+              (ev.type === 'execution_succeeded' || ev.type === 'execution_failed')) {
+            // Late results are allowed — handled below.
+          } else {
+            expect(r.ok).toBe(false); continue;
+          }
+        }
         if (!r.ok) continue;
         run = r.next;
 
@@ -53,7 +61,8 @@ describe('state machine invariants (property-based)', () => {
         if (run.state === 'approved' && before.state === 'pending_approval' && ev.type === 'approve')
           expect(ev.now.getTime()).toBeLessThan(TTL);
 
-        if (TERMINAL_STATES.has(run.state)) reachedTerminal ??= run.state;
+        // Track first hard-terminal state (outcome_unknown doesn't lock the run — late results can follow).
+        if (TERMINAL_STATES.has(run.state) && run.state !== 'outcome_unknown') reachedTerminal ??= run.state;
       }
       // 5. One run executes at most once (idempotency at the state level).
       expect(executions).toBeLessThanOrEqual(1);

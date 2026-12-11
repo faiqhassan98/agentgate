@@ -7,6 +7,12 @@ import { connectFromPool } from '../db/pool';
 import { Event, RepositoryEvent, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
 import type { Clock } from '../clock';
 
+/** Config consumed by the repository layer. GatewayConfig satisfies this structurally. */
+export interface RepoConfig {
+  auditHmacKeys: KeyRing<string>;
+  retentionDays: number;
+}
+
 interface Row {
   id: string; tool_name: string; actor_id: string; payload_hash: string;
   current_state: State; ttl_expires_at: Date | null; approved_by: string | null;
@@ -49,7 +55,7 @@ export type ApplyResult =
  * than appended immediately, keeping the chain-head lock window short.
  */
 export async function applyEventTx(
-  client: PoolClient, runId: string, ev: RepositoryEvent, auditKey: KeyRing<string>,
+  client: PoolClient, runId: string, ev: RepositoryEvent, repoConfig: RepoConfig,
   extraMetadata?: Record<string, unknown>,
   txAudit?: TxAudit,
   clock?: Clock,
@@ -69,29 +75,45 @@ export async function applyEventTx(
 
   // NULL out the encrypted payload once it can no longer be needed: terminal states and
   // 'blocked' (never executed). Keep it for 'approved' (executor needs it) and 'executing'.
-  const erasePayload = ['executed', 'failed', 'rejected', 'expired', 'blocked'].includes(res.next.state);
+  const erasePayload = ['executed', 'failed', 'rejected', 'expired', 'blocked', 'outcome_unknown'].includes(res.next.state);
+  const isTerminal = TERMINAL_STATES.has(res.next.state);
+
+  const params: unknown[] = [res.next.state, res.next.approvedBy, runId, run.current_state];
+  let retentionSql = '';
+  if (isTerminal) {
+    params.push(repoConfig.retentionDays);
+    retentionSql = `, retention_delete_at = clock_timestamp() + make_interval(days => $${params.length}::integer)`;
+  }
+
   const upd = await client.query(
     `UPDATE action_runs
-        SET current_state = $1, approved_by = $2, updated_at = NOW()
+        SET current_state = $1, approved_by = $2, updated_at = clock_timestamp()
             ${erasePayload ? ', payload_encrypted = NULL' : ''}
+            ${retentionSql}
       WHERE id = $3 AND current_state = $4 RETURNING id`,
-    [res.next.state, res.next.approvedBy, runId, run.current_state]);
+    params);
   if (upd.rowCount !== 1) return { ok: false, reason: ReasonCode.STATE_CONFLICT };
 
   if (run.current_state === 'pending_approval') {
     await client.query('DELETE FROM pending_approval WHERE action_run_id = $1', [runId]);
   }
 
+  // Inject {late: true} when the run was in outcome_unknown before this event.
+  const isLate = run.current_state === 'outcome_unknown';
   const auditInput = {
     actionRunId: runId, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
     toolName: run.tool_name, payloadHash: run.payload_hash,
     // Built-in fields (from/to/reason) are placed LAST so extraMetadata cannot overwrite them.
-    metadata: { ...extraMetadata, from: run.current_state, to: res.next.state, reason: res.reason ?? null },
+    metadata: {
+      ...(isLate ? { late: true } : {}),
+      ...extraMetadata,
+      from: run.current_state, to: res.next.state, reason: res.reason ?? null,
+    },
   };
   if (txAudit) {
     txAudit.collect(auditInput);
   } else {
-    await appendAuditEvent(client, auditInput, auditKey, clock);
+    await appendAuditEvent(client, auditInput, repoConfig.auditHmacKeys, clock);
   }
 
   return { ok: true, state: res.next.state, reason: res.reason };
@@ -102,13 +124,13 @@ export async function applyEventTx(
  * commits on success or rolls back on failure / error.
  */
 export async function applyEvent(
-  pool: Pool, runId: string, ev: RepositoryEvent, auditKey: KeyRing<string>,
+  pool: Pool, runId: string, ev: RepositoryEvent, repoConfig: RepoConfig,
   clock?: Clock,
 ): Promise<ApplyResult> {
   const client = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
-    const result = await applyEventTx(client, runId, ev, auditKey, undefined, undefined, clock);
+    const result = await applyEventTx(client, runId, ev, repoConfig, undefined, undefined, clock);
     if (result.ok) {
       await client.query('COMMIT');
     } else {

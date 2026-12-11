@@ -134,11 +134,14 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
     }
   }
 
+  // Cannot approve a run whose outcome is unknown — requires operator resolution.
+  if (run.current_state === 'outcome_unknown') return { kind: 'outcome_unknown' };
+
   // CATALOG_CHANGED: fail closed if the tool catalog has been updated since this run was proposed.
   const runCatalogVersion = run.catalog_version ?? null;
   const activeCatalogVersion = config.catalogVersion ?? null;
   if (runCatalogVersion !== activeCatalogVersion) {
-    const catResult = await applyEvent(pool, run.id, { type: 'catalog_mismatch' }, config.auditHmacKeys, clock);
+    const catResult = await applyEvent(pool, run.id, { type: 'catalog_mismatch' }, config, clock);
     if (!catResult.ok) return { kind: 'conflict', reason: catResult.reason };
     return { kind: 'catalog_changed' };
   }
@@ -148,7 +151,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
     approverId: input.approverId,
     payloadHash: input.bindingHash,
     // no `now` — repository injects clock_timestamp() from the DB row lock query
-  }, config.auditHmacKeys, clock);
+  }, config, clock);
 
   if (!result.ok) {
     if (result.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return { kind: 'self_approval_forbidden' };
@@ -170,7 +173,7 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
   const result = await applyEvent(pool, run.id, {
     type: 'reject',
     approverId: input.approverId,
-  }, config.auditHmacKeys);
+  }, config);
 
   if (!result.ok) return { kind: 'conflict', reason: result.reason };
   return { kind: 'rejected' };

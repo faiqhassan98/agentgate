@@ -11,6 +11,7 @@ import { JsonbUnsafeError } from '../src/audit/jsonbSafe';
 import * as fc from 'fast-check';
 
 const KEY = makeKeyRing('integration-key');
+const REPO_CONFIG = { auditHmacKeys: KEY, retentionDays: 30 };
 const url = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/agentgate_test';
 const admin = new Pool({ connectionString: url });
 const gw = new Pool({ connectionString: url, options: '-c role=gateway_role' });
@@ -154,8 +155,8 @@ test.each([
 test('concurrent approve + reject: exactly one wins, queue row removed', async () => {
   const id = await newPendingRun();
   const results = await Promise.all([
-    applyEvent(gw, id, { type: 'approve', approverId: 'human-1', payloadHash: 'a'.repeat(64) }, KEY),
-    applyEvent(gw, id, { type: 'reject', approverId: 'human-2' }, KEY),
+    applyEvent(gw, id, { type: 'approve', approverId: 'human-1', payloadHash: 'a'.repeat(64) }, REPO_CONFIG),
+    applyEvent(gw, id, { type: 'reject', approverId: 'human-2' }, REPO_CONFIG),
   ]);
   expect(results.filter(r => r.ok)).toHaveLength(1);
   expect(results.find(r => !r.ok)).toMatchObject({ reason: expect.stringMatching(/STATE_CONFLICT|INVALID_TRANSITION/) });
@@ -165,7 +166,7 @@ test('concurrent approve + reject: exactly one wins, queue row removed', async (
 
 test('self-approval is refused by the machine and by the DB constraint', async () => {
   const id = await newPendingRun('agent-1');
-  expect(await applyEvent(gw, id, { type: 'approve', approverId: 'agent-1', payloadHash: 'a'.repeat(64) }, KEY))
+  expect(await applyEvent(gw, id, { type: 'approve', approverId: 'agent-1', payloadHash: 'a'.repeat(64) }, REPO_CONFIG))
     .toEqual({ ok: false, reason: ReasonCode.SELF_APPROVAL_FORBIDDEN });
   await expect(admin.query(`UPDATE action_runs SET approved_by = actor_id WHERE id = $1`, [id])).rejects.toThrow(/no_self_approval/);
 });

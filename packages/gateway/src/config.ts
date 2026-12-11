@@ -53,6 +53,14 @@ export interface GatewayConfig {
   rateBucketCapacity: number;
   /** Token bucket refill rate in tokens/sec per actor (RATE_REFILL_PER_SEC, default 10). */
   rateBucketRefillPerSec: number;
+  /** Expiry sweeper poll interval in ms (EXPIRY_SWEEP_INTERVAL_MS, default 5000, min 1000). */
+  sweeperIntervalMs: number;
+  /** Expiry sweeper batch size (EXPIRY_SWEEP_BATCH_SIZE, default 100, range 1..1000). */
+  sweeperBatchSize: number;
+  /** Seconds before an executing run is marked outcome_unknown (EXECUTING_STALE_SECONDS, default 300, min 30). */
+  executingStaleSeconds: number;
+  /** Days to retain terminal runs before purge (RETENTION_DAYS, default 30, min 1). */
+  retentionDays: number;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -179,12 +187,37 @@ export function loadConfig(): GatewayConfig {
     throw new Error('RATE_REFILL_PER_SEC must be a positive number');
   }
 
+  const sweepIntervalRaw = get('EXPIRY_SWEEP_INTERVAL_MS');
+  const sweeperIntervalMs = sweepIntervalRaw ? Number(sweepIntervalRaw) : 5000;
+  if (!Number.isInteger(sweeperIntervalMs) || sweeperIntervalMs < 1000) {
+    throw new Error('EXPIRY_SWEEP_INTERVAL_MS must be an integer >= 1000');
+  }
+
+  const sweepBatchRaw = get('EXPIRY_SWEEP_BATCH_SIZE');
+  const sweeperBatchSize = sweepBatchRaw ? Number(sweepBatchRaw) : 100;
+  if (!Number.isInteger(sweeperBatchSize) || sweeperBatchSize < 1 || sweeperBatchSize > 1000) {
+    throw new Error('EXPIRY_SWEEP_BATCH_SIZE must be an integer in [1, 1000]');
+  }
+
+  const staleSecsRaw = get('EXECUTING_STALE_SECONDS');
+  const executingStaleSeconds = staleSecsRaw ? Number(staleSecsRaw) : 300;
+  if (!Number.isInteger(executingStaleSeconds) || executingStaleSeconds < 30) {
+    throw new Error('EXECUTING_STALE_SECONDS must be an integer >= 30');
+  }
+
+  const retentionRaw = get('RETENTION_DAYS');
+  const retentionDays = retentionRaw ? Number(retentionRaw) : 30;
+  if (!Number.isInteger(retentionDays) || retentionDays < 1) {
+    throw new Error('RETENTION_DAYS must be an integer >= 1');
+  }
+
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
     auditHmacKeys, payloadKeys,
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
     dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
+    sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
   };
 }
 

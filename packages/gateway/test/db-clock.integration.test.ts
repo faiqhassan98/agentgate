@@ -85,6 +85,10 @@ const svcConfig: GatewayConfig = {
   maxInFlightPerActor: 10,
   rateBucketCapacity: 20,
   rateBucketRefillPerSec: 10,
+  sweeperIntervalMs: 5000,
+  sweeperBatchSize: 100,
+  executingStaleSeconds: 300,
+  retentionDays: 30,
 };
 
 const svcPolicy = createPolicyEngine(svcConfig, svcCatalog);

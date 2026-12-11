@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { loadConfig } from './config';
 import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
+import { createSweeper } from './sweeper';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -63,6 +64,9 @@ export async function main(): Promise<void> {
     return;
   }
 
+  const sweeper = createSweeper(pool, config);
+  sweeper.start();
+
   const app = createApp(config, pool, catalog.catalog);
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? '127.0.0.1';
@@ -84,6 +88,7 @@ export async function main(): Promise<void> {
     // Stop accepting new connections; idle keep-alive connections close immediately.
     server.closeIdleConnections();
     server.close(async () => {
+      try { await sweeper.stop(); } catch { /* ignore */ }
       try { await pool.end(); } catch { /* ignore */ }
       process.exit(0);
     });

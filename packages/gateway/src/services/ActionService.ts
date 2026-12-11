@@ -134,7 +134,7 @@ async function propose(
     }, client);
 
     const result = await applyEventTx(
-      client, run.id, policyOutput.event, config.auditHmacKeys,
+      client, run.id, policyOutput.event, config,
       { policy: policyOutput.verdicts },
       txAudit,
     );

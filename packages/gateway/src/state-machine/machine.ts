@@ -9,10 +9,11 @@ export type State =
   | 'failed'
   | 'blocked'
   | 'rejected'
-  | 'expired';
+  | 'expired'
+  | 'outcome_unknown';
 
 export const TERMINAL_STATES: ReadonlySet<State> = new Set([
-  'executed', 'failed', 'blocked', 'rejected', 'expired',
+  'executed', 'failed', 'blocked', 'rejected', 'expired', 'outcome_unknown',
 ]);
 
 export type Event =
@@ -25,7 +26,8 @@ export type Event =
   | { type: 'start_execution'; payloadHash: string }
   | { type: 'execution_succeeded' }
   | { type: 'execution_failed'; error: string }
-  | { type: 'catalog_mismatch' };
+  | { type: 'catalog_mismatch' }
+  | { type: 'mark_stale' };
 
 /**
  * Repository-layer input variant: approve and expire omit `now` because the
@@ -43,7 +45,8 @@ export type RepositoryEvent =
   | { type: 'start_execution'; payloadHash: string }
   | { type: 'execution_succeeded' }
   | { type: 'execution_failed'; error: string }
-  | { type: 'catalog_mismatch' };
+  | { type: 'catalog_mismatch' }
+  | { type: 'mark_stale' };
 
 /** The facts about a run that transitions are allowed to depend on. */
 export interface RunSnapshot {
@@ -61,7 +64,7 @@ export type TransitionResult =
 
 export type AuditEventType =
   | 'proposed' | 'executing' | 'escalated' | 'blocked' | 'approved' | 'rejected'
-  | 'expired' | 'executed' | 'failed';
+  | 'expired' | 'executed' | 'failed' | 'outcome_unknown';
 
 const fail = (reason: ReasonCode): TransitionResult => ({ ok: false, reason });
 
@@ -70,9 +73,17 @@ const fail = (reason: ReasonCode): TransitionResult => ({ ok: false, reason });
  * compare-and-set on `current_state`, so concurrent callers cannot both win.
  */
 export function transition(run: RunSnapshot, ev: Event): TransitionResult {
-  if (TERMINAL_STATES.has(run.state)) return fail(ReasonCode.INVALID_TRANSITION);
   const to = (state: State, auditEvent: AuditEventType, patch: Partial<RunSnapshot> = {}, reason?: ReasonCode): TransitionResult =>
     ({ ok: true, next: { ...run, ...patch, state }, auditEvent, reason });
+
+  // outcome_unknown accepts late execution results before the terminal guard.
+  if (run.state === 'outcome_unknown') {
+    if (ev.type === 'execution_succeeded') return to('executed', 'executed');
+    if (ev.type === 'execution_failed') return to('failed', 'failed', {}, ReasonCode.EXECUTION_FAILED);
+    return fail(ReasonCode.INVALID_TRANSITION);
+  }
+
+  if (TERMINAL_STATES.has(run.state)) return fail(ReasonCode.INVALID_TRANSITION);
 
   switch (run.state) {
     case 'proposed':
@@ -108,6 +119,7 @@ export function transition(run: RunSnapshot, ev: Event): TransitionResult {
     case 'executing':
       if (ev.type === 'execution_succeeded') return to('executed', 'executed');
       if (ev.type === 'execution_failed') return to('failed', 'failed', {}, ReasonCode.EXECUTION_FAILED);
+      if (ev.type === 'mark_stale') return to('outcome_unknown', 'outcome_unknown');
       break;
   }
   return fail(ReasonCode.INVALID_TRANSITION);

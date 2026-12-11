@@ -59,7 +59,8 @@ export type ApproveResult =
   | { kind: 'conflict'; reason: ReasonCode }
   | { kind: 'not_found' }
   | { kind: 'integrity_failed' }
-  | { kind: 'catalog_changed' };
+  | { kind: 'catalog_changed' }
+  | { kind: 'outcome_unknown' };
 
 export interface RejectInput {
   approverId: string;
