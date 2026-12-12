@@ -94,6 +94,7 @@ const svcConfig: GatewayConfig = {
   authFailBurst: 10,
   authFailPerMin: 30,
   hsts: false,
+  redactionHmacKey: 'dbc-redaction-key-that-is-32ch!!',
 };
 
 const svcPolicy = createPolicyEngine(svcConfig, svcCatalog);

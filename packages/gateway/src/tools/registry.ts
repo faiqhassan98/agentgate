@@ -22,6 +22,13 @@ export interface ToolDef {
   resourceAllowlist?: string[];
   /** Whether PII fields are expected/permitted in this tool's payload. Default false. */
   piiAllowed?: boolean;
+  /**
+   * Top-level field names that may appear plaintext in payload_redacted.
+   * Fields in resourceField and resourceKey placeholders are also auto-plain.
+   * Plain string values still go through the PII detector and are tokenized on a hit.
+   * Everything else (strings, numbers, booleans on unlisted fields) is tokenized.
+   */
+  auditPlainFields?: string[];
 }
 
 interface CompiledEntry {

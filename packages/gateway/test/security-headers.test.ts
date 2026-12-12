@@ -23,6 +23,7 @@ const BASE_ENV: Record<string, string> = {
   PAYLOAD_KEYS:              `k1:${'a'.repeat(64)}`,
   PAYLOAD_ACTIVE_KEY_ID:     'k1',
   DATABASE_URL:              'postgres://localhost/test',
+  REDACTION_HMAC_KEY:        'sec-redaction-key-that-is-32chars!!',
 };
 
 function makeConfig(overrides: Record<string, string> = {}): GatewayConfig {

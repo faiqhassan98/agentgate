@@ -14,12 +14,13 @@ const stubPool = {} as Pool;
 // ---------------------------------------------------------------------------
 // Test config (tokens exactly 32 chars, 64-hex encryption key)
 // ---------------------------------------------------------------------------
-const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';     // 33 chars — fine
-const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';     // 32 chars
-const AGENT_ID       = 'agent-001';
-const APPROVER_ID    = 'approver-001';
-const ENC_KEY_HEX    = 'a'.repeat(64);
-const AUDIT_KEY      = 'test-audit-key-that-is-32-chars!!'; // exactly 32
+const AGENT_TOKEN      = 'agent-token-that-is-32-chars-min';     // 33 chars — fine
+const APPROVER_TOKEN   = 'approver-token-that-is-32chars!!';     // 32 chars
+const AGENT_ID         = 'agent-001';
+const APPROVER_ID      = 'approver-001';
+const ENC_KEY_HEX      = 'a'.repeat(64);
+const AUDIT_KEY        = 'test-audit-key-that-is-32-chars!!'; // exactly 32
+const REDACTION_KEY    = 'test-redaction-key-is-32-chars!!'; // exactly 32, different from AUDIT_KEY
 
 function makeConfig(overrides: Partial<Record<string,string>> = {}): GatewayConfig {
   const env: Record<string,string> = {
@@ -27,6 +28,7 @@ function makeConfig(overrides: Partial<Record<string,string>> = {}): GatewayConf
     AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
     PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
     DATABASE_URL: 'postgres://localhost/test',
+    REDACTION_HMAC_KEY: REDACTION_KEY,
     ...overrides,
   };
   const saved: Record<string,string|undefined> = {};
@@ -59,6 +61,7 @@ describe('loadConfig', () => {
     AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
     PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
     DATABASE_URL: 'postgres://localhost/test',
+    REDACTION_HMAC_KEY: REDACTION_KEY,
   };
 
   function withFull(overrides: Record<string,string|undefined>, fn: () => void) {
@@ -351,6 +354,7 @@ describe('loadConfig: auth rate limit and trust proxy vars', () => {
     AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
     PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
     DATABASE_URL: 'postgres://localhost/test',
+    REDACTION_HMAC_KEY: REDACTION_KEY,
   };
   function withFull(overrides: Record<string,string|undefined>, fn: () => void) {
     withEnv({ ...full, ...overrides }, fn);
@@ -404,6 +408,47 @@ describe('loadConfig: auth rate limit and trust proxy vars', () => {
   it('TTL_DEFAULT_SECONDS: 1 is valid', () => {
     withFull({ TTL_DEFAULT_SECONDS: '1' }, () => {
       expect(loadConfig().defaultTtlSeconds).toBe(1);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// loadConfig: REDACTION_HMAC_KEY validation
+// ---------------------------------------------------------------------------
+describe('loadConfig: REDACTION_HMAC_KEY', () => {
+  const full: Record<string,string> = {
+    AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN,
+    AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+    PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
+    DATABASE_URL: 'postgres://localhost/test',
+    REDACTION_HMAC_KEY: REDACTION_KEY,
+  };
+  function withFull(overrides: Record<string,string|undefined>, fn: () => void) {
+    withEnv({ ...full, ...overrides }, fn);
+  }
+
+  it('throws when REDACTION_HMAC_KEY is missing', () => {
+    withFull({ REDACTION_HMAC_KEY: undefined }, () => {
+      expect(() => loadConfig()).toThrow(/REDACTION_HMAC_KEY/);
+    });
+  });
+
+  it('throws when REDACTION_HMAC_KEY is under 32 chars', () => {
+    withFull({ REDACTION_HMAC_KEY: 'too-short' }, () => {
+      expect(() => loadConfig()).toThrow(/REDACTION_HMAC_KEY must be at least 32/);
+    });
+  });
+
+  it('throws when REDACTION_HMAC_KEY matches an audit HMAC key', () => {
+    withFull({ REDACTION_HMAC_KEY: AUDIT_KEY }, () => {
+      expect(() => loadConfig()).toThrow(/REDACTION_HMAC_KEY must differ/);
+    });
+  });
+
+  it('accepts a valid distinct key and exposes it on the config', () => {
+    withFull({}, () => {
+      const cfg = loadConfig();
+      expect(cfg.redactionHmacKey).toBe(REDACTION_KEY);
     });
   });
 });

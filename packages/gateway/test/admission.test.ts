@@ -222,6 +222,7 @@ describe('loadConfig — admission-control boot validation', () => {
     AUDIT_HMAC_KEYS: 'k1:test-audit-key-that-is-32-chars!!', AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
     PAYLOAD_KEYS: `k1:${'a'.repeat(64)}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
     DATABASE_URL: 'postgres://localhost/test',
+    REDACTION_HMAC_KEY: 'adm-redaction-key-that-is-32chars!!',
   };
 
   function withEnv(overrides: Record<string, string | undefined>, fn: () => void) {

@@ -14,6 +14,7 @@ process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
 process.env.PAYLOAD_KEYS           = `k1:${'a'.repeat(64)}`;
 process.env.PAYLOAD_ACTIVE_KEY_ID  = 'k1';
 process.env.DATABASE_URL           = 'postgres://localhost/em_test_unused';
+process.env.REDACTION_HMAC_KEY     = 'em-redaction-key-that-is-32chars!!';
 
 import request from 'supertest';
 import type { Pool } from 'pg';

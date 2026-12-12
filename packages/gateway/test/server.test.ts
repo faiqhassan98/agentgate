@@ -17,6 +17,7 @@ process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
 process.env.PAYLOAD_KEYS            = `k1:${'a'.repeat(64)}`;
 process.env.PAYLOAD_ACTIVE_KEY_ID   = 'k1';
 process.env.DATABASE_URL           = 'postgres://localhost/test';
+process.env.REDACTION_HMAC_KEY     = 'test-redaction-key-is-32-chars!!';
 
 // Mock pg so no real Postgres connection is ever attempted.
 // jest.mock is hoisted before imports, so the Pool constructor below is replaced

@@ -69,6 +69,12 @@ export interface GatewayConfig {
   authFailPerMin: number;
   /** Send Strict-Transport-Security header (HSTS=on, default false). */
   hsts: boolean;
+  /**
+   * HMAC-SHA256 key for payload_redacted tokenization (REDACTION_HMAC_KEY, >= 32 chars).
+   * Must differ from every AUDIT_HMAC_KEYS value. Rotating this key changes all tokens
+   * — existing audit rows will not correlate with new ones after a rotation.
+   */
+  redactionHmacKey: string;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -239,6 +245,15 @@ export function loadConfig(): GatewayConfig {
 
   const hsts = get('HSTS').toLowerCase() === 'on';
 
+  const redactionHmacKey = get('REDACTION_HMAC_KEY');
+  if (!redactionHmacKey) throw new Error('Missing required env vars: REDACTION_HMAC_KEY');
+  if (redactionHmacKey.length < 32) throw new Error('REDACTION_HMAC_KEY must be at least 32 characters');
+  for (const [id, v] of auditHmacKeys.keys) {
+    if (v === redactionHmacKey) {
+      throw new Error(`REDACTION_HMAC_KEY must differ from AUDIT_HMAC_KEYS entry '${id}'`);
+    }
+  }
+
   return {
     agentId, agentTokenHash: hashToken(agentToken),
     approverId, approverTokenHash: hashToken(approverToken),
@@ -246,7 +261,7 @@ export function loadConfig(): GatewayConfig {
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
     dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
     sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
-    trustProxyHops, authFailBurst, authFailPerMin, hsts,
+    trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
   };
 }
 

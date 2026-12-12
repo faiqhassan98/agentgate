@@ -13,6 +13,7 @@ interface CatalogEntry {
   resourceKey?: string;
   resourceAllowlist?: string[];
   piiAllowed?: boolean;
+  auditPlainFields?: string[];
 }
 
 interface CatalogFile {
@@ -59,8 +60,24 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
       resourceKey: entry.resourceKey,
       resourceAllowlist: entry.resourceAllowlist,
       piiAllowed: entry.piiAllowed,
+      auditPlainFields: entry.auditPlainFields,
     };
     catalog.register(entry.name, def);
+  }
+
+  // Boot guard: auditPlainFields must reference existing top-level schema property names.
+  for (const entry of parsed.tools) {
+    if (!entry.auditPlainFields || entry.auditPlainFields.length === 0) continue;
+    const schemaProps = entry.schema.properties;
+    if (!schemaProps || typeof schemaProps !== 'object' || Array.isArray(schemaProps)) continue;
+    const propKeys = Object.keys(schemaProps as Record<string, unknown>);
+    for (const fieldName of entry.auditPlainFields) {
+      if (!propKeys.includes(fieldName)) {
+        throw new Error(
+          `loadCatalog: tool '${entry.name}' auditPlainFields '${fieldName}' is not in schema.properties`,
+        );
+      }
+    }
   }
 
   // Boot guard: every write or destructive tool must declare BOTH a resourceAllowlist

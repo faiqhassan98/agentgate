@@ -113,6 +113,16 @@ is created (extend `AuditEventType`).
   `CATALOG_CHANGED` (pending_approval → failed, ciphertext erased, audited).
 - Approver detail view shows the real (decrypted) payload to authenticated approvers only;
   audit log stores only redacted values.
+- **Redaction rule** (applied before writing `payload_redacted` to `audit_events`):
+  Fields listed in `ToolDef.auditPlainFields` or resolved from `resourceKey`/`resourceField`
+  placeholders are "plain" and kept as-is — except string values that match a PII pattern
+  (email, phone, SSN) are always tokenized regardless of the plain-field designation.
+  All other fields (strings, numbers, booleans) are replaced with
+  `"hmac:<first 16 hex of HMAC-SHA256(REDACTION_HMAC_KEY, JSON.stringify(value))>"`.
+  Object keys not present in `schema.properties` are themselves tokenized (attacker-chosen
+  keys from invalid payloads must not appear in audit logs). Unknown tools → everything
+  tokenized. Max nesting depth 20. Rotating `REDACTION_HMAC_KEY` changes all tokens — old
+  and new audit rows will not correlate after a rotation.
 
 ## 8. Circuit breaker
 
@@ -151,7 +161,7 @@ canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property an
 - [x] Idempotency rules (§5): per-actor unique constraint, ON CONFLICT DO NOTHING, mismatch audit event
 - [x] Encrypted payload storage (AES-256-GCM + AAD, key from env) + rehash helper; tool registry (tool_name → actionClass, riskTier)
 - [ ] Policy engine with all 8 rules (§6) + rate cap atomic upsert + escalation cap + grind cap
-- [ ] Recursive HMAC redaction (§2.10)
+- [x] Recursive HMAC redaction (§2.10)
 - [ ] TTL expiry job (applies `expire` via `applyEvent`; also purges `rate_cap` rows older than 1 hour)
 - [ ] Chain-head export (write head hash to an external file/artifact periodically)
 - [ ] `verify-chain` CLI command — must load all rows from `audit_events`, compute the chain head via `verifyChain`, then compare it against both the live `audit_chain_head.event_hash` row AND the exported head file; a mismatch in either is a verification failure

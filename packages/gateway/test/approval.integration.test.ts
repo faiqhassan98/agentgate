@@ -99,6 +99,7 @@ beforeAll(async () => {
   process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
   process.env.PAYLOAD_KEYS = `k1:${ENC_KEY_HEX}`;
   process.env.PAYLOAD_ACTIVE_KEY_ID = 'k1';
+  process.env.REDACTION_HMAC_KEY = 'approval-redaction-key-32-chars!';
 
   config = loadConfig();
   pool   = new Pool({ connectionString: DB_URL });

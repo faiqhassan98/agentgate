@@ -51,6 +51,7 @@ beforeAll(async () => {
   process.env.AUDIT_HMAC_ACTIVE_KEY_ID = 'k1';
   process.env.PAYLOAD_KEYS = `k1:${ENC_KEY_HEX}`;
   process.env.PAYLOAD_ACTIVE_KEY_ID = 'k1';
+  process.env.REDACTION_HMAC_KEY = 'sweeper-redaction-key-32-chars!!';
 
   admin          = new Pool({ connectionString: DB_URL });
   gw             = new Pool({ connectionString: DB_URL, options: '-c role=gateway_role' });

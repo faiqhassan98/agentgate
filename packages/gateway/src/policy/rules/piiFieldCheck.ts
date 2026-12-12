@@ -40,7 +40,7 @@ const PHONE_RE = /(?:\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/;
 // SSN: fully anchored with \b, no ambiguous quantifiers.
 const SSN_RE   = /\b\d{3}-\d{2}-\d{4}\b/;
 
-function hasPiiPattern(value: string): boolean {
+export function hasPiiPattern(value: string): boolean {
   // Gate email regex on '@' presence to avoid scanning long strings without it.
   if (value.includes('@') && EMAIL_RE.test(value)) return true;
   return PHONE_RE.test(value) || SSN_RE.test(value);

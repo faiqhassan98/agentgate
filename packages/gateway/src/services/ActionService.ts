@@ -5,6 +5,7 @@ import { connectFromPool } from '../db/pool';
 import { canonicalize, bindingHash } from '../audit/canonical';
 import { encryptPayload, makeAad } from '../crypto/payload';
 import { appendAuditEvent } from '../audit/writer';
+import { redactPayload } from '../audit/redact';
 import { TxAudit } from '../audit/TxAudit';
 import { applyEventTx } from '../state-machine/repository';
 import type { ToolCatalog } from '../tools/registry';
@@ -111,7 +112,7 @@ async function propose(
       actorId,
       toolName,
       payloadHash: hash,
-      payloadRedacted: null,
+      payloadRedacted: redactPayload(payload, toolDef, config.redactionHmacKey),
       metadata: {
         idempotency_key: idempotencyKey,
         action_class: toolDef.actionClass,
