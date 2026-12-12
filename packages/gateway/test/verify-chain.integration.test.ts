@@ -675,6 +675,133 @@ describe('runVerify integration', () => {
 });
 
 // ---------------------------------------------------------------------------
+// empty-chain / genesis head file
+// ---------------------------------------------------------------------------
+
+describe('genesis head (seq_no 0)', () => {
+  beforeEach(() => resetAndMigrate(pool));
+
+  it('empty DB, export head at seq_no 0, verify --head → exitCode 0', async () => {
+    // DB is fresh with no audit events (resetAndMigrate in beforeEach).
+    const outFile = tmpFile();
+    try {
+      await runExport({ databaseUrl: DB_URL, auditHmacKeys: keyRing, outPath: outFile });
+      const exported = JSON.parse(readFileSync(outFile, 'utf8')) as { seq_no: number };
+      expect(exported.seq_no).toBe(0);
+
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: outFile });
+      expect(result.exitCode).toBe(0);
+      const out = JSON.parse(result.output) as { ok: boolean; count: number };
+      expect(out.ok).toBe(true);
+      expect(out.count).toBe(0);
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+
+  it('export at genesis (seq_no 0), append events, verify --head → exitCode 0', async () => {
+    const outFile = tmpFile();
+    try {
+      await runExport({ databaseUrl: DB_URL, auditHmacKeys: keyRing, outPath: outFile });
+      const exported = JSON.parse(readFileSync(outFile, 'utf8')) as { seq_no: number };
+      expect(exported.seq_no).toBe(0);
+
+      const runId = await seedRun();
+      for (let i = 0; i < 2; i++) await appendOne(runId, 'proposed');
+
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: outFile });
+      expect(result.exitCode).toBe(0);
+      const out = JSON.parse(result.output) as { ok: boolean; count: number };
+      expect(out.ok).toBe(true);
+      expect(out.count).toBe(2);
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+
+  it('head file with seq_no 0 but non-genesis event_hash (valid signature) → exitCode 1', async () => {
+    const badEventHash = 'a'.repeat(64);
+    const exportedAt = new Date().toISOString();
+    const canon = canonicalize({
+      event_hash: badEventHash,
+      exported_at: exportedAt,
+      hmac_key_id: '',
+      seq_no: 0,
+      signature_key_id: 'k1',
+    });
+    const sig = hmacHex(AUDIT_KEY, canon);
+    const badHead = {
+      seq_no: 0,
+      event_hash: badEventHash,
+      hmac_key_id: '',
+      signature_key_id: 'k1',
+      exported_at: exportedAt,
+      signature: sig,
+    };
+    const badFile = tmpFile();
+    try {
+      writeFileSync(badFile, JSON.stringify(badHead));
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: badFile });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain('GENESIS_HASH');
+    } finally {
+      if (existsSync(badFile)) unlinkSync(badFile);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// chain was replaced
+// ---------------------------------------------------------------------------
+
+describe('chain was replaced', () => {
+  beforeEach(() => resetAndMigrate(pool));
+
+  it('internally valid replacement chain differs from exported head → exitCode 1', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    const outFile = tmpFile();
+    try {
+      await runExport({ databaseUrl: DB_URL, auditHmacKeys: keyRing, outPath: outFile });
+      const exported = JSON.parse(readFileSync(outFile, 'utf8')) as { seq_no: number };
+      expect(exported.seq_no).toBe(3);
+
+      // Wipe the chain via adminSeed (bypasses the immutability trigger).
+      await adminSeed(pool, 'DELETE FROM audit_events');
+      await pool.query(`UPDATE audit_chain_head SET seq_no = 0, event_hash = '${'0'.repeat(64)}' WHERE id = 1`);
+
+      // Build a new valid chain of the same length with different content.
+      const newRunId = await seedRun('close_issue');
+      const client = await pool.connect();
+      try {
+        for (let i = 0; i < 3; i++) {
+          await client.query('BEGIN');
+          await appendAuditEvent(client, {
+            actionRunId: newRunId,
+            eventType: 'proposed',
+            actorId: 'replacement-actor',
+            toolName: 'close_issue',
+            payloadHash: 'b'.repeat(64),
+          }, keyRing);
+          await client.query('COMMIT');
+        }
+      } finally {
+        client.release();
+      }
+
+      // The new chain is internally valid (HMACs pass, no gaps) but the event_hash
+      // at seq_no 3 differs from the exported head.
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: outFile });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain('event_hash');
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // export-head integration (runExport)
 // ---------------------------------------------------------------------------
 

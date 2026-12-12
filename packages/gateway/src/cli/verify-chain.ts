@@ -12,7 +12,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { Pool } from 'pg';
-import { createChainVerifier } from '../audit/chain';
+import { createChainVerifier, GENESIS_HASH } from '../audit/chain';
 import type { ChainedEvent } from '../audit/chain';
 import { reconcileRunsWithChain } from '../audit/reconcile';
 import type { ChainHeadExport } from '../audit/export';
@@ -133,7 +133,17 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
     if (hmacHex(sigKey, canonical) !== parsed.signature) {
       return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'head file: signature verification failed (tampered)' }) };
     }
-    exportedHead = parsed;
+    if (parsed.seq_no === 0) {
+      // Genesis head: no events existed at export time.
+      // The only valid event_hash for a genesis head is GENESIS_HASH.
+      if (parsed.event_hash !== GENESIS_HASH) {
+        return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'head file seq_no is 0 but event_hash is not GENESIS_HASH' }) };
+      }
+      // Genesis head is valid — the chain may have grown since export. Skip the event lookup.
+      // exportedHead stays null so the event-lookup block below is skipped entirely.
+    } else {
+      exportedHead = parsed;
+    }
   }
 
   const pool = new Pool({ connectionString: databaseUrl, max: 1 });
