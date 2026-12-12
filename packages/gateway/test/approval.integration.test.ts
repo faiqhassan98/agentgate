@@ -214,6 +214,80 @@ describe('GET /approval/:id/detail', () => {
     const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
     expect(res.status).toBe(404);
   });
+
+  it('returns 503 and NO payload when detail_viewed audit write fails', async () => {
+    const { correlationId } = await seedPendingRun({});
+
+    // Save chain head, then delete it to force batchFlush to throw.
+    const { rows: headRows } = await pool.query<{ seq_no: string; event_hash: string }>(
+      'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1',
+    );
+    const savedHead = headRows[0]!;
+    await pool.query('DELETE FROM audit_chain_head WHERE id = 1');
+
+    try {
+      const res = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+      expect(res.status).toBe(503);
+      expect(res.body.payload).toBeUndefined();
+
+      // No detail_viewed audit row must exist for this run.
+      const { rows: auditRows } = await pool.query(
+        `SELECT 1 FROM audit_events ae
+         JOIN action_runs ar ON ar.id = ae.action_run_id
+         WHERE ae.event_type = 'detail_viewed' AND ar.correlation_id = $1`,
+        [correlationId],
+      );
+      expect(auditRows).toHaveLength(0);
+    } finally {
+      // Restore chain head.
+      await pool.query(
+        `INSERT INTO audit_chain_head (id, seq_no, event_hash) VALUES (1, $1, $2)
+         ON CONFLICT (id) DO UPDATE SET seq_no = $1, event_hash = $2`,
+        [savedHead.seq_no, savedHead.event_hash],
+      );
+    }
+  });
+
+  it('flood window: second read within 60s writes no additional event', async () => {
+    const { correlationId, id } = await seedPendingRun({});
+
+    const res1 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect(res1.status).toBe(200);
+
+    const res2 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect(res2.status).toBe(200);
+
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events WHERE action_run_id = $1 AND event_type = 'detail_viewed'`,
+      [id],
+    );
+    expect(Number(rows[0]!.cnt)).toBe(1);
+  });
+
+  it('flood window: read after 60s window writes another event', async () => {
+    const { correlationId, id } = await seedPendingRun({});
+
+    const res1 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect(res1.status).toBe(200);
+
+    // Backdate the existing detail_viewed event to beyond the 60s flood window.
+    // audit_events has an immutability trigger; bypass via adminSeed (superuser + replication role).
+    await seed(
+      `UPDATE audit_events
+       SET created_at = clock_timestamp() - INTERVAL '61 seconds'
+       WHERE action_run_id = $1 AND event_type = 'detail_viewed'`,
+      [id],
+    );
+
+    const res2 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect(res2.status).toBe(200);
+
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events WHERE action_run_id = $1 AND event_type = 'detail_viewed'`,
+      [id],
+    );
+    expect(Number(rows[0]!.cnt)).toBe(2);
+  });
 });
 
 // ---------------------------------------------------------------------------

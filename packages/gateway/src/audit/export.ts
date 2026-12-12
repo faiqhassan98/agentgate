@@ -1,4 +1,4 @@
-import { openSync, writeSync, closeSync, renameSync, chmodSync } from 'node:fs';
+import { openSync, writeSync, closeSync, renameSync, fsyncSync, unlinkSync } from 'node:fs';
 import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
 import { canonicalize, hmacHex } from './canonical';
@@ -18,8 +18,10 @@ export interface ChainHeadExport {
  * audit key, writes the result atomically to `outputPath` with mode 0600, and returns
  * the signed export object.
  *
- * The temp file is opened with mode 0600 before data is written, then renamed into place
- * so the final path is never world-readable even transiently.
+ * The temp file is opened with mode 0600 (wx flag — exclusive create) before data is
+ * written. If a stale .tmp already exists it is unlinked and retried. fsync is called
+ * before close, then the temp file is renamed into place so the final path is never
+ * world-readable even transiently.
  */
 export async function exportChainHead(
   pool: Pool,
@@ -70,13 +72,23 @@ export async function exportChainHead(
 
   const tmpPath = `${outputPath}.tmp`;
   const json = JSON.stringify(exportObj, null, 2);
-  const fd = openSync(tmpPath, 'w', 0o600);
+  let fd: number | null = null;
   try {
+    try {
+      fd = openSync(tmpPath, 'wx', 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+        unlinkSync(tmpPath);
+        fd = openSync(tmpPath, 'w', 0o600);
+      } else {
+        throw e;
+      }
+    }
     writeSync(fd, json, 0, 'utf8');
+    fsyncSync(fd);
   } finally {
-    closeSync(fd);
+    if (fd !== null) closeSync(fd);
   }
-  chmodSync(tmpPath, 0o600);
   renameSync(tmpPath, outputPath);
 
   return exportObj;

@@ -13,6 +13,7 @@
 
 import { Pool } from 'pg';
 import { exportChainHead } from '../audit/export';
+import type { KeyRing } from '../config';
 
 function parseArgs(argv: string[]): { out: string } | null {
   const args = argv.slice(2);
@@ -28,7 +29,7 @@ function parseArgs(argv: string[]): { out: string } | null {
   return { out };
 }
 
-function loadKeyRing(): { keys: Map<string, string>; activeKeyId: string } | string {
+function loadKeyRing(): KeyRing<string> | string {
   const keysStr = (process.env['AUDIT_HMAC_KEYS'] ?? '').trim();
   const activeId = (process.env['AUDIT_HMAC_ACTIVE_KEY_ID'] ?? '').trim();
   if (!keysStr || !activeId) return 'AUDIT_HMAC_KEYS and AUDIT_HMAC_ACTIVE_KEY_ID must be set';
@@ -43,6 +44,36 @@ function loadKeyRing(): { keys: Map<string, string>; activeKeyId: string } | str
   }
   if (!keys.has(activeId)) return `AUDIT_HMAC_ACTIVE_KEY_ID '${activeId}' is not in AUDIT_HMAC_KEYS`;
   return { keys, activeKeyId: activeId };
+}
+
+export interface RunExportOpts {
+  databaseUrl: string;
+  auditHmacKeys: KeyRing<string>;
+  outPath: string;
+}
+
+export interface RunExportResult {
+  exitCode: 0 | 2;
+  /** JSON string for stdout (exitCode 0) or error message for stderr (exitCode 2). */
+  output: string;
+}
+
+export async function runExport(opts: RunExportOpts): Promise<RunExportResult> {
+  const pool = new Pool({ connectionString: opts.databaseUrl, max: 1 });
+  try {
+    const exported = await exportChainHead(pool, opts.auditHmacKeys, opts.outPath);
+    // Print the export object without the signature (it's a secret MAC value derived from the key).
+    // The file on disk has the full object including signature for verification.
+    const { signature: _sig, ...publicFields } = exported;
+    return {
+      exitCode: 0,
+      output: JSON.stringify({ ...publicFields, signature: '[written to file]' }, null, 2),
+    };
+  } catch (err) {
+    return { exitCode: 2, output: `Error: ${(err as Error).message}` };
+  } finally {
+    await pool.end();
+  }
 }
 
 async function main(): Promise<void> {
@@ -64,23 +95,23 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  const pool = new Pool({ connectionString: dbUrl, max: 1 });
-  try {
-    const exported = await exportChainHead(pool, keyRingResult, opts.out);
-    // Print the export object without the signature (it's a secret MAC value derived from the key).
-    // The file on disk has the full object including signature for verification.
-    const { signature: _sig, ...publicFields } = exported;
-    process.stdout.write(JSON.stringify({ ...publicFields, signature: '[written to file]' }, null, 2) + '\n');
-    process.exit(0);
-  } catch (err) {
-    process.stderr.write(`Error: ${(err as Error).message}\n`);
-    process.exit(2);
-  } finally {
-    await pool.end();
+  const result = await runExport({
+    databaseUrl: dbUrl,
+    auditHmacKeys: keyRingResult,
+    outPath: opts.out,
+  });
+
+  if (result.exitCode === 2) {
+    process.stderr.write(result.output + '\n');
+  } else {
+    process.stdout.write(result.output + '\n');
   }
+  process.exit(result.exitCode);
 }
 
-main().catch((err: unknown) => {
-  process.stderr.write(`Fatal: ${(err as Error).message}\n`);
-  process.exit(2);
-});
+if (require.main === module) {
+  main().catch((err: unknown) => {
+    process.stderr.write(`Fatal: ${(err as Error).message}\n`);
+    process.exit(2);
+  });
+}

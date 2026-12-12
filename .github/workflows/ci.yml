@@ -80,5 +80,22 @@ jobs:
           AUDIT_HMAC_ACTIVE_KEY_ID: k1
           PAYLOAD_KEYS: "k1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           PAYLOAD_ACTIVE_KEY_ID: k1
+          REDACTION_HMAC_KEY: "ci-redaction-hmac-key-min32chars-xx"
           DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_smoke"
           DATABASE_URL: "postgres://agentgate_app:ci-smoke-pw@localhost:5432/agentgate_smoke"
+      - name: verify-and-export
+        run: |
+          # Create a login role for the verifier CLI.
+          psql "postgres://postgres:postgres@localhost:5432/agentgate_smoke" \
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'verifier_ci') THEN CREATE ROLE verifier_ci LOGIN PASSWORD 'ci-verifier-pw' IN ROLE agentgate_verifier; END IF; END \$\$;"
+
+          # Export the current chain head to a file.
+          npm run export-head -- --out /tmp/head.json
+
+          # Verify the chain with the exported head; must exit 0.
+          npm run verify-chain -- --head /tmp/head.json
+        env:
+          DATABASE_URL: "postgres://agentgate_app:ci-smoke-pw@localhost:5432/agentgate_smoke"
+          DATABASE_URL_VERIFIER: "postgres://verifier_ci:ci-verifier-pw@localhost:5432/agentgate_smoke"
+          AUDIT_HMAC_KEYS: "k1:ci-audit-hmac-key-that-is-32-chars!!"
+          AUDIT_HMAC_ACTIVE_KEY_ID: k1

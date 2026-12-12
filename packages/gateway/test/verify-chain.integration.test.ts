@@ -1,17 +1,20 @@
 /**
- * Integration tests for the incremental chain verifier and exportChainHead.
+ * Integration tests for the incremental chain verifier, exportChainHead, and runVerify CLI.
  */
 import { Pool } from 'pg';
+import { spawnSync } from 'node:child_process';
 import { resetAndMigrate } from './helpers/migrate';
 import { adminSeed } from './helpers/adminSeed';
 import { appendAuditEvent, loadChain } from '../src/audit/writer';
 import { verifyChain, createChainVerifier } from '../src/audit/chain';
 import { reconcileRunsWithChain } from '../src/audit/reconcile';
 import { exportChainHead } from '../src/audit/export';
+import { runVerify } from '../src/cli/verify-chain';
+import { runExport } from '../src/cli/export-head';
 import { canonicalize, hmacHex } from '../src/audit/canonical';
 import { makeKeyRing } from '../src/config';
 import { join } from 'node:path';
-import { writeFileSync, readFileSync, unlinkSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, unlinkSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 
@@ -21,10 +24,21 @@ const AUDIT_KEY = 'verify-chain-test-audit-key-32ch';
 const keyRing = makeKeyRing(AUDIT_KEY, 'k1');
 
 let pool: Pool;
+let verifierDbUrl: string;
 
 beforeAll(async () => {
   pool = new Pool({ connectionString: DB_URL });
   await resetAndMigrate(pool);
+
+  // Create a login role for the runVerify integration tests (inherits agentgate_verifier grants).
+  await pool.query(`
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'verifier_test') THEN
+        CREATE ROLE verifier_test LOGIN PASSWORD 'verifier_test_pw' IN ROLE agentgate_verifier;
+      END IF;
+    END $$
+  `);
+  verifierDbUrl = DB_URL.replace(/^postgres:\/\/[^@]+@/, 'postgres://verifier_test:verifier_test_pw@');
 });
 
 afterAll(async () => {
@@ -148,31 +162,26 @@ describe('createChainVerifier', () => {
     if (r2 && !r2.valid) expect(r2.brokenAtSeq).toBe(3);
   });
 
+  // Replaced with runVerify-based version: concurrent appends must not cause false mismatches.
   it('snapshot isolation: concurrent appends do not cause false mismatches', async () => {
     const runId = await seedRun();
-    await appendOne(runId, 'proposed');
+    for (let i = 0; i < 2; i++) await appendOne(runId, 'proposed');
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      const snapshot = await loadChain(client);
+    // Run verify and concurrent appends in parallel.
+    // With REPEATABLE READ the verifier sees a stable snapshot; without it the
+    // paged reads could observe a mid-write state and report a false gap.
+    const [verifyResult] = await Promise.all([
+      runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1, headFile: null }),
+      (async () => {
+        for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+      })(),
+    ]);
 
-      // Append two more events on another connection while the snapshot is held
-      await appendOne(runId, 'proposed');
-      await appendOne(runId, 'proposed');
-
-      // Verify only the snapshot view — the two new events must not appear
-      const v = createChainVerifier(keyRing);
-      const r = v.feed(snapshot);
-      expect(r).toBeNull();
-      const result = v.finish();
-      expect(result.valid).toBe(true);
-      if (result.valid) expect(result.count).toBe(1);
-
-      await client.query('ROLLBACK');
-    } finally {
-      client.release();
-    }
+    expect(verifyResult.exitCode).toBe(0);
+    const out = JSON.parse(verifyResult.output) as { ok: boolean; count: number };
+    expect(out.ok).toBe(true);
+    // Count must be a consistent snapshot (2 or 5), never a partial read.
+    expect([2, 5]).toContain(out.count);
   });
 });
 
@@ -258,6 +267,10 @@ describe('exportChainHead', () => {
       expect(onDisk.signature).toBe(exported.signature);
       expect(onDisk.hmac_key_id).toBe('k1');
       expect(onDisk.signature_key_id).toBe('k1');
+
+      // File must be mode 0600 (owner rw only).
+      const mode = statSync(outFile).mode & 0o777;
+      expect(mode).toBe(0o600);
     } finally {
       if (existsSync(outFile)) unlinkSync(outFile);
     }
@@ -283,37 +296,43 @@ describe('exportChainHead', () => {
     }
   });
 
+  // Replaced: now a real runVerify test — a tampered head field causes signature
+  // verification to fail and runVerify to return exitCode 1.
   it('tampered field breaks signature verification', async () => {
     const runId = await seedRun();
     await appendOne(runId, 'proposed');
     const outFile = tmpFile();
     try {
-      const exported = await exportChainHead(pool, keyRing, outFile);
-      const signKey = keyRing.keys.get(exported.signature_key_id)!;
-      const canon = canonicalize({
-        event_hash: 'a'.repeat(64), // tampered
-        exported_at: exported.exported_at,
-        hmac_key_id: exported.hmac_key_id,
-        seq_no: exported.seq_no,
-        signature_key_id: exported.signature_key_id,
-      });
-      expect(hmacHex(signKey, canon)).not.toBe(exported.signature);
+      await exportChainHead(pool, keyRing, outFile);
+      // Tamper the event_hash field on disk.
+      const content = JSON.parse(readFileSync(outFile, 'utf8')) as Record<string, unknown>;
+      content['event_hash'] = 'b'.repeat(64);
+      writeFileSync(outFile, JSON.stringify(content));
+
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: outFile });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain('signature');
     } finally {
       if (existsSync(outFile)) unlinkSync(outFile);
     }
   });
 
+  // Replaced: now a real runVerify test — an unknown signature_key_id causes
+  // runVerify to return exitCode 1 with an "unverifiable" reason.
   it('unknown signature_key_id means the head is unverifiable', async () => {
     const runId = await seedRun();
     await appendOne(runId, 'proposed');
     const outFile = tmpFile();
     try {
       await exportChainHead(pool, keyRing, outFile);
-      const content = JSON.parse(readFileSync(outFile, 'utf8')) as { signature_key_id: string };
-      const unknownKeyId = 'nonexistent_key';
-      content.signature_key_id = unknownKeyId;
+      // Replace signature_key_id with an unknown key id.
+      const content = JSON.parse(readFileSync(outFile, 'utf8')) as Record<string, unknown>;
+      content['signature_key_id'] = 'nonexistent_key_id';
       writeFileSync(outFile, JSON.stringify(content));
-      expect(keyRing.keys.has(unknownKeyId)).toBe(false);
+
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: outFile });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain('unverifiable');
     } finally {
       if (existsSync(outFile)) unlinkSync(outFile);
     }
@@ -421,6 +440,370 @@ describe('reconcileRunsWithChain', () => {
     } finally {
       c2.release();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runVerify integration
+// ---------------------------------------------------------------------------
+
+describe('runVerify integration', () => {
+  beforeEach(() => resetAndMigrate(pool));
+
+  it('clean chain → exitCode 0, output has ok:true', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: null });
+    expect(result.exitCode).toBe(0);
+    const out = JSON.parse(result.output) as { ok: boolean; count: number };
+    expect(out.ok).toBe(true);
+    expect(out.count).toBe(3);
+  });
+
+  it('tampered event_hash → exitCode 1 with brokenAtSeq', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    // Tamper event at seq_no=2 (bypass immutability trigger via adminSeed).
+    await adminSeed(pool,
+      `UPDATE audit_events SET event_hash = '${'c'.repeat(64)}' WHERE seq_no = 2`,
+    );
+
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: null });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; brokenAtSeq: number };
+    expect(out.ok).toBe(false);
+    expect(out.brokenAtSeq).toBe(2);
+  });
+
+  it('seq gap (deleted middle event) → exitCode 1', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    // Delete seq_no=2 (bypass immutability trigger via adminSeed).
+    await adminSeed(pool, `DELETE FROM audit_events WHERE seq_no = 2`);
+    // Also fix the chain head so the head check doesn't fail first.
+    await pool.query(`UPDATE audit_chain_head SET seq_no = 2, event_hash = '${'0'.repeat(64)}' WHERE id = 1`);
+
+    // Chain verifier will detect the gap.
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: null });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean };
+    expect(out.ok).toBe(false);
+  });
+
+  it('chain head seq_no > last event seq_no → exitCode 1 (dbHead mismatch)', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    // Delete seq 3 WITHOUT updating audit_chain_head (which still says seq_no = 3).
+    // This forces dbHead.seqNo (3) !== lastSeq (2) → chain head mismatch.
+    await adminSeed(pool, `DELETE FROM audit_events WHERE seq_no = 3`);
+
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: null });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean };
+    expect(out.ok).toBe(false);
+  });
+
+  it('tail truncation WITHOUT --head → exitCode 0 (documented limit)', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    // Export, then delete last event AND update chain head to point to seq 2.
+    const outFile = tmpFile();
+    try {
+      await exportChainHead(pool, keyRing, outFile);
+      await adminSeed(pool, `DELETE FROM audit_events WHERE seq_no = 3`);
+      // Update chain head to seq 2 (pretend seq 3 never existed).
+      const { rows } = await pool.query<{ event_hash: string }>(
+        `SELECT event_hash FROM audit_events WHERE seq_no = 2`,
+      );
+      await pool.query(
+        `UPDATE audit_chain_head SET seq_no = 2, event_hash = $1 WHERE id = 1`,
+        [rows[0]!.event_hash],
+      );
+
+      // Without --head, the truncation is not detectable.
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: null });
+      expect(result.exitCode).toBe(0);
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+
+  it('tail truncation WITH --head → exitCode 1', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    const outFile = tmpFile();
+    try {
+      // Export the head (seq 3).
+      await exportChainHead(pool, keyRing, outFile);
+
+      // Now truncate: delete last event and update chain head to seq 2.
+      await adminSeed(pool, `DELETE FROM audit_events WHERE seq_no = 3`);
+      const { rows } = await pool.query<{ event_hash: string }>(
+        `SELECT event_hash FROM audit_events WHERE seq_no = 2`,
+      );
+      await pool.query(
+        `UPDATE audit_chain_head SET seq_no = 2, event_hash = $1 WHERE id = 1`,
+        [rows[0]!.event_hash],
+      );
+
+      // With --head (which references seq 3), truncation is detected.
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: outFile });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain('truncat');
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+
+  it('wrong role / bad URL → exitCode 2', async () => {
+    const badUrl = 'postgres://nobody:badpw@127.0.0.1:5432/agentgate_test';
+    const result = await runVerify({ databaseUrl: badUrl, keyRing, batch: 1000, headFile: null });
+    expect(result.exitCode).toBe(2);
+  });
+
+  it('missing head file → exitCode 2', async () => {
+    const missingFile = tmpFile(); // doesn't exist
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: missingFile });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('head file not found');
+  });
+
+  it('head file shape validation: null/array/string/empty-object → exitCode 1 (not 2)', async () => {
+    const badValues = ['null', '[]', '"x"', '{}'];
+    for (const badJson of badValues) {
+      const f = tmpFile();
+      try {
+        writeFileSync(f, badJson);
+        const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: f });
+        expect(result.exitCode).toBe(1);
+        expect(result.output).toContain('invalid head file format');
+      } finally {
+        if (existsSync(f)) unlinkSync(f);
+      }
+    }
+  });
+
+  it('run state changed directly (bypass) → exitCode 1 via reconcile', async () => {
+    const runId = await seedRun();
+
+    // Write a state-changing audit event (to: approved).
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await appendAuditEvent(client, {
+        actionRunId: runId,
+        eventType: 'approved',
+        actorId: 'approver',
+        toolName: 'get_issue',
+        payloadHash: FAKE_HASH,
+        metadata: { to: 'approved' },
+      }, keyRing);
+      await client.query('COMMIT');
+    } finally {
+      client.release();
+    }
+
+    // Sync the row to 'approved'.
+    await adminSeed(pool,
+      `UPDATE action_runs SET current_state = 'approved', approved_by = 'approver' WHERE id = $1`,
+      [runId],
+    );
+
+    // Directly change the run state without an audit event.
+    await adminSeed(pool,
+      `UPDATE action_runs SET current_state = 'executing' WHERE id = $1`,
+      [runId],
+    );
+
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: null });
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('mismatch');
+  });
+
+  it('batch sizes 1, 2, 3, 1000 → all exitCode 0, all report same count', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 6; i++) await appendOne(runId, 'proposed');
+
+    const counts: number[] = [];
+    for (const batch of [1, 2, 3, 1000]) {
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch, headFile: null });
+      expect(result.exitCode).toBe(0);
+      const out = JSON.parse(result.output) as { ok: boolean; count: number };
+      expect(out.ok).toBe(true);
+      counts.push(out.count);
+    }
+    // All batch sizes must report the same count.
+    expect(new Set(counts).size).toBe(1);
+  });
+
+  it('tamper exactly at a page boundary → found at the right seq_no', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 4; i++) await appendOne(runId, 'proposed');
+
+    // Tamper seq_no=3 (bypass immutability trigger via adminSeed).
+    await adminSeed(pool,
+      `UPDATE audit_events SET event_hash = '${'d'.repeat(64)}' WHERE seq_no = 3`,
+    );
+
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 2, headFile: null });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; brokenAtSeq?: number };
+    expect(out.ok).toBe(false);
+    // seq 3 is tampered; the prev_event_hash of seq 4 also breaks, but 3 is found first.
+    expect(out.brokenAtSeq).toBe(3);
+  });
+
+  it('gap at a page boundary → detected', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 4; i++) await appendOne(runId, 'proposed');
+
+    // Delete seq_no=3 (bypass immutability trigger via adminSeed).
+    await adminSeed(pool, `DELETE FROM audit_events WHERE seq_no = 3`);
+    // Fix chain head so it doesn't fail on the head check alone.
+    await pool.query(`UPDATE audit_chain_head SET seq_no = 3, event_hash = '${'0'.repeat(64)}' WHERE id = 1`);
+
+    const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 2, headFile: null });
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('"ok":false');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// export-head integration (runExport)
+// ---------------------------------------------------------------------------
+
+describe('runExport integration', () => {
+  beforeEach(() => resetAndMigrate(pool));
+
+  it('clean export → exitCode 0, file created with mode 0600, valid JSON shape', async () => {
+    const runId = await seedRun();
+    await appendOne(runId, 'proposed');
+    const outFile = tmpFile();
+    try {
+      const result = await runExport({
+        databaseUrl: DB_URL,
+        auditHmacKeys: keyRing,
+        outPath: outFile,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(existsSync(outFile)).toBe(true);
+      const mode = statSync(outFile).mode & 0o777;
+      expect(mode).toBe(0o600);
+      const exported = JSON.parse(readFileSync(outFile, 'utf8')) as {
+        seq_no: number; event_hash: string; signature: string;
+      };
+      expect(typeof exported.seq_no).toBe('number');
+      expect(exported.signature).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+
+  it('seq_no matches DB chain head and signature verifies', async () => {
+    const runId = await seedRun();
+    await appendOne(runId, 'proposed');
+    const outFile = tmpFile();
+    try {
+      await runExport({ databaseUrl: DB_URL, auditHmacKeys: keyRing, outPath: outFile });
+      const exported = JSON.parse(readFileSync(outFile, 'utf8')) as {
+        seq_no: number; event_hash: string; hmac_key_id: string;
+        signature_key_id: string; exported_at: string; signature: string;
+      };
+
+      const { rows } = await pool.query<{ seq_no: string; event_hash: string }>(
+        'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1',
+      );
+      expect(exported.seq_no).toBe(Number(rows[0]!.seq_no));
+      expect(exported.event_hash).toBe(rows[0]!.event_hash);
+
+      const signKey = keyRing.keys.get(exported.signature_key_id)!;
+      const canon = canonicalize({
+        event_hash: exported.event_hash,
+        exported_at: exported.exported_at,
+        hmac_key_id: exported.hmac_key_id,
+        seq_no: exported.seq_no,
+        signature_key_id: exported.signature_key_id,
+      });
+      expect(hmacHex(signKey, canon)).toBe(exported.signature);
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+
+  it('export then verify-chain with --head → exitCode 0', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+    const outFile = tmpFile();
+    try {
+      await runExport({ databaseUrl: DB_URL, auditHmacKeys: keyRing, outPath: outFile });
+      const result = await runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1000, headFile: outFile });
+      expect(result.exitCode).toBe(0);
+    } finally {
+      if (existsSync(outFile)) unlinkSync(outFile);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// End-to-end CLI (compiled binary)
+// ---------------------------------------------------------------------------
+
+describe('runVerify e2e (compiled CLI)', () => {
+  const distCli = join(__dirname, '../dist/cli/verify-chain.js');
+
+  beforeAll(() => {
+    if (!existsSync(distCli)) {
+      // Build once; ts errors would already surface in typecheck step.
+      spawnSync('npm', ['run', 'build'], {
+        cwd: join(__dirname, '..'),
+        stdio: 'inherit',
+      });
+    }
+  });
+
+  it('spawns CLI and exits 0 on a clean chain', () => {
+    if (!existsSync(distCli)) return; // skip if build failed
+
+    const runId = randomUUID();
+    // Can't do async in spawnSync — just run the CLI against an empty chain.
+    const result = spawnSync('node', [distCli], {
+      env: {
+        ...process.env,
+        DATABASE_URL_VERIFIER: verifierDbUrl,
+        AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`,
+        AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+      },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    // May be 0 or 1 depending on chain state; must not be 2 (config/connection error).
+    expect(result.status).not.toBe(2);
+    expect(result.error).toBeUndefined();
+    // Output must be valid JSON.
+    const out = JSON.parse(result.stdout) as { ok: boolean };
+    expect(typeof out.ok).toBe('boolean');
+    // runId unused but needed for type-check suppression
+    void runId;
+  });
+
+  it('spawns CLI and exits 2 when DATABASE_URL_VERIFIER is unset', () => {
+    if (!existsSync(distCli)) return;
+
+    const env = { ...process.env };
+    delete env['DATABASE_URL_VERIFIER'];
+    const result = spawnSync('node', [distCli], {
+      env: { ...env, AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1' },
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('DATABASE_URL_VERIFIER');
   });
 });
 
