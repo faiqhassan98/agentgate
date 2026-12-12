@@ -35,9 +35,7 @@ automatically.
 
 - Workers are stateless and can scale horizontally without coordination.
 - A stuck worker reclaims within ~90 seconds (lease + sweep interval).
-- The `execution_jobs` table is distinct from `pending_approval`; the latter
-  is a human-approval queue with TTLs, while the former is a machine-work
-  queue with leases.
+- The `execution_jobs` table is distinct from the `pending_approval` state in `action_runs`; the latter is a human-approval queue tracked via a partial index, while the former is a machine-work queue with leases.
 - Security invariant 5 (re-hash before execution) is enforced inside the
   worker: `rehashStoredPayload(keyRing, keyId, ciphertext, aad)` must equal
   the stored `payload_hash` or the job is failed without executing.

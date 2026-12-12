@@ -83,11 +83,6 @@ async function seedPendingRun(opts: {
     [idemKey, randomUUID(), toolName, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
   );
   const { id, correlation_id: correlationId } = rows[0];
-  await pool.query(
-    `INSERT INTO pending_approval (correlation_id, action_run_id, payload_hash, ttl_expires_at)
-     VALUES ($1, $2, $3, $4)`,
-    [correlationId, id, hash, ttlAt],
-  );
   return { id, correlationId, hash };
 }
 

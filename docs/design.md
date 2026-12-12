@@ -41,8 +41,7 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 
 ## 3. Data model (implemented in `migrations/001_init.sql`)
 
-- `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
-- `pending_approval` — live queue only; row deleted in the same transaction that resolves the run.
+- `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
 - `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
 - `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`.
 - `circuit_breaker`, `rate_cap` — safety-control state.

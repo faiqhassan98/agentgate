@@ -97,10 +97,6 @@ export async function applyEventTx(
     params);
   if (upd.rowCount !== 1) return { ok: false, reason: ReasonCode.STATE_CONFLICT };
 
-  if (run.current_state === 'pending_approval') {
-    await client.query('DELETE FROM pending_approval WHERE action_run_id = $1', [runId]);
-  }
-
   // Inject {late: true} when the run was in outcome_unknown before this event.
   const isLate = run.current_state === 'outcome_unknown';
   const auditInput = {

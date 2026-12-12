@@ -82,11 +82,6 @@ async function insertExpiredPending(actor = 'swp-agent'): Promise<{ id: string; 
     [randomUUID(), actor],
   );
   const run = rows[0];
-  await admin.query(
-    `INSERT INTO pending_approval (correlation_id, action_run_id, payload_hash, ttl_expires_at)
-     VALUES ($1, $2, repeat('a',64), clock_timestamp() - interval '1 second')`,
-    [run.correlation_id, run.id],
-  );
   return { id: run.id, correlationId: run.correlation_id };
 }
 
@@ -250,12 +245,7 @@ test('non-expired pending run is NOT swept by sweepExpiredApprovals', async () =
      RETURNING id, correlation_id`,
     [randomUUID()],
   );
-  const { id, correlation_id: correlationId } = rows[0];
-  await admin.query(
-    `INSERT INTO pending_approval (correlation_id, action_run_id, payload_hash, ttl_expires_at)
-     VALUES ($1, $2, repeat('a',64), clock_timestamp() + interval '10 minutes')`,
-    [correlationId, id],
-  );
+  const { id } = rows[0];
 
   await sweepExpiredApprovals(gw, SWEEP_CFG);
   // Run must still be pending_approval — TTL has not expired.

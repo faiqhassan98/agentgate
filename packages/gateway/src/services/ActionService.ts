@@ -145,18 +145,6 @@ async function propose(
       return { kind: 'conflict', reason: result.reason };
     }
 
-    if (result.state === 'pending_approval') {
-      // Read ttl_expires_at back from the DB row to avoid JS Date ms-precision truncation:
-      // Postgres stores microseconds; passing run.ttl_expires_at (a JS Date) back as a
-      // parameter would silently truncate to milliseconds. The SELECT subquery copies the
-      // exact stored value, so both tables hold bit-for-bit identical timestamps.
-      await client.query(
-        `INSERT INTO pending_approval (correlation_id, action_run_id, payload_hash, ttl_expires_at)
-         SELECT $1, $2, $3, ttl_expires_at FROM action_runs WHERE id = $2`,
-        [run.correlation_id, run.id, hash],
-      );
-    }
-
     // Flush all collected audit events just before COMMIT.
     // The chain-head FOR UPDATE lock is held only during this flush.
     await txAudit.flush(client, config.auditHmacKeys);

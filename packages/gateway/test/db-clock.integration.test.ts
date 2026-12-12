@@ -211,20 +211,13 @@ test.each([
       expect(result.kind).toBe('pending_approval');
       if (result.kind !== 'pending_approval') return;
 
-      // Read both stored TTLs and DB time in one query to minimise clock drift.
+      // Read stored TTL and DB time in one query to minimise clock drift.
       const { rows: [row] } = await admin.query<{
         ar_ttl: Date;
-        pa_ttl: Date;
         db_now: Date;
-        ttls_equal: boolean;
       }>(
-        `SELECT ar.ttl_expires_at              AS ar_ttl,
-                pa.ttl_expires_at              AS pa_ttl,
-                clock_timestamp()              AS db_now,
-                (ar.ttl_expires_at = pa.ttl_expires_at) AS ttls_equal
-         FROM action_runs ar
-         JOIN pending_approval pa ON pa.action_run_id = ar.id
-         WHERE ar.correlation_id = $1`,
+        `SELECT ttl_expires_at AS ar_ttl, clock_timestamp() AS db_now
+         FROM action_runs WHERE correlation_id = $1`,
         [result.correlationId],
       );
 
@@ -237,9 +230,6 @@ test.each([
       const dbNowMs  = row.db_now.getTime();
       expect(Math.abs(arTtlMs - (dbNowMs + svcConfig.defaultTtlSeconds * 1_000)))
         .toBeLessThan(2_000);
-
-      // Both tables must hold bit-for-bit identical timestamps (item 5).
-      expect(row.ttls_equal).toBe(true);
 
       // Returned ttlExpiresAt must match stored (pg driver truncates us → ms; allow 1 ms).
       expect(Math.abs(result.ttlExpiresAt.getTime() - arTtlMs)).toBeLessThanOrEqual(1);

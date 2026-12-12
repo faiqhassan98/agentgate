@@ -26,9 +26,7 @@ async function newPendingRun(actor = 'agent-1') {
     `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id,
        payload_hash, current_state, risk_tier, ttl_expires_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'github.create_pull_request', 'write', $1,
-       repeat('a',64), 'pending_approval', 2, NOW() + interval '5 minutes') RETURNING id, correlation_id`, [actor]);
-  await admin.query(`INSERT INTO pending_approval (correlation_id, action_run_id, payload_hash, ttl_expires_at)
-     VALUES ($1, $2, repeat('a',64), NOW() + interval '5 minutes')`, [rows[0].correlation_id, rows[0].id]);
+       repeat('a',64), 'pending_approval', 2, NOW() + interval '5 minutes') RETURNING id`, [actor]);
   return rows[0].id as string;
 }
 
@@ -152,7 +150,7 @@ test.each([
   await expect(admin.query(sql)).rejects.toThrow(/append-only/);
 });
 
-test('concurrent approve + reject: exactly one wins, queue row removed', async () => {
+test('concurrent approve + reject: exactly one wins, run leaves pending_approval', async () => {
   const id = await newPendingRun();
   const results = await Promise.all([
     applyEvent(gw, id, { type: 'approve', approverId: 'human-1', payloadHash: 'a'.repeat(64) }, REPO_CONFIG),
@@ -160,8 +158,8 @@ test('concurrent approve + reject: exactly one wins, queue row removed', async (
   ]);
   expect(results.filter(r => r.ok)).toHaveLength(1);
   expect(results.find(r => !r.ok)).toMatchObject({ reason: expect.stringMatching(/STATE_CONFLICT|INVALID_TRANSITION/) });
-  const q = await admin.query('SELECT 1 FROM pending_approval WHERE action_run_id = $1', [id]);
-  expect(q.rowCount).toBe(0);
+  const q = await admin.query<{ current_state: string }>('SELECT current_state FROM action_runs WHERE id = $1', [id]);
+  expect(['approved', 'rejected']).toContain(q.rows[0].current_state);
 });
 
 test('self-approval is refused by the machine and by the DB constraint', async () => {
