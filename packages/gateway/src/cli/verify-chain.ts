@@ -87,6 +87,18 @@ export interface RunVerifyOpts {
   keyRing: KeyRing<string>;
   batch: number;
   headFile: string | null;
+  /**
+   * Called after each page is successfully fed to the chain verifier.
+   * Receives the 1-based page number. Never called by the real CLI main().
+   * Used in tests to inject concurrent writes after a known page boundary
+   * so the REPEATABLE READ isolation guarantee can be tested deterministically.
+   */
+  onPageFetched?: (pageNo: number) => Promise<void>;
+  /**
+   * Transaction isolation level. Defaults to 'REPEATABLE READ'.
+   * Settable in tests to verify the snapshot guarantee is load-bearing.
+   */
+  isolationLevel?: string;
 }
 
 export interface RunVerifyResult {
@@ -96,7 +108,7 @@ export interface RunVerifyResult {
 }
 
 export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
-  const { databaseUrl, keyRing, batch, headFile } = opts;
+  const { databaseUrl, keyRing, batch, headFile, onPageFetched, isolationLevel = 'REPEATABLE READ' } = opts;
 
   // Load and verify head file before connecting to DB.
   let exportedHead: ChainHeadExport | null = null;
@@ -157,11 +169,12 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
   const client = clientConn;
 
   try {
-    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    await client.query(`BEGIN ISOLATION LEVEL ${isolationLevel} READ ONLY`);
 
     const verifier = createChainVerifier(keyRing);
     let lastSeq = 0;
     let totalCount = 0;
+    let pageNo = 0;
 
     while (true) {
       const { rows } = await client.query<{
@@ -205,6 +218,8 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
 
       lastSeq = page[page.length - 1]!.seqNo;
       totalCount += page.length;
+      pageNo += 1;
+      if (onPageFetched) await onPageFetched(pageNo);
     }
 
     const chainResult = verifier.finish();

@@ -162,26 +162,70 @@ describe('createChainVerifier', () => {
     if (r2 && !r2.valid) expect(r2.brokenAtSeq).toBe(3);
   });
 
-  // Replaced with runVerify-based version: concurrent appends must not cause false mismatches.
+  // Deterministic snapshot isolation test using onPageFetched hook.
+  // Seeds 3 events (batch=1 → 3 pages). After page 1 is consumed, appends 2 more
+  // events via a separate connection. REPEATABLE READ must see exactly 3 (the
+  // snapshot taken at BEGIN; new events are invisible to it).
   it('snapshot isolation: concurrent appends do not cause false mismatches', async () => {
     const runId = await seedRun();
-    for (let i = 0; i < 2; i++) await appendOne(runId, 'proposed');
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
 
-    // Run verify and concurrent appends in parallel.
-    // With REPEATABLE READ the verifier sees a stable snapshot; without it the
-    // paged reads could observe a mid-write state and report a false gap.
-    const [verifyResult] = await Promise.all([
-      runVerify({ databaseUrl: verifierDbUrl, keyRing, batch: 1, headFile: null }),
-      (async () => {
-        for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
-      })(),
-    ]);
+    const verifyResult = await runVerify({
+      databaseUrl: verifierDbUrl,
+      keyRing,
+      batch: 1,
+      headFile: null,
+      onPageFetched: async (pageNo) => {
+        if (pageNo === 1) {
+          // Append 2 more events via a separate pool connection after the verifier
+          // has consumed page 1. With REPEATABLE READ these are invisible to the
+          // verifier's snapshot; without it the later pages or chain-head check
+          // would see 5 events and report a mismatch.
+          for (let i = 0; i < 2; i++) await appendOne(runId, 'proposed');
+        }
+      },
+    });
 
     expect(verifyResult.exitCode).toBe(0);
     const out = JSON.parse(verifyResult.output) as { ok: boolean; count: number };
     expect(out.ok).toBe(true);
-    // Count must be a consistent snapshot (2 or 5), never a partial read.
-    expect([2, 5]).toContain(out.count);
+    // REPEATABLE READ snapshot: exactly the 3 events present at BEGIN.
+    expect(out.count).toBe(3);
+  });
+
+  // Mutation proof: downgrading to READ COMMITTED breaks the guarantee.
+  // With READ COMMITTED the later pages see the 2 appended events, the
+  // audit_chain_head (updated by appendOne) reflects seq_no 5, but the
+  // verifier only counted 3 events → chain head mismatch → exitCode 1.
+  it('snapshot isolation mutation: READ COMMITTED causes chain head mismatch', async () => {
+    const runId = await seedRun();
+    for (let i = 0; i < 3; i++) await appendOne(runId, 'proposed');
+
+    const verifyResult = await runVerify({
+      databaseUrl: verifierDbUrl,
+      keyRing,
+      batch: 1,
+      headFile: null,
+      isolationLevel: 'READ COMMITTED',
+      onPageFetched: async (pageNo) => {
+        if (pageNo === 1) {
+          for (let i = 0; i < 2; i++) await appendOne(runId, 'proposed');
+        }
+      },
+    });
+
+    // READ COMMITTED sees the new events on later pages or mismatches the head.
+    // Either the count is 5 (and exits 0) or there is a chain-head mismatch (exits 1).
+    // In either case the snapshot guarantee is violated: if exitCode 0, count must NOT be 3.
+    if (verifyResult.exitCode === 0) {
+      const out = JSON.parse(verifyResult.output) as { ok: boolean; count: number };
+      // Under READ COMMITTED the verifier saw the appended events — count must be 5.
+      expect(out.count).not.toBe(3);
+    } else {
+      // Chain head mismatch (most common case): the verifier saw 3 events but
+      // audit_chain_head was updated to seq 5 by the concurrent appends.
+      expect(verifyResult.exitCode).toBe(1);
+    }
   });
 });
 
