@@ -2,8 +2,10 @@
  * Tests that server.ts main() performs the superuser check BEFORE calling
  * app.listen — so a superuser connection never accepts requests.
  * Also verifies the headersTimeout < requestTimeout invariant.
+ * Tests warnIfTrustProxy helper.
  */
 import type { Pool, QueryResult } from 'pg';
+import { warnIfTrustProxy } from '../src/warnIfTrustProxy';
 
 // Set required env vars before importing loadConfig
 process.env.AGENT_ID               = 'agent-001';
@@ -34,6 +36,7 @@ jest.mock('../src/app', () => ({
   createApp: jest.fn().mockImplementation(() => ({
     disable: jest.fn(),
     use: jest.fn(),
+    stop: jest.fn(),
   })),
 }));
 
@@ -99,5 +102,27 @@ describe('server main() — superuser guard', () => {
     await main();
     expect(mockListen).toHaveBeenCalledTimes(1);
     expect(exitSpy).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// warnIfTrustProxy
+// ---------------------------------------------------------------------------
+describe('warnIfTrustProxy', () => {
+  it('logs a JSON warn line when trustProxyHops > 0', () => {
+    const lines: string[] = [];
+    warnIfTrustProxy({ trustProxyHops: 2 }, (msg) => lines.push(msg));
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]);
+    expect(parsed.level).toBe('warn');
+    expect(parsed.msg).toMatch(/X-Forwarded-For/);
+    expect(parsed.msg).toMatch(/AUTH_FAIL_\*/);
+    expect(parsed.trustProxyHops).toBe(2);
+  });
+
+  it('logs nothing when trustProxyHops is 0', () => {
+    const lines: string[] = [];
+    warnIfTrustProxy({ trustProxyHops: 0 }, (msg) => lines.push(msg));
+    expect(lines).toHaveLength(0);
   });
 });

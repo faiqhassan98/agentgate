@@ -41,6 +41,8 @@ function log5xx(
   }));
 }
 
+export type AppBundle = express.Application & { stop(): void };
+
 export function createApp(
   config: GatewayConfig,
   pool: Pool,
@@ -48,7 +50,7 @@ export function createApp(
   policy?: PolicyFn,
   clock?: Clock,
   idp?: IdentityProvider,
-): express.Application {
+): AppBundle {
   const resolvedPolicy = policy ?? createPolicyEngine(config, catalog);
   const actionService  = createActionService(pool, config, resolvedPolicy, catalog, clock);
   const approvalService = createApprovalService(pool, config, clock);
@@ -90,7 +92,9 @@ export function createApp(
   app.use('/actions',  actionsRouter(actionService));
   app.use('/approval', approvalRouter(approvalService));
 
-  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  const bundle = Object.assign(app, { stop: () => ipBucket.stop() });
+
+  bundle.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) { next(err); return; }
     const e = err != null && typeof err === 'object'
       ? err as { type?: unknown; status?: unknown; name?: unknown; code?: unknown; message?: unknown; stack?: unknown }
@@ -112,5 +116,5 @@ export function createApp(
     res.status(500).json({ error: 'internal' });
   });
 
-  return app;
+  return bundle;
 }

@@ -46,6 +46,7 @@ describe('securityHeaders middleware', () => {
     appDefault = createApp(makeConfig(), stubPool, new ToolCatalog());
     appHsts    = createApp(makeConfig({ HSTS: 'on' }), stubPool, new ToolCatalog());
   });
+  afterAll(() => { appDefault?.stop(); appHsts?.stop(); });
 
   it('sets X-Content-Type-Options: nosniff', async () => {
     const res = await request(appDefault).get('/health');
@@ -91,9 +92,45 @@ describe('securityHeaders middleware', () => {
       stubPool,
       new ToolCatalog(),
     );
-    await request(tightApp).post('/actions'); // 401
-    const res = await request(tightApp).post('/actions'); // 429
-    expect(res.status).toBe(429);
-    expect(res.headers['www-authenticate']).toBeUndefined();
+    try {
+      await request(tightApp).post('/actions'); // 401
+      const res = await request(tightApp).post('/actions'); // 429
+      expect(res.status).toBe(429);
+      expect(res.headers['www-authenticate']).toBeUndefined();
+    } finally {
+      tightApp.stop();
+    }
+  });
+
+  it('429 AUTH_RATE_LIMITED produces an auth_rate_limited log line without token', async () => {
+    const tightApp = createApp(
+      makeConfig({ AUTH_FAIL_BURST: '1', AUTH_FAIL_PER_MIN: '1' }),
+      stubPool,
+      new ToolCatalog(),
+    );
+    const logLines: string[] = [];
+    const spy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      if (typeof args[0] === 'string') logLines.push(args[0]);
+    });
+    try {
+      await request(tightApp).post('/actions').set('Authorization', 'Bearer bad-token-not-real!!!'); // 401
+      await request(tightApp).post('/actions').set('Authorization', 'Bearer bad-token-not-real!!!'); // 429
+    } finally {
+      spy.mockRestore();
+      tightApp.stop();
+    }
+
+    const rateLimitLines = logLines.filter(l => {
+      try { return JSON.parse(l).step === 'auth_rate_limited'; } catch { return false; }
+    });
+    expect(rateLimitLines).toHaveLength(1);
+    const parsed = JSON.parse(rateLimitLines[0]);
+    expect(parsed.level).toBe('warn');
+    expect(parsed.status).toBe(429);
+    expect(parsed.ip).toBeDefined();
+    expect(parsed.path).toBeDefined();
+    // No token or Authorization value in the log line
+    expect(rateLimitLines[0]).not.toContain('bad-token-not-real');
+    expect(rateLimitLines[0]).not.toContain('Authorization');
   });
 });

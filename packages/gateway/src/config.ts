@@ -156,8 +156,8 @@ export function loadConfig(): GatewayConfig {
 
   const ttlRaw = get('TTL_DEFAULT_SECONDS');
   const defaultTtlSeconds = ttlRaw ? Number(ttlRaw) : 300;
-  if (!Number.isInteger(defaultTtlSeconds) || defaultTtlSeconds <= 0) {
-    throw new Error('TTL_DEFAULT_SECONDS must be a positive integer');
+  if (!Number.isInteger(defaultTtlSeconds) || defaultTtlSeconds < 1 || defaultTtlSeconds > 604800) {
+    throw new Error('TTL_DEFAULT_SECONDS must be an integer in [1, 604800]');
   }
 
   const advRaw = get('ADVISORY_THRESHOLD');

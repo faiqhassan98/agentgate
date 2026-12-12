@@ -4,7 +4,7 @@ import type { Pool } from 'pg';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { authenticate, requireRole } from '../src/auth/middleware';
 import { EnvTokenIdentityProvider } from '../src/auth/identity';
-import { createApp } from '../src/app';
+import { createApp, type AppBundle } from '../src/app';
 import { ToolCatalog } from '../src/tools/registry';
 import { createIpAuthBucket } from '../src/middleware/ipAuthBucket';
 
@@ -274,7 +274,7 @@ describe('loadConfig', () => {
 // authenticate middleware
 // ---------------------------------------------------------------------------
 describe('authenticate middleware', () => {
-  let app: express.Application;
+  let app: AppBundle;
   let cfg: GatewayConfig;
 
   beforeAll(() => {
@@ -283,6 +283,7 @@ describe('authenticate middleware', () => {
     // Protected test route
     app.get('/test', (_req, res) => res.json({ actorId: _req.identity.actorId, role: _req.identity.role }));
   });
+  afterAll(() => { app?.stop(); });
 
   it('returns 401 when Authorization header is missing', async () => {
     const res = await request(app).get('/test');
@@ -381,13 +382,37 @@ describe('loadConfig: auth rate limit and trust proxy vars', () => {
       expect(() => loadConfig()).toThrow(/AUTH_FAIL_PER_MIN/);
     });
   });
+
+  it('TTL_DEFAULT_SECONDS: 604801 is rejected (above 7-day max)', () => {
+    withFull({ TTL_DEFAULT_SECONDS: '604801' }, () => {
+      expect(() => loadConfig()).toThrow(/TTL_DEFAULT_SECONDS/);
+    });
+  });
+
+  it('TTL_DEFAULT_SECONDS: 0 is rejected', () => {
+    withFull({ TTL_DEFAULT_SECONDS: '0' }, () => {
+      expect(() => loadConfig()).toThrow(/TTL_DEFAULT_SECONDS/);
+    });
+  });
+
+  it('TTL_DEFAULT_SECONDS: 604800 (7 days) is valid', () => {
+    withFull({ TTL_DEFAULT_SECONDS: '604800' }, () => {
+      expect(loadConfig().defaultTtlSeconds).toBe(604800);
+    });
+  });
+
+  it('TTL_DEFAULT_SECONDS: 1 is valid', () => {
+    withFull({ TTL_DEFAULT_SECONDS: '1' }, () => {
+      expect(loadConfig().defaultTtlSeconds).toBe(1);
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
 // authLogger: 401 produces structured log line without token
 // ---------------------------------------------------------------------------
 describe('authLogger: 401 and 403 produce structured log lines', () => {
-  let app: express.Application;
+  let app: AppBundle;
   let logLines: string[];
   let consoleSpy: jest.SpyInstance;
 
@@ -395,6 +420,7 @@ describe('authLogger: 401 and 403 produce structured log lines', () => {
     const cfg = makeConfig();
     app = createApp(cfg, stubPool, new ToolCatalog());
   });
+  afterAll(() => { app?.stop(); });
 
   beforeEach(() => {
     logLines = [];
@@ -427,6 +453,26 @@ describe('authLogger: 401 and 403 produce structured log lines', () => {
       try { return JSON.parse(l).step === 'auth_failure'; } catch { return false; }
     });
     expect(authLines).toHaveLength(0);
+  });
+
+  it('429 AUTH_RATE_LIMITED produces step=auth_rate_limited (not auth_failure)', async () => {
+    const tightCfg = makeConfig({ AUTH_FAIL_BURST: '1', AUTH_FAIL_PER_MIN: '1' });
+    const tightApp = createApp(tightCfg, stubPool, new ToolCatalog());
+    const badToken = 'bad-rate-limit-token!!!!';
+    await request(tightApp).post('/actions').set('Authorization', `Bearer ${badToken}`); // 401
+    await request(tightApp).post('/actions').set('Authorization', `Bearer ${badToken}`); // 429
+    const rateLimitLines = logLines.filter(l => {
+      try { return JSON.parse(l).step === 'auth_rate_limited'; } catch { return false; }
+    });
+    expect(rateLimitLines).toHaveLength(1);
+    const parsed = JSON.parse(rateLimitLines[0]);
+    expect(parsed.status).toBe(429);
+    expect(rateLimitLines[0]).not.toContain(badToken);
+    // No auth_failure line for the 429 (only for 401/403)
+    const failLines = logLines.filter(l => {
+      try { const p = JSON.parse(l); return p.step === 'auth_failure' && p.status === 429; } catch { return false; }
+    });
+    expect(failLines).toHaveLength(0);
   });
 });
 

@@ -20,6 +20,15 @@ export function authLogger() {
           ip: req.ip,
         }));
       }
+      if (status === 429 && res.locals['rateLimitReason'] === 'auth_rate_limited') {
+        console.log(JSON.stringify({
+          level: 'warn',
+          step: 'auth_rate_limited',
+          status,
+          ip: req.ip,
+          path: req.path,
+        }));
+      }
     });
     next();
   };

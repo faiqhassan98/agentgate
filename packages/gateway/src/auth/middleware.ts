@@ -29,6 +29,7 @@ export function authenticate(idp: IdentityProvider, gate?: AuthFailureGate) {
       if (gate) {
         const { limited, retryAfterSec } = gate.onAuthFailure(req);
         if (limited) {
+          res.locals['rateLimitReason'] = 'auth_rate_limited';
           res.status(429).set('Retry-After', String(retryAfterSec)).json({ error: 'AUTH_RATE_LIMITED' });
           return;
         }

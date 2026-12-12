@@ -245,6 +245,8 @@ async function handleHashMismatch(
       // Third strike: apply reject with PAYLOAD_HASH_MISMATCH reason in the same tx.
       // applyEventTx does its own SELECT FOR UPDATE; re-locking the same row in the
       // same transaction is safe in PostgreSQL (idempotent row lock).
+      // A failed reject self-heals on the next attempt — the strike count persists
+      // and the fourth attempt will re-reject. A correct hash can still approve.
       await applyEventTx(
         client, run.id,
         { type: 'reject', approverId: input.approverId },

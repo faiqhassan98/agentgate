@@ -5,6 +5,7 @@ import { loadConfig } from './config';
 import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
 import { createSweeper } from './sweeper';
+import { warnIfTrustProxy } from './warnIfTrustProxy';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -15,6 +16,7 @@ export const SERVER_TIMEOUTS = {
 
 export async function main(): Promise<void> {
   const config = loadConfig();
+  warnIfTrustProxy(config);
 
   const catalogPath = process.env.CATALOG_PATH
     ?? join(__dirname, '..', 'config', 'tools.json');
@@ -88,6 +90,7 @@ export async function main(): Promise<void> {
     // Stop accepting new connections; idle keep-alive connections close immediately.
     server.closeIdleConnections();
     server.close(async () => {
+      try { app.stop(); } catch { /* ignore */ }
       try { await sweeper.stop(); } catch { /* ignore */ }
       try { await pool.end(); } catch { /* ignore */ }
       process.exit(0);

@@ -101,6 +101,7 @@ is created (extend `AuditEventType`).
 
 ## 7. Approval contract
 
+- TTL is set at propose time from `TTL_DEFAULT_SECONDS` (integer in [1, 604800]; default 300 s = 5 min). Approval strikes are bounded by the run TTL — a run always terminates.
 - Gateway returns immediately with `correlation_id` + `ttl_expires_at`; never holds the connection.
 - Agent polls `GET /approval/:correlation_id`. **No webhooks in v0.1** (SSRF risk).
 - `GET /approval/:id/detail` returns `{ payload, binding_hash, catalog_version, tool_name, … }` to approvers.
