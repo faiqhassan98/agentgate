@@ -6,6 +6,8 @@ import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
 import { createSweeper } from './sweeper';
 import { warnIfTrustProxy } from './warnIfTrustProxy';
+import { DbTokenIdentityProvider } from './auth/dbIdentity';
+import type { IdentityProvider } from './auth/identity';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -69,7 +71,23 @@ export async function main(): Promise<void> {
   const sweeper = createSweeper(pool, config);
   sweeper.start();
 
-  const app = createApp(config, pool, catalog.catalog);
+  // In db mode, create the DB-backed identity provider and warn on zero approvers.
+  let idp: IdentityProvider | undefined;
+  if (config.identityMode === 'db') {
+    idp = new DbTokenIdentityProvider(pool, config.tokenHmacPepper!);
+    try {
+      const { rows } = await pool.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM identities WHERE role = 'approver' AND disabled_at IS NULL`,
+      );
+      if (Number(rows[0]?.cnt ?? 0) === 0) {
+        console.warn('WARNING: IDENTITY_TABLE_MODE=db but no active approver identities found — approvals will always fail auth');
+      }
+    } catch (err) {
+      console.warn('WARNING: could not check approver identity count —', (err as Error).message);
+    }
+  }
+
+  const app = createApp(config, pool, catalog.catalog, undefined, undefined, idp);
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? '127.0.0.1';
 

@@ -75,6 +75,17 @@ export interface GatewayConfig {
    * — existing audit rows will not correlate with new ones after a rotation.
    */
   redactionHmacKey: string;
+  /**
+   * Identity source: 'env' (default) uses AGENT_TOKEN/APPROVER_TOKEN env vars;
+   * 'db' uses the identities table with HMAC-SHA256(pepper, token) lookup.
+   */
+  identityMode: 'env' | 'db';
+  /**
+   * HMAC-SHA256 pepper for token hashing in db mode (TOKEN_HMAC_PEPPER, >= 32 chars).
+   * Must differ from AUDIT_HMAC_KEYS and REDACTION_HMAC_KEY. Only set when identityMode='db'.
+   * Rotation procedure: re-create all identities with manage-identity; old tokens are invalidated.
+   */
+  tokenHmacPepper?: string;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -129,33 +140,58 @@ function parsePayloadKeyRing(keysStr: string, activeId: string): KeyRing<Buffer>
 
 /** Loads and validates all required env vars. Throws on any problem. */
 export function loadConfig(): GatewayConfig {
-  const required = [
-    'AGENT_ID', 'AGENT_TOKEN',
-    'APPROVER_ID', 'APPROVER_TOKEN',
+  const get = (k: string): string => (process.env[k] ?? '').trim();
+
+  const identityModeRaw = get('IDENTITY_TABLE_MODE');
+  const identityMode: 'env' | 'db' = identityModeRaw === 'db' ? 'db' : 'env';
+
+  if (identityMode === 'db') {
+    // db mode: refuse env-token vars to prevent silent dual auth.
+    const conflicts = ['AGENT_TOKEN', 'APPROVER_TOKEN', 'AGENT_ID', 'APPROVER_ID'].filter(k => get(k) !== '');
+    if (conflicts.length > 0) {
+      throw new Error(`IDENTITY_TABLE_MODE=db must not coexist with: ${conflicts.join(', ')}`);
+    }
+  }
+
+  const baseRequired = [
     'AUDIT_HMAC_KEYS', 'AUDIT_HMAC_ACTIVE_KEY_ID',
     'PAYLOAD_KEYS', 'PAYLOAD_ACTIVE_KEY_ID',
     'DATABASE_URL',
   ] as const;
 
-  const get = (k: string): string => (process.env[k] ?? '').trim();
+  const envModeRequired = identityMode === 'env'
+    ? (['AGENT_ID', 'AGENT_TOKEN', 'APPROVER_ID', 'APPROVER_TOKEN'] as const)
+    : ([] as const);
 
-  const missing = required.filter(k => !get(k));
+  const missing = ([...envModeRequired, ...baseRequired] as readonly string[]).filter(k => !get(k));
   if (missing.length) throw new Error(`Missing required env vars: ${missing.join(', ')}`);
 
-  const agentId       = get('AGENT_ID');
-  const agentToken    = get('AGENT_TOKEN');
-  const approverId    = get('APPROVER_ID');
-  const approverToken = get('APPROVER_TOKEN');
-  const databaseUrl   = get('DATABASE_URL');
+  const databaseUrl = get('DATABASE_URL');
 
-  if (agentToken.length < 32) throw new Error('AGENT_TOKEN must be at least 32 characters');
-  if (approverToken.length < 32) throw new Error('APPROVER_TOKEN must be at least 32 characters');
-  if (agentToken === approverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
-  if (agentId === approverId) throw new Error('AGENT_ID and APPROVER_ID must differ');
-  if (agentId.length > 128) throw new Error('AGENT_ID must be at most 128 characters');
-  if (approverId.length > 128) throw new Error('APPROVER_ID must be at most 128 characters');
-  if (/[\x00-\x1f\x7f]/.test(agentId)) throw new Error('AGENT_ID must not contain control characters');
-  if (/[\x00-\x1f\x7f]/.test(approverId)) throw new Error('APPROVER_ID must not contain control characters');
+  // Identity-mode-specific identity fields
+  let agentId = '';
+  let agentTokenHash: Buffer = Buffer.alloc(32);
+  let approverId = '';
+  let approverTokenHash: Buffer = Buffer.alloc(32);
+
+  if (identityMode === 'env') {
+    agentId       = get('AGENT_ID');
+    const agentToken    = get('AGENT_TOKEN');
+    approverId    = get('APPROVER_ID');
+    const approverToken = get('APPROVER_TOKEN');
+
+    if (agentToken.length < 32) throw new Error('AGENT_TOKEN must be at least 32 characters');
+    if (approverToken.length < 32) throw new Error('APPROVER_TOKEN must be at least 32 characters');
+    if (agentToken === approverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
+    if (agentId === approverId) throw new Error('AGENT_ID and APPROVER_ID must differ');
+    if (agentId.length > 128) throw new Error('AGENT_ID must be at most 128 characters');
+    if (approverId.length > 128) throw new Error('APPROVER_ID must be at most 128 characters');
+    if (/[\x00-\x1f\x7f]/.test(agentId)) throw new Error('AGENT_ID must not contain control characters');
+    if (/[\x00-\x1f\x7f]/.test(approverId)) throw new Error('APPROVER_ID must not contain control characters');
+
+    agentTokenHash    = hashToken(agentToken);
+    approverTokenHash = hashToken(approverToken);
+  }
 
   const auditHmacKeys = parseHmacKeyRing(get('AUDIT_HMAC_KEYS'), get('AUDIT_HMAC_ACTIVE_KEY_ID'));
   const payloadKeys   = parsePayloadKeyRing(get('PAYLOAD_KEYS'), get('PAYLOAD_ACTIVE_KEY_ID'));
@@ -254,14 +290,27 @@ export function loadConfig(): GatewayConfig {
     }
   }
 
+  let tokenHmacPepper: string | undefined;
+  if (identityMode === 'db') {
+    const raw = get('TOKEN_HMAC_PEPPER');
+    if (!raw) throw new Error('Missing required env vars: TOKEN_HMAC_PEPPER');
+    if (raw.length < 32) throw new Error('TOKEN_HMAC_PEPPER must be at least 32 characters');
+    for (const [id, v] of auditHmacKeys.keys) {
+      if (v === raw) throw new Error(`TOKEN_HMAC_PEPPER must differ from AUDIT_HMAC_KEYS entry '${id}'`);
+    }
+    if (raw === redactionHmacKey) throw new Error('TOKEN_HMAC_PEPPER must differ from REDACTION_HMAC_KEY');
+    tokenHmacPepper = raw;
+  }
+
   return {
-    agentId, agentTokenHash: hashToken(agentToken),
-    approverId, approverTokenHash: hashToken(approverToken),
+    agentId, agentTokenHash,
+    approverId, approverTokenHash,
     auditHmacKeys, payloadKeys,
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
     dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
     sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
+    identityMode, tokenHmacPepper,
   };
 }
 

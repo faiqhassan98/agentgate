@@ -11,6 +11,12 @@ export interface Identity {
 
 export interface IdentityProvider {
   identify(req: Request): Promise<Identity | null>;
+  /**
+   * When true, authenticate() will call gate.peekLimit() BEFORE identify() to
+   * prevent invalid-token floods from amplifying into DB queries. Only set this
+   * on providers whose identify() makes a DB call.
+   */
+  requiresPreAuthGate?: boolean;
 }
 
 function extractBearer(req: Request): string | null {

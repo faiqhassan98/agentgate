@@ -14,7 +14,8 @@
     "test:integration": "jest integration --runInBand",
     "migrate": "node scripts/migrate.js",
     "verify-chain": "node dist/cli/verify-chain.js",
-    "export-head": "node dist/cli/export-head.js"
+    "export-head": "node dist/cli/export-head.js",
+    "manage-identity": "node dist/cli/manage-identity.js"
   },
   "keywords": [],
   "author": "",

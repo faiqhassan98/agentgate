@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { resetAndMigrate } from './helpers/migrate';
 import { adminSeed } from './helpers/adminSeed';
 import { appendAuditEvent, loadChain } from '../src/audit/writer';
-import { verifyChain, createChainVerifier } from '../src/audit/chain';
+import { verifyChain, createChainVerifier, GENESIS_HASH, AUDIT_EVENT_TYPES } from '../src/audit/chain';
 import { reconcileRunsWithChain } from '../src/audit/reconcile';
 import { exportChainHead } from '../src/audit/export';
 import { runVerify } from '../src/cli/verify-chain';
@@ -996,12 +996,7 @@ describe('event_type constraint parity', () => {
     expect(matches).not.toBeNull();
     const dbTypes = new Set(matches!.map(s => s.slice(1, -1)));
 
-    const tsTypes: ReadonlySet<string> = new Set([
-      'proposed', 'executing', 'escalated', 'blocked',
-      'approved', 'rejected', 'expired', 'executed', 'failed',
-      'idempotency_mismatch', 'idempotency_mismatch_capped',
-      'outcome_unknown', 'approval_hash_mismatch', 'detail_viewed',
-    ]);
+    const tsTypes: ReadonlySet<string> = new Set(AUDIT_EVENT_TYPES);
 
     expect(dbTypes).toEqual(tsTypes);
   });
@@ -1106,6 +1101,106 @@ describe('agentgate_verifier role', () => {
     } finally {
       await client.query('RESET ROLE').catch(() => { /* ignore */ });
       client.release();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Identity events + verify-chain
+// ---------------------------------------------------------------------------
+
+describe('verify-chain: identity events are chained and verifiable', () => {
+  it('verify-chain passes after a full identity lifecycle (create, rotate, commit, disable)', async () => {
+    const PEPPER_LOCAL = 'local-pepper-32-chars-identity!!';
+
+    function hmacTok(tok: string): Buffer {
+      return require('node:crypto').createHmac('sha256', PEPPER_LOCAL).update(tok).digest();
+    }
+
+    function makeToken() {
+      return require('node:crypto').randomBytes(32).toString('hex');
+    }
+
+    // Insert identity
+    const id = 'vc-ident-1';
+    const t1 = makeToken();
+    const t2 = makeToken();
+    await pool.query(
+      `INSERT INTO identities (id, role, token_hash) VALUES ($1, 'agent', $2)`,
+      [id, hmacTok(t1)],
+    );
+
+    // Append identity events in order: created, rotated, committed, disabled
+    const events: Array<{ eventType: string; extraSetup?: () => Promise<void> }> = [
+      { eventType: 'identity_created' },
+      {
+        eventType: 'identity_rotated',
+        extraSetup: async () => {
+          await pool.query(`UPDATE identities SET token_next_hash = $2 WHERE id = $1`, [id, hmacTok(t2)]);
+        },
+      },
+      {
+        eventType: 'identity_committed',
+        extraSetup: async () => {
+          await pool.query(
+            `UPDATE identities SET token_hash = token_next_hash, token_next_hash = NULL WHERE id = $1`, [id],
+          );
+        },
+      },
+      {
+        eventType: 'identity_disabled',
+        extraSetup: async () => {
+          await pool.query(`UPDATE identities SET disabled_at = clock_timestamp() WHERE id = $1`, [id]);
+        },
+      },
+    ];
+
+    for (const { eventType, extraSetup } of events) {
+      if (extraSetup) await extraSetup();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await appendAuditEvent(client, {
+          actionRunId: null,
+          eventType,
+          actorId: id,
+          toolName: 'manage-identity',
+          payloadHash: GENESIS_HASH,
+          metadata: { identity_id: id, role: 'agent', by: 'test' },
+        }, keyRing);
+        await client.query('COMMIT');
+      } finally {
+        client.release();
+      }
+    }
+
+    // Verify the chain
+    const result = await runVerify({
+      databaseUrl: verifierDbUrl,
+      keyRing,
+      batch: 100,
+      headFile: null,
+    });
+    expect(result.exitCode).toBe(0);
+
+    // Tamper with one identity event and verify it's caught
+    const { rows } = await pool.query<{ seq_no: string }>(
+      `SELECT seq_no FROM audit_events WHERE actor_id = $1 AND event_type = 'identity_created'`,
+      [id],
+    );
+    if (rows[0]) {
+      await adminSeed(pool,
+        `UPDATE audit_events SET actor_id = 'tampered' WHERE seq_no = $1`,
+        [rows[0].seq_no],
+      );
+      const tampered = await runVerify({
+        databaseUrl: verifierDbUrl,
+        keyRing,
+        batch: 100,
+        headFile: null,
+      });
+      expect(tampered.exitCode).toBe(1);
+      expect(JSON.parse(tampered.output).ok).toBe(false);
     }
   });
 });

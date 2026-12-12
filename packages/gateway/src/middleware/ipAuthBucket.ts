@@ -6,6 +6,11 @@ const IP_BUCKET_IDLE_TTL_MS = 10 * 60 * 1000; // 10 min
 
 export interface AuthFailureGate {
   onAuthFailure(req: Request): { limited: boolean; retryAfterSec: number };
+  /**
+   * Checks whether the IP is already rate-limited WITHOUT consuming a token.
+   * Used to skip the DB identity lookup when the IP is already over its limit.
+   */
+  peekLimit(req: Request): { limited: boolean; retryAfterSec: number };
 }
 
 export interface IpAuthBucketConfig {
@@ -87,6 +92,18 @@ export function createIpAuthBucket(config: IpAuthBucketConfig): IpAuthBucket {
       }
 
       entry.tokens -= 1;
+      return { limited: false, retryAfterSec: 0 };
+    },
+
+    peekLimit(req: Request): { limited: boolean; retryAfterSec: number } {
+      const ip = req.ip ?? '0.0.0.0';
+      const now = performance.now();
+      const existing = buckets.get(ip);
+      if (!existing) return { limited: false, retryAfterSec: 0 };
+      if (now - existing.lastAccessMs > IP_BUCKET_IDLE_TTL_MS) return { limited: false, retryAfterSec: 0 };
+      if (existing.tokens < 1) {
+        return { limited: true, retryAfterSec: Math.ceil(60 / config.perMinute) };
+      }
       return { limited: false, retryAfterSec: 0 };
     },
   };

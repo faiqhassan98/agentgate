@@ -271,6 +271,80 @@ describe('loadConfig', () => {
       expect(() => loadConfig()).not.toThrow();
     });
   });
+
+  // --- IDENTITY_TABLE_MODE=db ---
+  const dbFull: Record<string,string> = {
+    AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+    PAYLOAD_KEYS: `k1:${ENC_KEY_HEX}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
+    DATABASE_URL: 'postgres://localhost/test',
+    REDACTION_HMAC_KEY: REDACTION_KEY,
+    IDENTITY_TABLE_MODE: 'db',
+    TOKEN_HMAC_PEPPER: 'test-token-pepper-at-least-32ch!!',
+  };
+
+  it('db mode: refuses to boot if AGENT_TOKEN is set', () => {
+    withEnv({ ...dbFull, AGENT_TOKEN: 'some-token-that-is-32-chars-long' }, () => {
+      expect(() => loadConfig()).toThrow(/AGENT_TOKEN/);
+    });
+  });
+
+  it('db mode: refuses to boot if APPROVER_TOKEN is set', () => {
+    withEnv({ ...dbFull, APPROVER_TOKEN: 'some-token-32charslong!!' + '12345678' }, () => {
+      expect(() => loadConfig()).toThrow(/APPROVER_TOKEN/);
+    });
+  });
+
+  it('db mode: refuses to boot if AGENT_ID is set', () => {
+    withEnv({ ...dbFull, AGENT_ID: 'some-agent' }, () => {
+      expect(() => loadConfig()).toThrow(/AGENT_ID/);
+    });
+  });
+
+  it('db mode: refuses to boot if APPROVER_ID is set', () => {
+    withEnv({ ...dbFull, APPROVER_ID: 'some-approver' }, () => {
+      expect(() => loadConfig()).toThrow(/APPROVER_ID/);
+    });
+  });
+
+  it('db mode: requires TOKEN_HMAC_PEPPER', () => {
+    withEnv({ ...dbFull, TOKEN_HMAC_PEPPER: undefined }, () => {
+      expect(() => loadConfig()).toThrow(/TOKEN_HMAC_PEPPER/);
+    });
+  });
+
+  it('db mode: TOKEN_HMAC_PEPPER must be >= 32 chars', () => {
+    withEnv({ ...dbFull, TOKEN_HMAC_PEPPER: 'short' }, () => {
+      expect(() => loadConfig()).toThrow(/TOKEN_HMAC_PEPPER must be at least 32/);
+    });
+  });
+
+  it('db mode: TOKEN_HMAC_PEPPER must differ from audit key', () => {
+    withEnv({ ...dbFull, TOKEN_HMAC_PEPPER: AUDIT_KEY }, () => {
+      expect(() => loadConfig()).toThrow(/TOKEN_HMAC_PEPPER must differ from AUDIT_HMAC_KEYS/);
+    });
+  });
+
+  it('db mode: TOKEN_HMAC_PEPPER must differ from REDACTION_HMAC_KEY', () => {
+    withEnv({ ...dbFull, TOKEN_HMAC_PEPPER: REDACTION_KEY }, () => {
+      expect(() => loadConfig()).toThrow(/TOKEN_HMAC_PEPPER must differ from REDACTION_HMAC_KEY/);
+    });
+  });
+
+  it('db mode: succeeds with valid config', () => {
+    withEnv({ ...dbFull }, () => {
+      const c = loadConfig();
+      expect(c.identityMode).toBe('db');
+      expect(c.tokenHmacPepper).toBe('test-token-pepper-at-least-32ch!!');
+    });
+  });
+
+  it('env mode: identityMode defaults to env', () => {
+    withFull({}, () => {
+      const c = loadConfig();
+      expect(c.identityMode).toBe('env');
+      expect(c.tokenHmacPepper).toBeUndefined();
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

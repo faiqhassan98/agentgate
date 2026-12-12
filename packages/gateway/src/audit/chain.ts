@@ -6,8 +6,40 @@ export const GENESIS_HASH = '0'.repeat(64);
 /** Increment when the hashedContent canonical form changes. */
 export const CURRENT_HASH_VERSION = 1;
 
+/** All recognised audit event types. Must stay in sync with the DB CHECK constraint. */
+export type AuditEventType =
+  | 'proposed' | 'executing' | 'escalated' | 'blocked'
+  | 'approved' | 'rejected' | 'expired' | 'executed' | 'failed'
+  | 'idempotency_mismatch' | 'idempotency_mismatch_capped'
+  | 'outcome_unknown' | 'approval_hash_mismatch'
+  | 'detail_viewed'
+  | 'identity_created' | 'identity_rotated' | 'identity_committed' | 'identity_disabled';
+
+/** Sorted array for parity tests (DB constraint vs TypeScript union). */
+export const AUDIT_EVENT_TYPES: readonly AuditEventType[] = [
+  'approval_hash_mismatch',
+  'approved',
+  'blocked',
+  'detail_viewed',
+  'escalated',
+  'executed',
+  'executing',
+  'expired',
+  'failed',
+  'idempotency_mismatch',
+  'idempotency_mismatch_capped',
+  'identity_committed',
+  'identity_created',
+  'identity_disabled',
+  'identity_rotated',
+  'outcome_unknown',
+  'proposed',
+  'rejected',
+];
+
 export interface AuditEventInput {
-  actionRunId: string;
+  /** null only for identity_created / identity_rotated / identity_committed / identity_disabled events */
+  actionRunId: string | null;
   eventType: string;
   actorId: string;
   toolName: string;
