@@ -1,0 +1,86 @@
+/**
+ * export-head: writes the current audit chain head to a signed JSON file.
+ *
+ * Uses DATABASE_URL (the full gateway URL — this operation requires read access
+ * to audit_chain_head and audit_events, and uses the audit HMAC keys to sign).
+ *
+ * Usage: export-head --out <file>
+ *
+ * Exit codes:
+ *   0 — success (JSON written to --out, same JSON printed to stdout without secrets)
+ *   2 — usage / config / connection error (message on stderr)
+ */
+
+import { Pool } from 'pg';
+import { exportChainHead } from '../audit/export';
+
+function parseArgs(argv: string[]): { out: string } | null {
+  const args = argv.slice(2);
+  let out: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--out' && i + 1 < args.length) {
+      out = args[++i] ?? null;
+    } else {
+      return null;
+    }
+  }
+  if (!out) return null;
+  return { out };
+}
+
+function loadKeyRing(): { keys: Map<string, string>; activeKeyId: string } | string {
+  const keysStr = (process.env['AUDIT_HMAC_KEYS'] ?? '').trim();
+  const activeId = (process.env['AUDIT_HMAC_ACTIVE_KEY_ID'] ?? '').trim();
+  if (!keysStr || !activeId) return 'AUDIT_HMAC_KEYS and AUDIT_HMAC_ACTIVE_KEY_ID must be set';
+  const keys = new Map<string, string>();
+  for (const entry of keysStr.split(',')) {
+    const colonIdx = entry.indexOf(':');
+    if (colonIdx === -1) return `AUDIT_HMAC_KEYS: malformed entry (expected id:key)`;
+    const id = entry.slice(0, colonIdx).trim();
+    const raw = entry.slice(colonIdx + 1);
+    if (raw.length < 32) return `AUDIT_HMAC_KEYS: key for ID '${id}' must be at least 32 characters`;
+    keys.set(id, raw);
+  }
+  if (!keys.has(activeId)) return `AUDIT_HMAC_ACTIVE_KEY_ID '${activeId}' is not in AUDIT_HMAC_KEYS`;
+  return { keys, activeKeyId: activeId };
+}
+
+async function main(): Promise<void> {
+  const opts = parseArgs(process.argv);
+  if (!opts) {
+    process.stderr.write('Usage: export-head --out <file>\n');
+    process.exit(2);
+  }
+
+  const dbUrl = (process.env['DATABASE_URL'] ?? '').trim();
+  if (!dbUrl) {
+    process.stderr.write('DATABASE_URL not set\n');
+    process.exit(2);
+  }
+
+  const keyRingResult = loadKeyRing();
+  if (typeof keyRingResult === 'string') {
+    process.stderr.write(keyRingResult + '\n');
+    process.exit(2);
+  }
+
+  const pool = new Pool({ connectionString: dbUrl, max: 1 });
+  try {
+    const exported = await exportChainHead(pool, keyRingResult, opts.out);
+    // Print the export object without the signature (it's a secret MAC value derived from the key).
+    // The file on disk has the full object including signature for verification.
+    const { signature: _sig, ...publicFields } = exported;
+    process.stdout.write(JSON.stringify({ ...publicFields, signature: '[written to file]' }, null, 2) + '\n');
+    process.exit(0);
+  } catch (err) {
+    process.stderr.write(`Error: ${(err as Error).message}\n`);
+    process.exit(2);
+  } finally {
+    await pool.end();
+  }
+}
+
+main().catch((err: unknown) => {
+  process.stderr.write(`Fatal: ${(err as Error).message}\n`);
+  process.exit(2);
+});

@@ -34,7 +34,10 @@ export function approvalRouter(service: ApprovalService): express.Router {
 
   router.get('/:id/detail', requireRole('approver'), async (req, res, next): Promise<void> => {
     try {
-      const result = await service.getDetail({ correlationId: req.params['id'] as string });
+      const result = await service.getDetail({
+        correlationId: req.params['id'] as string,
+        approverId: req.identity.actorId,
+      });
       switch (result.kind) {
         case 'not_found':
           res.status(404).json({ error: 'NOT_FOUND' }); return;
@@ -42,6 +45,8 @@ export function approvalRouter(service: ApprovalService): express.Router {
           res.status(409).json({ error: ReasonCode.PAYLOAD_INTEGRITY_FAILED }); return;
         case 'decrypt_error':
           res.status(500).json({ error: 'internal' }); return;
+        case 'audit_error':
+          res.status(503).json({ error: 'internal' }); return;
         case 'found':
           res.setHeader('Cache-Control', 'no-store');
           res.status(200).json({

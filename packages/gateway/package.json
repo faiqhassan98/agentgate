@@ -12,7 +12,9 @@
     "start": "node dist/server.js",
     "test": "jest --testPathIgnorePatterns integration",
     "test:integration": "jest integration --runInBand",
-    "migrate": "node scripts/migrate.js"
+    "migrate": "node scripts/migrate.js",
+    "verify-chain": "node dist/cli/verify-chain.js",
+    "export-head": "node dist/cli/export-head.js"
   },
   "keywords": [],
   "author": "",

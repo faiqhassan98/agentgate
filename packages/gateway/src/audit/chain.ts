@@ -64,21 +64,66 @@ export function chainEvent(
 
 export type VerifyResult = { valid: true; count: number; head: string } | { valid: false; brokenAtSeq: number; why: string };
 
-/** Walks the chain by prev-hash linkage, in seq order. */
-export function verifyChain(events: ChainedEvent[], keyRing: KeyRing<string>): VerifyResult {
+export interface ChainVerifier {
+  /**
+   * Feeds a page of events (must be sorted ascending by seq_no, contiguous with prior pages).
+   * Returns null while the chain remains valid, or a failure result immediately on first bad event.
+   */
+  feed(page: ChainedEvent[]): VerifyResult | null;
+  /** Returns the final result after all pages have been fed. */
+  finish(): VerifyResult;
+}
+
+/** Creates an incremental verifier that accepts pages of events across multiple feed() calls. */
+export function createChainVerifier(keyRing: KeyRing<string>): ChainVerifier {
   let prev = GENESIS_HASH;
   let prevSeq = 0;
-  for (const e of [...events].sort((a, b) => a.seqNo - b.seqNo)) {
-    if (e.seqNo !== prevSeq + 1) return { valid: false, brokenAtSeq: e.seqNo, why: 'sequence gap (row deleted?)' };
-    if (e.prevEventHash !== prev) return { valid: false, brokenAtSeq: e.seqNo, why: 'prev_event_hash mismatch' };
-    // Fail closed on any hash_version the code does not recognise.
-    if (e.hashVersion !== 1) return { valid: false, brokenAtSeq: e.seqNo, why: `unknown hash_version ${e.hashVersion}` };
-    const key = keyRing.keys.get(e.hmacKeyId);
-    if (!key) return { valid: false, brokenAtSeq: e.seqNo, why: `unknown hmac_key_id '${e.hmacKeyId}'` };
-    const { eventHash, ...rest } = e;
-    if (hmacHex(key, hashedContent(rest)) !== eventHash) return { valid: false, brokenAtSeq: e.seqNo, why: 'event_hash mismatch (row altered)' };
-    prev = eventHash;
-    prevSeq = e.seqNo;
-  }
-  return { valid: true, count: events.length, head: prev };
+  let total = 0;
+  let failure: VerifyResult | null = null;
+
+  return {
+    feed(page: ChainedEvent[]): VerifyResult | null {
+      if (failure) return failure;
+      for (const e of [...page].sort((a, b) => a.seqNo - b.seqNo)) {
+        if (e.seqNo !== prevSeq + 1) {
+          failure = { valid: false, brokenAtSeq: e.seqNo, why: 'sequence gap (row deleted?)' };
+          return failure;
+        }
+        if (e.prevEventHash !== prev) {
+          failure = { valid: false, brokenAtSeq: e.seqNo, why: 'prev_event_hash mismatch' };
+          return failure;
+        }
+        if (e.hashVersion !== 1) {
+          failure = { valid: false, brokenAtSeq: e.seqNo, why: `unknown hash_version ${e.hashVersion}` };
+          return failure;
+        }
+        const key = keyRing.keys.get(e.hmacKeyId);
+        if (!key) {
+          failure = { valid: false, brokenAtSeq: e.seqNo, why: `unknown hmac_key_id '${e.hmacKeyId}'` };
+          return failure;
+        }
+        const { eventHash, ...rest } = e;
+        if (hmacHex(key, hashedContent(rest)) !== eventHash) {
+          failure = { valid: false, brokenAtSeq: e.seqNo, why: 'event_hash mismatch (row altered)' };
+          return failure;
+        }
+        prev = eventHash;
+        prevSeq = e.seqNo;
+        total++;
+      }
+      return null;
+    },
+    finish(): VerifyResult {
+      if (failure) return failure;
+      return { valid: true, count: total, head: prev };
+    },
+  };
+}
+
+/** Walks the chain by prev-hash linkage, in seq order. Wrapper around createChainVerifier. */
+export function verifyChain(events: ChainedEvent[], keyRing: KeyRing<string>): VerifyResult {
+  const verifier = createChainVerifier(keyRing);
+  const result = verifier.feed(events);
+  if (result) return result;
+  return verifier.finish();
 }

@@ -149,7 +149,45 @@ Note: an agent can trip it deliberately (DoS on that tool) — accepted and docu
 - **Guard test** (`test/app-clock-guard.test.ts`): fails CI on any new `new Date(` or
   `Date.now(` in `src/` outside the allowlist.
 
-## 10. Milestones
+## 10. Verification and export
+
+### Chain verification
+
+`createChainVerifier(keyRing)` accepts pages of events via `feed(page)` and finishes with
+`finish()`. Each call to `feed` resumes from the previous `prevHash`/`prevSeq`, so callers can
+paginate without reloading the full chain. `verifyChain` is a wrapper for single-pass use.
+
+The `verify-chain` CLI runs all verify steps inside **one REPEATABLE READ READ ONLY
+transaction** so that concurrent appends cannot cause false mismatches. Steps:
+1. Keyset pagination (`WHERE seq_no > $last ORDER BY seq_no LIMIT $batch`).
+2. After all pages: compare with `audit_chain_head` (seq_no and hash must match).
+3. If `--head <file>`: verify file signature (HMAC re-derivation), then check the DB event
+   at `exported.seq_no` has the matching `event_hash`. A missing event means tail truncation.
+4. `reconcileRunsWithChain`: finds runs whose `current_state` differs from the `metadata.to`
+   field of their most recent state-changing audit event.
+5. ROLLBACK the read-only transaction.
+
+Connection: `DATABASE_URL_VERIFIER` only; missing → exit 2. The `agentgate_verifier` DB role
+has SELECT on `audit_events` and `audit_chain_head`, and column-level SELECT on `action_runs`
+excluding `payload_encrypted` and `payload_key_id`.
+
+### Head export
+
+`export-head` CLI writes `{seq_no, event_hash, hmac_key_id, signature_key_id, exported_at, signature}`.
+Signature = `HMAC-SHA256(active_audit_key, canonicalize(fields_above_without_signature))`.
+The file is written as `<path>.tmp` at mode 0600, then renamed into place so the final path
+is never world-readable even transiently.
+
+**Security note**: the host running `verify-chain` / `export-head` holds `AUDIT_HMAC_KEYS`,
+which is the same key used to forge a chain. Exported heads must be stored off the database
+host (e.g. a CI artifact, cold storage) so an attacker who compromises the DB cannot also
+forge a matching export.
+
+Tail truncation without an export file is not detectable: a prefix of the chain forms a valid
+sub-chain. With an exported head, truncation is detected because the event at the exported
+`seq_no` is missing from the DB.
+
+## 11. Milestones
 
 ### Weekend 1 — DONE
 Schema + triggers + roles + chain head; pure state machine; CAS repository; queue cleanup;
@@ -163,8 +201,18 @@ canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property an
 - [ ] Policy engine with all 8 rules (§6) + rate cap atomic upsert + escalation cap + grind cap
 - [x] Recursive HMAC redaction (§2.10)
 - [ ] TTL expiry job (applies `expire` via `applyEvent`; also purges `rate_cap` rows older than 1 hour)
-- [ ] Chain-head export (write head hash to an external file/artifact periodically)
-- [ ] `verify-chain` CLI command — must load all rows from `audit_events`, compute the chain head via `verifyChain`, then compare it against both the live `audit_chain_head.event_hash` row AND the exported head file; a mismatch in either is a verification failure
+- [x] Chain-head export (`export-head` CLI + `src/audit/export.ts`): signed JSON
+  `{seq_no, event_hash, hmac_key_id, signature_key_id, exported_at, signature}`, written
+  atomically via temp file at mode 0600 then rename. Signature = HMAC-SHA256 of the
+  canonical form; `exported_at` from DB `clock_timestamp()`. See §verification.
+- [x] `verify-chain` CLI command: incremental `createChainVerifier` (feed/finish) across
+  keyset-paginated pages inside a single REPEATABLE READ READ ONLY transaction.
+  Checks chain continuity, `audit_chain_head`, optional `--head` file (signature + hash
+  comparison), and `reconcileRunsWithChain`. Exit 0 = valid, 1 = failed, 2 = config error.
+  Uses `DATABASE_URL_VERIFIER` only (never the privileged URL). See §verification.
+- [x] `detail_viewed` audit event: written at most once per (run, approver) per 60 s
+  (flood protection via `clock_timestamp()`); entire flow — lock, flood check, audit write,
+  decrypt, hash verify — in one transaction. Audit failure → 503, no payload returned.
 - [ ] Integration tests for each endpoint — route handlers must return 409 (not 500) for `STATE_CONFLICT` and `INVALID_TRANSITION` reason codes
 
 ### Weekend 3 — GitHub connector + failure injection

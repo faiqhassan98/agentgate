@@ -1,0 +1,297 @@
+/**
+ * verify-chain: streaming audit chain verifier.
+ *
+ * Reads DATABASE_URL_VERIFIER to connect as the read-only agentgate_verifier role.
+ * Runs inside a single REPEATABLE READ READ ONLY transaction for a consistent snapshot.
+ *
+ * Exit codes:
+ *   0 — chain is valid, reconcile clean
+ *   1 — verification failed (JSON on stdout)
+ *   2 — usage / config / connection error (message on stderr)
+ */
+
+import { Pool } from 'pg';
+import { createReadStream } from 'node:fs';
+import { createChainVerifier } from '../audit/chain';
+import type { ChainedEvent } from '../audit/chain';
+import { reconcileRunsWithChain } from '../audit/reconcile';
+import type { ChainHeadExport } from '../audit/export';
+import { canonicalize, hmacHex } from '../audit/canonical';
+
+// ---------------------------------------------------------------------------
+// Parse argv
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv: string[]): { batch: number; headFile: string | null } | null {
+  let batch = 1000;
+  let headFile: string | null = null;
+  const args = argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--batch' && i + 1 < args.length) {
+      batch = Number(args[++i]);
+      if (!Number.isInteger(batch) || batch < 1) return null;
+    } else if (args[i] === '--head' && i + 1 < args.length) {
+      headFile = args[++i] ?? null;
+    } else {
+      return null;
+    }
+  }
+  return { batch, headFile };
+}
+
+// ---------------------------------------------------------------------------
+// Load audit key ring from env (AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID)
+// ---------------------------------------------------------------------------
+
+function loadKeyRing(): { keys: Map<string, string>; activeKeyId: string } | string {
+  const keysStr = (process.env['AUDIT_HMAC_KEYS'] ?? '').trim();
+  const activeId = (process.env['AUDIT_HMAC_ACTIVE_KEY_ID'] ?? '').trim();
+  if (!keysStr || !activeId) return 'AUDIT_HMAC_KEYS and AUDIT_HMAC_ACTIVE_KEY_ID must be set';
+  const keys = new Map<string, string>();
+  for (const entry of keysStr.split(',')) {
+    const colonIdx = entry.indexOf(':');
+    if (colonIdx === -1) return `AUDIT_HMAC_KEYS: malformed entry (expected id:key)`;
+    const id = entry.slice(0, colonIdx).trim();
+    const raw = entry.slice(colonIdx + 1);
+    if (raw.length < 32) return `AUDIT_HMAC_KEYS: key for ID '${id}' must be at least 32 characters`;
+    keys.set(id, raw);
+  }
+  if (!keys.has(activeId)) return `AUDIT_HMAC_ACTIVE_KEY_ID '${activeId}' is not in AUDIT_HMAC_KEYS`;
+  return { keys, activeKeyId: activeId };
+}
+
+// ---------------------------------------------------------------------------
+// Load and verify an exported head file
+// ---------------------------------------------------------------------------
+
+async function loadAndVerifyHeadFile(
+  filePath: string,
+  keys: Map<string, string>,
+): Promise<ChainHeadExport | { error: string }> {
+  let content = '';
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(filePath, { encoding: 'utf8' });
+    stream.on('data', (chunk) => { content += chunk; });
+    stream.on('end', resolve);
+    stream.on('error', reject);
+  });
+
+  let parsed: ChainHeadExport;
+  try {
+    parsed = JSON.parse(content) as ChainHeadExport;
+  } catch {
+    return { error: 'head file: invalid JSON' };
+  }
+
+  const sigKey = keys.get(parsed.signature_key_id);
+  if (!sigKey) {
+    return { error: `unverifiable head: unknown signature_key_id '${parsed.signature_key_id}'` };
+  }
+
+  const canonical = canonicalize({
+    event_hash: parsed.event_hash,
+    exported_at: parsed.exported_at,
+    hmac_key_id: parsed.hmac_key_id,
+    seq_no: parsed.seq_no,
+    signature_key_id: parsed.signature_key_id,
+  });
+  const expectedSig = hmacHex(sigKey, canonical);
+  if (expectedSig !== parsed.signature) {
+    return { error: 'head file: signature verification failed (tampered)' };
+  }
+
+  return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+async function main(): Promise<void> {
+  const opts = parseArgs(process.argv);
+  if (!opts) {
+    process.stderr.write('Usage: verify-chain [--batch <n>] [--head <file>]\n');
+    process.exit(2);
+  }
+
+  const dbUrl = (process.env['DATABASE_URL_VERIFIER'] ?? '').trim();
+  if (!dbUrl) {
+    process.stderr.write('DATABASE_URL_VERIFIER not set\n');
+    process.exit(2);
+  }
+
+  const keyRingResult = loadKeyRing();
+  if (typeof keyRingResult === 'string') {
+    process.stderr.write(keyRingResult + '\n');
+    process.exit(2);
+  }
+  const keyRing = keyRingResult;
+
+  // Load and verify head file before connecting to DB.
+  let exportedHead: ChainHeadExport | null = null;
+  if (opts.headFile) {
+    const headResult = await loadAndVerifyHeadFile(opts.headFile, keyRing.keys);
+    if ('error' in headResult) {
+      process.stdout.write(JSON.stringify({ ok: false, reason: headResult.error }) + '\n');
+      process.exit(1);
+    }
+    exportedHead = headResult;
+  }
+
+  const pool = new Pool({ connectionString: dbUrl, max: 1 });
+  const client = await pool.connect().catch((err: unknown) => {
+    process.stderr.write(`Connection failed: ${(err as Error).message}\n`);
+    process.exit(2);
+  });
+
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+
+    const verifier = createChainVerifier(keyRing);
+    let lastSeq = 0;
+    let totalCount = 0;
+
+    // Keyset-paginate through audit_events.
+    while (true) {
+      const { rows } = await client.query<{
+        seq_no: string; action_run_id: string; event_type: string; actor_id: string;
+        tool_name: string; payload_hash: string; payload_redacted: unknown;
+        metadata: unknown; prev_event_hash: string; event_hash: string;
+        hmac_key_id: string; created_at: Date; hash_version: number;
+      }>(
+        `SELECT seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
+                payload_redacted, metadata, prev_event_hash, event_hash,
+                hmac_key_id, created_at, hash_version
+         FROM audit_events
+         WHERE seq_no > $1
+         ORDER BY seq_no
+         LIMIT $2`,
+        [lastSeq, opts.batch],
+      );
+      if (rows.length === 0) break;
+
+      const page: ChainedEvent[] = rows.map(r => ({
+        seqNo: Number(r.seq_no),
+        actionRunId: r.action_run_id,
+        eventType: r.event_type,
+        actorId: r.actor_id,
+        toolName: r.tool_name,
+        payloadHash: r.payload_hash,
+        payloadRedacted: r.payload_redacted ?? undefined,
+        metadata: r.metadata ?? undefined,
+        prevEventHash: r.prev_event_hash,
+        eventHash: r.event_hash,
+        hmacKeyId: r.hmac_key_id,
+        createdAt: new Date(r.created_at).toISOString(),
+        hashVersion: r.hash_version,
+      }));
+
+      const feedResult = verifier.feed(page);
+      if (feedResult && !feedResult.valid) {
+        await client.query('ROLLBACK');
+        process.stdout.write(JSON.stringify({ ok: false, brokenAtSeq: feedResult.brokenAtSeq, reason: feedResult.why }) + '\n');
+        process.exit(1);
+      }
+
+      lastSeq = page[page.length - 1]!.seqNo;
+      totalCount += page.length;
+    }
+
+    const chainResult = verifier.finish();
+    if (!chainResult.valid) {
+      await client.query('ROLLBACK');
+      process.stdout.write(JSON.stringify({ ok: false, brokenAtSeq: chainResult.brokenAtSeq, reason: chainResult.why }) + '\n');
+      process.exit(1);
+    }
+
+    // Compare with audit_chain_head.
+    const { rows: headRows } = await client.query<{ seq_no: string; event_hash: string }>(
+      'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1',
+    );
+    if (!headRows[0]) {
+      await client.query('ROLLBACK');
+      process.stdout.write(JSON.stringify({ ok: false, reason: 'audit_chain_head missing' }) + '\n');
+      process.exit(1);
+    }
+    const dbHead = { seqNo: Number(headRows[0].seq_no), eventHash: headRows[0].event_hash };
+
+    if (dbHead.seqNo !== lastSeq) {
+      await client.query('ROLLBACK');
+      process.stdout.write(JSON.stringify({
+        ok: false,
+        reason: `audit_chain_head seq_no ${dbHead.seqNo} does not match last event seq_no ${lastSeq}`,
+      }) + '\n');
+      process.exit(1);
+    }
+    if (dbHead.eventHash !== chainResult.head) {
+      await client.query('ROLLBACK');
+      process.stdout.write(JSON.stringify({
+        ok: false,
+        reason: 'audit_chain_head event_hash does not match computed chain head',
+      }) + '\n');
+      process.exit(1);
+    }
+
+    // Check exported head file (if provided).
+    if (exportedHead) {
+      if (dbHead.seqNo < exportedHead.seq_no) {
+        await client.query('ROLLBACK');
+        process.stdout.write(JSON.stringify({
+          ok: false,
+          reason: `DB head seq_no ${dbHead.seqNo} is behind exported head seq_no ${exportedHead.seq_no} — tail truncated?`,
+        }) + '\n');
+        process.exit(1);
+      }
+
+      // Re-read the event at the exported seq_no to compare hashes.
+      const { rows: exportedRows } = await client.query<{ event_hash: string }>(
+        'SELECT event_hash FROM audit_events WHERE seq_no = $1',
+        [exportedHead.seq_no],
+      );
+      if (!exportedRows[0]) {
+        await client.query('ROLLBACK');
+        process.stdout.write(JSON.stringify({
+          ok: false,
+          reason: `event at exported seq_no ${exportedHead.seq_no} not found — tail truncated`,
+        }) + '\n');
+        process.exit(1);
+      }
+      if (exportedRows[0].event_hash !== exportedHead.event_hash) {
+        await client.query('ROLLBACK');
+        process.stdout.write(JSON.stringify({
+          ok: false,
+          reason: `event_hash at seq_no ${exportedHead.seq_no} does not match exported head — chain was replaced`,
+        }) + '\n');
+        process.exit(1);
+      }
+    }
+
+    // Reconcile runs with chain.
+    const mismatches = await reconcileRunsWithChain(client);
+    await client.query('ROLLBACK'); // read-only, rollback to release the transaction
+
+    if (mismatches.length > 0) {
+      process.stdout.write(JSON.stringify({
+        ok: false,
+        reason: 'run/state mismatch detected',
+        mismatches,
+      }) + '\n');
+      process.exit(1);
+    }
+
+    process.stdout.write(JSON.stringify({ ok: true, count: totalCount }) + '\n');
+    process.exit(0);
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    process.stderr.write(`Error: ${(err as Error).message}\n`);
+    process.exit(2);
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+
+main().catch((err: unknown) => {
+  process.stderr.write(`Fatal: ${(err as Error).message}\n`);
+  process.exit(2);
+});

@@ -1,15 +1,10 @@
--- Docker local-dev init script.
--- Runs once when the postgres data directory is first initialised.
--- Sets the dev password for agentgate_app.
--- NEVER commit a production password here.
+-- Development-only login users. NEVER reference in migrations.
+-- Run manually: psql -f scripts/init-dev.sql (after migrations have run).
 
+-- Login for agentgate_verifier (read-only verify-chain role).
+-- Password is dev-only; production systems must use a secrets manager.
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gateway_role') THEN
-    CREATE ROLE gateway_role NOLOGIN;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agentgate_app') THEN
-    CREATE ROLE agentgate_app LOGIN IN ROLE gateway_role;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'verifier_dev') THEN
+    CREATE USER verifier_dev WITH PASSWORD 'verifier_dev_password' IN ROLE agentgate_verifier;
   END IF;
 END $$;
-
-ALTER ROLE agentgate_app PASSWORD 'dev-change-me-in-prod';

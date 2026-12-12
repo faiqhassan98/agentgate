@@ -37,13 +37,15 @@ export type GetStatusResult =
 
 export interface GetDetailInput {
   correlationId: string;
+  approverId: string;
 }
 
 export type GetDetailResult =
   | { kind: 'found'; payload: unknown; bindingHash: string; catalogVersion: string | null; toolName: string; actionClass: string; actorId: string; ttlExpiresAt: Date | null }
   | { kind: 'not_found' }
   | { kind: 'integrity_failed' }
-  | { kind: 'decrypt_error' };
+  | { kind: 'decrypt_error' }
+  | { kind: 'audit_error' };
 
 export interface ApproveInput {
   approverId: string;

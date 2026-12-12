@@ -635,6 +635,82 @@ describe('POST /actions — different tool_name with same key is always a mismat
 });
 
 // ---------------------------------------------------------------------------
+// detail_viewed audit event
+// ---------------------------------------------------------------------------
+describe('GET /approval/:id/detail — detail_viewed audit event', () => {
+  it('first read on a pending run writes one detail_viewed event', async () => {
+    const { correlationId, id } = await seedPendingRun({});
+    const res = await request(makeApp())
+      .get(`/approval/${correlationId}/detail`)
+      .set(approverHeaders());
+    expect(res.status).toBe(200);
+
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'detail_viewed' AND action_run_id = $1`,
+      [id],
+    );
+    expect(Number(rows[0].cnt)).toBe(1);
+  });
+
+  it('immediate re-read within flood window writes no additional detail_viewed event', async () => {
+    const { correlationId, id } = await seedPendingRun({});
+    const app = makeApp();
+
+    await request(app).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    await request(app).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'detail_viewed' AND action_run_id = $1`,
+      [id],
+    );
+    // Only one event should exist — the second read was within the 60s flood window
+    expect(Number(rows[0].cnt)).toBe(1);
+  });
+
+  it('detail_viewed event is not written for non-pending_approval runs', async () => {
+    const { correlationId, hash, id } = await seedPendingRun({});
+    const app = makeApp();
+
+    // Approve it first
+    await request(app)
+      .post(`/approval/${correlationId}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+
+    // Now detail is not served (run is approved, returns 404)
+    const res = await request(app)
+      .get(`/approval/${correlationId}/detail`)
+      .set(approverHeaders());
+    expect(res.status).toBe(404);
+
+    // No detail_viewed event should have been written
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE event_type = 'detail_viewed' AND action_run_id = $1`,
+      [id],
+    );
+    expect(Number(rows[0].cnt)).toBe(0);
+  });
+
+  it('detail_viewed metadata carries approver_id', async () => {
+    const { correlationId, id } = await seedPendingRun({});
+    await request(makeApp())
+      .get(`/approval/${correlationId}/detail`)
+      .set(approverHeaders());
+
+    const { rows } = await pool.query<{ metadata: Record<string, unknown> }>(
+      `SELECT metadata FROM audit_events
+       WHERE event_type = 'detail_viewed' AND action_run_id = $1`,
+      [id],
+    );
+    expect(rows[0]).toBeDefined();
+    expect(rows[0]!.metadata['approver_id']).toBe(APPROVER_ID);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Item 4: getDetail integrity — tampered payload_hash
 // ---------------------------------------------------------------------------
 describe('GET /approval/:id/detail — payload_hash tamper detected', () => {

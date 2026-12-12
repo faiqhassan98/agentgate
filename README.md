@@ -55,11 +55,46 @@ npm start
 - **Integration**: 100 concurrent appends → one valid chain; rollback leaves no gap; triggers refuse
   mutation even for the admin role; concurrent approve/reject → exactly one wins.
 
+## Audit chain verification
+
+The audit chain can be verified offline without a privileged DB connection.
+Two CLI commands are provided (run `npm run build` first):
+
+```bash
+# Export the current chain head (signed JSON) for external storage
+DATABASE_URL=<gateway-url> \
+AUDIT_HMAC_KEYS=k1:<key> \
+AUDIT_HMAC_ACTIVE_KEY_ID=k1 \
+  node dist/cli/export-head.js --out /path/to/head.json
+
+# Verify the full chain against the exported head
+DATABASE_URL_VERIFIER=<verifier-url> \
+AUDIT_HMAC_KEYS=k1:<key> \
+AUDIT_HMAC_ACTIVE_KEY_ID=k1 \
+  node dist/cli/verify-chain.js --head /path/to/head.json
+
+# Or via npm scripts:
+npm run verify-chain -- --head /path/to/head.json
+npm run export-head -- --out /path/to/head.json
+```
+
+`DATABASE_URL_VERIFIER` should use the `agentgate_verifier` DB role (migration 016 creates it).
+That role has SELECT-only grants; it cannot see `payload_encrypted` or `payload_key_id`.
+
+**Exit codes**: 0 = chain valid, 1 = verification failed (JSON on stdout), 2 = config error.
+
+> **Security note**: the host running verify/export holds `AUDIT_HMAC_KEYS`, which can forge a
+> chain. Store exported head files off the database host (CI artifact, cold storage) so a DB
+> compromise alone is not sufficient to cover tampering.
+
+Tail truncation **without a head file** is not detectable — a prefix of the chain is itself valid.
+With an exported head, truncation is caught when the event at `exported.seq_no` is missing from DB.
+
 ## Known limits (so far)
 
 - A DB superuser can still drop the triggers. The HMAC key makes that rewrite *detectable*;
-  exporting the chain head externally (Weekend 2) makes it *provable*.
-- Policy rules, auth, encrypted payload storage, redaction and connectors land in Weekends 2–3.
+  exporting the chain head externally (done in Weekend 2) makes it *provable*.
+- Policy rules, connectors, and the Next.js UI land in Weekends 3–4.
 
 ## Limitations to understand before deploying
 

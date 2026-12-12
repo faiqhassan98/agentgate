@@ -55,57 +55,111 @@ async function getStatus(pool: Pool, input: GetStatusInput): Promise<GetStatusRe
 }
 
 async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<GetDetailResult> {
-  const { rows } = await pool.query<{
-    actor_id: string; idempotency_key: string; payload_encrypted: Buffer | null;
-    payload_hash: string; payload_key_id: string | null;
-    tool_name: string; action_class: string; catalog_version: string | null;
-    ttl_expires_at: Date | null; current_state: string;
-  }>(
-    `SELECT actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
-            tool_name, action_class, catalog_version, ttl_expires_at, current_state
-     FROM action_runs WHERE correlation_id = $1`,
-    [input.correlationId],
-  );
-  if (!rows[0]) return { kind: 'not_found' };
-  const r = rows[0];
-
-  if (r.current_state !== 'pending_approval') return { kind: 'not_found' };
-  if (!r.payload_encrypted) return { kind: 'not_found' };
-
-  const catalogVersion = r.catalog_version ?? null;
-  let plaintext: string;
+  const client: PoolClient = await connectFromPool(pool);
   try {
-    const aad = makeAad(r.actor_id, r.idempotency_key, r.tool_name, catalogVersion);
-    const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
-    plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
+    await client.query('BEGIN');
+
+    // Lock the run row for the duration of the flood check + audit write.
+    const { rows } = await client.query<{
+      id: string; actor_id: string; idempotency_key: string;
+      payload_encrypted: Buffer | null;
+      payload_hash: string; payload_key_id: string | null;
+      tool_name: string; action_class: string; catalog_version: string | null;
+      ttl_expires_at: Date | null; current_state: string;
+    }>(
+      `SELECT id, actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
+              tool_name, action_class, catalog_version, ttl_expires_at, current_state
+       FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
+      [input.correlationId],
+    );
+    if (!rows[0]) {
+      await client.query('ROLLBACK');
+      return { kind: 'not_found' };
+    }
+    const r = rows[0];
+
+    if (r.current_state !== 'pending_approval') {
+      await client.query('ROLLBACK');
+      return { kind: 'not_found' };
+    }
+    if (!r.payload_encrypted) {
+      await client.query('ROLLBACK');
+      return { kind: 'not_found' };
+    }
+
+    // Flood protection: at most one detail_viewed per (run, approver) per 60 seconds (DB time).
+    const { rows: floodRows } = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_events
+       WHERE action_run_id = $1 AND event_type = 'detail_viewed' AND actor_id = $2
+         AND created_at > clock_timestamp() - INTERVAL '60 seconds'`,
+      [r.id, input.approverId],
+    );
+    const recentCount = Number(floodRows[0].cnt);
+
+    if (recentCount === 0) {
+      // Write detail_viewed audit event. Fail closed: if this throws, no payload is returned.
+      try {
+        await appendAuditEvent(client, {
+          actionRunId: r.id,
+          eventType: 'detail_viewed',
+          actorId: input.approverId,
+          toolName: r.tool_name,
+          // No payload is exposed by this event; use all-zeros as a neutral sentinel
+          // that satisfies the '^[0-9a-f]{64}$' DB constraint.
+          payloadHash: '0'.repeat(64),
+          metadata: { approver_id: input.approverId },
+        }, config.auditHmacKeys);
+      } catch (auditErr) {
+        console.error('detail_viewed audit write failed for correlation_id', input.correlationId, (auditErr as Error).message);
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        return { kind: 'audit_error' };
+      }
+    }
+
+    const catalogVersion = r.catalog_version ?? null;
+    let plaintext: string;
+    try {
+      const aad = makeAad(r.actor_id, r.idempotency_key, r.tool_name, catalogVersion);
+      const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
+      plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
+    } catch (err) {
+      console.error('decryptPayload failed for correlation_id', input.correlationId, (err as Error).message);
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      return { kind: 'decrypt_error' };
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(plaintext);
+    } catch (err) {
+      console.error('JSON.parse failed for correlation_id', input.correlationId, (err as Error).message);
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      return { kind: 'decrypt_error' };
+    }
+
+    if (bindingHash(r.tool_name, catalogVersion, payload) !== r.payload_hash) {
+      console.error('PAYLOAD_INTEGRITY_FAILED for correlation_id', input.correlationId);
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      return { kind: 'integrity_failed' };
+    }
+
+    await client.query('COMMIT');
+    return {
+      kind: 'found',
+      payload,
+      bindingHash: r.payload_hash,
+      catalogVersion,
+      toolName: r.tool_name,
+      actionClass: r.action_class,
+      actorId: r.actor_id,
+      ttlExpiresAt: r.ttl_expires_at,
+    };
   } catch (err) {
-    console.error('decryptPayload failed for correlation_id', input.correlationId, (err as Error).message);
-    return { kind: 'decrypt_error' };
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    client.release();
   }
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(plaintext);
-  } catch (err) {
-    console.error('JSON.parse failed for correlation_id', input.correlationId, (err as Error).message);
-    return { kind: 'decrypt_error' };
-  }
-
-  if (bindingHash(r.tool_name, catalogVersion, payload) !== r.payload_hash) {
-    console.error('PAYLOAD_INTEGRITY_FAILED for correlation_id', input.correlationId);
-    return { kind: 'integrity_failed' };
-  }
-
-  return {
-    kind: 'found',
-    payload,
-    bindingHash: r.payload_hash,
-    catalogVersion,
-    toolName: r.tool_name,
-    actionClass: r.action_class,
-    actorId: r.actor_id,
-    ttlExpiresAt: r.ttl_expires_at,
-  };
 }
 
 async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: ApproveInput): Promise<ApproveResult> {
