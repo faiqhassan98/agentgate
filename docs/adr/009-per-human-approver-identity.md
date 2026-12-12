@@ -1,6 +1,6 @@
 # ADR 009 — Per-human approver identity via IdentityProvider
 
-**Status:** Proposed
+**Status:** Accepted (implemented in Prompt 6)
 
 ## Context
 
@@ -15,53 +15,105 @@ fact. This is acceptable for a single-operator deployment but inadequate when:
 
 ## Decision
 
-Introduce an `IdentityProvider` interface that the gateway calls during the
-approval flow to resolve an incoming credential to a typed identity:
+Introduce an `IdentityProvider` interface and an `identities` table (migration 017).
+
+**IdentityProvider interface** (`src/auth/identity.ts`):
 
 ```typescript
-export interface HumanIdentity {
-  kind: 'human';
-  personId: string;   // stable, non-reusable identifier (e.g. sub from OIDC)
-  displayName?: string;
+export interface IdentityProvider {
+  identify(req: Request): Promise<Identity | null>;
+  requiresPreAuthGate?: boolean; // set true for DB-backed providers
 }
 
-export interface IdentityProvider {
-  resolveApprover(credential: string): Promise<HumanIdentity | null>;
+export interface Identity {
+  actorId: string;
+  role: 'agent' | 'approver';
 }
 ```
 
-The gateway wires this in at startup. The default implementation (`StaticIdentityProvider`)
-reconstructs the existing behaviour: one token maps to one `APPROVER_ID`.
-A `JwtIdentityProvider` (future) validates an OIDC access token and extracts
-the `sub` claim as `personId`.
+**Identity modes** (controlled by `IDENTITY_TABLE_MODE`):
 
-The `approverId` written to the audit log and to `action_runs.approved_by`
-becomes `identity.personId`, not a shared credential identifier.
+- `env` (default): `EnvTokenIdentityProvider` — existing behaviour, two static
+  bearer tokens from env vars. Unchanged from v0.1.
+- `db`: `DbTokenIdentityProvider` — tokens are managed via the `manage-identity`
+  CLI; each identity has its own bearer token.
+
+**Token hashing** (`db` mode): tokens are `randomBytes(32).toString('hex')`
+(256-bit entropy). The hash stored in the DB is `HMAC-SHA256(TOKEN_HMAC_PEPPER, token)`.
+The pepper binds all hashes to the deployment, protecting against a DB-only
+credential leak. It does **not** protect against offline brute-force: tokens are
+256-bit random so brute-force is infeasible regardless. This is defence-in-depth,
+not the primary security control. Rotating the pepper invalidates all tokens; the
+rotation procedure is: re-create all identities with `npm run manage-identity`.
+
+**Token rotation** (two-slot): each identity has `token_hash` (active) and
+`token_next_hash` (staging). Rotation: `rotate` stages a new token; `commit`
+promotes it and clears the old one. Both slots are queried on each request so
+the transition window has zero downtime.
+
+**Identity state machine** (enforced by DB trigger):
+- `id`, `role`, `created_at` are immutable.
+- `token_hash` changes only via `commit` (must equal `old.token_next_hash`).
+- `token_next_hash`: NULL → value (rotate), value → NULL (commit clear only).
+- Rotate-twice (value → different value) is rejected.
+- `disabled_at`: NULL → timestamp (disable). Re-enable is rejected.
+- DELETE is rejected unconditionally.
+
+**Auth path** (db mode):
+1. IP gate `peekLimit()` checked before the DB lookup (requires `requiresPreAuthGate = true`
+   on `DbTokenIdentityProvider`). Already-limited IPs are rejected with 429 without hitting
+   the DB, preventing invalid-token floods from amplifying into DB queries.
+2. Compute `HMAC(pepper, incoming_token)` once.
+3. `SELECT … WHERE (token_hash = $1 OR token_next_hash = $1) AND disabled_at IS NULL`.
+4. `timingSafeEqual` on fetched hash as defence-in-depth (always evaluated even if match found).
+5. DB unavailable → 503, never 401.
+
+**Identity audit events**: `identity_created`, `identity_rotated`, `identity_committed`,
+`identity_disabled` are chained audit events written by the `manage-identity` CLI in the
+same transaction as the identity change. `audit_events.action_run_id` is nullable only
+for these four types (enforced by DB CHECK constraint).
+
+**Self-approval prevention**: `state-machine/machine.ts` checks `approverId === run.actorId`
+and the DB has `CHECK (approved_by <> actor_id)` on `action_runs`.
+
+**manage-identity CLI** (`npm run manage-identity`):
+- Commands: `create <id> --role <agent|approver>`, `rotate <id>`, `commit <id>`,
+  `disable <id>`, `list`.
+- Uses `DATABASE_ADMIN_URL` (superuser), never `DATABASE_URL`.
+- New token printed once to stdout or `--token-file <path>` (created mode 0600, `wx` flag).
+- Never logs tokens or hashes; `list` never shows hashes.
 
 ## Consequences
 
 **Good:**
-- Each approval/rejection carries the identity of the specific person who acted.
-- Revoking one person's access does not affect others.
-- The gateway interface is stable; the identity mechanism is a plug-in.
+- Each identity has its own token; individual access can be revoked without
+  rekeying all approvers.
+- Each approval carries the specific `actorId` of the person who acted.
+- Tokens are ephemeral bearer credentials; rotation requires no redeployment.
+- The state machine and DB triggers make identity mutations auditable and
+  tamper-resistant.
 
 **Neutral:**
-- The `IdentityProvider` contract must be stable before v0.1 ships connectors;
-  changing `approverId` semantics after audit events exist breaks chain verification.
+- `env` mode is unchanged; existing deployments are unaffected.
+- `db` mode adds `TOKEN_HMAC_PEPPER` as an operational requirement.
 
-**Bad / deferred:**
-- `StaticIdentityProvider` is the only implementation shipped in v0.1. The JWT
-  implementation requires an OIDC issuer and token introspection, which are
-  out of scope until Weekend 3.
-- UI builders must pass a per-human credential on each approval request rather than
-  a single shared bearer token; this changes the UI integration contract.
+**Honest limits:**
+- No auth cache: every request queries the DB. Acceptable at the expected
+  request rate for a human-approval workflow.
+- Tokens are 256-bit random; `TOKEN_HMAC_PEPPER` is defence-in-depth, not the
+  primary security control.
+- No OIDC/JWT integration in v0.1; identities are created and managed manually
+  by an operator with `DATABASE_ADMIN_URL`.
+- `env` mode will be refused in production (Prompt 7).
 
 ## Alternatives considered
 
-**Multiple static tokens (one per human):** simple but requires redeployment to
-add/remove approvers, and credentials still need rotating on departure. Rejected
-in favour of a plug-in model that can grow to OIDC without changing the API.
+**Multiple static env tokens:** simple but requires redeployment to add/remove
+approvers, and credentials still need rotating on departure. Rejected.
 
 **Session cookies:** shifts the auth boundary to the UI tier and requires CSRF
-protection. Rejected; agentgate is a backend service and should stay credential-
-agnostic at its boundary.
+protection. Rejected; agentgate is a backend service.
+
+**bcrypt/argon2 for token storage:** tokens are 256-bit random so a preimage
+attack is infeasible. HMAC(pepper, token) is constant-time, adds no latency, and
+achieves the same goal of binding hashes to the deployment. Accepted.

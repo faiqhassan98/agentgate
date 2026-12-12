@@ -98,7 +98,7 @@ export interface RunVerifyOpts {
    * Transaction isolation level. Defaults to 'REPEATABLE READ'.
    * Settable in tests to verify the snapshot guarantee is load-bearing.
    */
-  isolationLevel?: string;
+  isolationLevel?: 'REPEATABLE READ' | 'READ COMMITTED';
 }
 
 export interface RunVerifyResult {

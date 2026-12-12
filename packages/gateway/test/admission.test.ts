@@ -134,18 +134,18 @@ describe('createActorThrottle', () => {
     const throttle = createActorThrottle({ maxInFlightPerActor: 2, bucketCapacity: 100, bucketRefillPerSec: 100 });
     const next = jest.fn();
     const res1 = makeRes(), res2 = makeRes();
-    throttle(makeThrottleReq('a1'), res1 as unknown as Response, next as NextFunction);
-    throttle(makeThrottleReq('a1'), res2 as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a1'), res1 as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a1'), res2 as unknown as Response, next as NextFunction);
     expect(next).toHaveBeenCalledTimes(2);
   });
 
   it('blocks the third request from the same actor and returns 429', () => {
     const throttle = createActorThrottle({ maxInFlightPerActor: 2, bucketCapacity: 100, bucketRefillPerSec: 100 });
     const next = jest.fn();
-    throttle(makeThrottleReq('a2'), makeRes() as unknown as Response, next as NextFunction);
-    throttle(makeThrottleReq('a2'), makeRes() as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a2'), makeRes() as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a2'), makeRes() as unknown as Response, next as NextFunction);
     const res3 = makeRes();
-    throttle(makeThrottleReq('a2'), res3 as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a2'), res3 as unknown as Response, next as NextFunction);
     expect(res3._status).toBe(429);
     expect(res3._body).toMatchObject({ error: ReasonCode.RATE_LIMITED });
     expect(res3._headers['Retry-After']).toBe('1');
@@ -156,14 +156,14 @@ describe('createActorThrottle', () => {
     const throttle = createActorThrottle({ maxInFlightPerActor: 1, bucketCapacity: 100, bucketRefillPerSec: 100 });
     const next = jest.fn();
     // agent fills its slot
-    throttle(makeThrottleReq('agent-001'), makeRes() as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('agent-001'), makeRes() as unknown as Response, next as NextFunction);
     // second agent request is blocked
     const agentRes = makeRes();
-    throttle(makeThrottleReq('agent-001'), agentRes as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('agent-001'), agentRes as unknown as Response, next as NextFunction);
     expect(agentRes._status).toBe(429);
     // approver has its own independent counter — still passes
     const approverRes = makeRes();
-    throttle(
+    throttle.handler(
       { identity: { actorId: 'approver-001', role: 'approver' } } as unknown as Request,
       approverRes as unknown as Response,
       next as NextFunction,
@@ -177,12 +177,12 @@ describe('createActorThrottle', () => {
     const next = jest.fn();
 
     const res1 = makeRes();
-    throttle(makeThrottleReq('a3'), res1 as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a3'), res1 as unknown as Response, next as NextFunction);
     expect(next).toHaveBeenCalledTimes(1);
 
     // second request blocked while first is in-flight
     const res2 = makeRes();
-    throttle(makeThrottleReq('a3'), res2 as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a3'), res2 as unknown as Response, next as NextFunction);
     expect(res2._status).toBe(429);
 
     // first response closes → counter decrements
@@ -190,7 +190,7 @@ describe('createActorThrottle', () => {
 
     // now a new request passes
     const res3 = makeRes();
-    throttle(makeThrottleReq('a3'), res3 as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a3'), res3 as unknown as Response, next as NextFunction);
     expect(res3._status).toBe(0); // passed
     expect(next).toHaveBeenCalledTimes(2);
   });
@@ -200,11 +200,11 @@ describe('createActorThrottle', () => {
     const throttle = createActorThrottle({ maxInFlightPerActor: 100, bucketCapacity: 2, bucketRefillPerSec: 0 });
     const next = jest.fn();
     // consume both tokens (use different res objects so in-flight doesn't block)
-    const r1 = makeRes(); throttle(makeThrottleReq('a4'), r1 as unknown as Response, next as NextFunction); r1._close();
-    const r2 = makeRes(); throttle(makeThrottleReq('a4'), r2 as unknown as Response, next as NextFunction); r2._close();
+    const r1 = makeRes(); throttle.handler(makeThrottleReq('a4'), r1 as unknown as Response, next as NextFunction); r1._close();
+    const r2 = makeRes(); throttle.handler(makeThrottleReq('a4'), r2 as unknown as Response, next as NextFunction); r2._close();
     // now bucket empty
     const r3 = makeRes();
-    throttle(makeThrottleReq('a4'), r3 as unknown as Response, next as NextFunction);
+    throttle.handler(makeThrottleReq('a4'), r3 as unknown as Response, next as NextFunction);
     expect(r3._status).toBe(429);
     expect(r3._headers['Retry-After']).toBeTruthy();
     expect(next).toHaveBeenCalledTimes(2);
