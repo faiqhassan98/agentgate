@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import type { Request } from 'express';
 import type { Pool } from 'pg';
 import type { IdentityProvider, Identity, Role } from './identity';
@@ -10,7 +11,7 @@ const AUTH_CACHE_TTL_MAX_MS = 30_000;
 
 interface CacheEntry {
   identity: Identity;
-  expiresAt: number; // Date.now() value
+  expiresAt: number; // performance.now() value (monotonic)
 }
 
 function loadCacheTtlMs(): number {
@@ -86,7 +87,7 @@ export class DbTokenIdentityProvider implements IdentityProvider {
     const key = hmacToken(this.pepper, token).toString('hex');
     const entry = this.cache.get(key);
     if (!entry) return undefined;
-    if (Date.now() > entry.expiresAt) {
+    if (performance.now() > entry.expiresAt) {
       this.cache.delete(key);
       return undefined;
     }
@@ -147,6 +148,6 @@ export class DbTokenIdentityProvider implements IdentityProvider {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
     }
-    this.cache.set(key, { identity, expiresAt: Date.now() + this.cacheTtlMs });
+    this.cache.set(key, { identity, expiresAt: performance.now() + this.cacheTtlMs });
   }
 }

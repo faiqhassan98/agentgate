@@ -25,6 +25,7 @@ export async function main(): Promise<void> {
   const catalog = loadCatalog(catalogPath);
   config.catalogVersion = catalog.version;
   console.log(`tool catalog loaded: ${catalog.version.slice(0, 12)}… (${catalogPath})`);
+  catalog.catalog.warnIfMissingAllowlist();
 
   const pool = new Pool({ connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000 });
 

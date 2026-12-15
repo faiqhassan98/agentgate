@@ -1,9 +1,12 @@
 import request from 'supertest';
 import express from 'express';
+import { createHmac } from 'node:crypto';
 import type { Pool } from 'pg';
+import type { Request } from 'express';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { authenticate, requireRole } from '../src/auth/middleware';
 import { EnvTokenIdentityProvider } from '../src/auth/identity';
+import { DbTokenIdentityProvider } from '../src/auth/dbIdentity';
 import { createApp, type AppBundle } from '../src/app';
 import { ToolCatalog } from '../src/tools/registry';
 import { createIpAuthBucket } from '../src/middleware/ipAuthBucket';
@@ -954,5 +957,67 @@ describe('catch-all 404', () => {
   it('unauthenticated request to unknown route → 401 (auth runs first)', async () => {
     const res = await request(app).get('/nope');
     expect(res.status).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DbTokenIdentityProvider — mutation tests
+// Mutation: removing these behaviours must fail the corresponding test.
+// ---------------------------------------------------------------------------
+
+const CACHE_PEPPER = 'mutation-test-pepper-is-32-chars!';
+
+function makeBearerReq(token: string): Request {
+  return { headers: { authorization: `Bearer ${token}` } } as unknown as Request;
+}
+
+describe('DbTokenIdentityProvider — cache TTL expiry (mutation: cache never expires)', () => {
+  it('fromCache returns undefined after the TTL has elapsed', async () => {
+    const token = 'mutation-ttl-token-32-chars-min!!';
+    // Compute the same HMAC that DbTokenIdentityProvider will compute internally
+    // so timingSafeEqual passes and the identity gets cached.
+    const tokenHash = createHmac('sha256', CACHE_PEPPER).update(token).digest();
+
+    const mockPool = {
+      query: jest.fn().mockResolvedValue({
+        rows: [{ id: 'ttl-agent', role: 'agent', token_hash: tokenHash, token_next_hash: null }],
+      }),
+    };
+
+    // 30 ms TTL — large enough to survive the async mock call, short enough to
+    // expire within our test wait below.
+    const provider = new DbTokenIdentityProvider(mockPool as unknown as Pool, CACHE_PEPPER, 30);
+    const req = makeBearerReq(token);
+
+    // identify() populates the cache
+    await provider.identify(req);
+
+    // Immediately after: should be in cache
+    expect(provider.fromCache(req)).not.toBeUndefined();
+
+    // Wait longer than the 30 ms TTL
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+
+    // After TTL: fromCache must return undefined (not the stale identity)
+    expect(provider.fromCache(req)).toBeUndefined();
+  });
+});
+
+describe('DbTokenIdentityProvider — fail-closed on ambiguous identity (mutation: fail-open)', () => {
+  it('returns null when pool returns >1 rows', async () => {
+    const mockPool = {
+      query: jest.fn().mockResolvedValue({
+        rows: [
+          { id: 'dup-a', role: 'agent', token_hash: Buffer.alloc(32), token_next_hash: null },
+          { id: 'dup-b', role: 'agent', token_hash: Buffer.alloc(32), token_next_hash: null },
+        ],
+      }),
+    };
+
+    const provider = new DbTokenIdentityProvider(mockPool as unknown as Pool, CACHE_PEPPER, 0);
+    const result = await provider.identify(makeBearerReq('ambiguous-token-32-chars-min--ok'));
+
+    expect(result).toBeNull();
+    expect(mockPool.query).toHaveBeenCalledTimes(1);
   });
 });

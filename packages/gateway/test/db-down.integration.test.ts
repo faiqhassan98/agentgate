@@ -49,7 +49,15 @@ describe('DB-down: env mode — valid token, DB unavailable on action route', ()
     delete process.env.TOKEN_HMAC_PEPPER;
 
     const cfg = loadConfig();
-    envApp = createApp(cfg, deadPool, new ToolCatalog());
+    // Register a read tool with no resourceKey so all policy rules pass and the
+    // request reaches the DB (where it will fail with 503).
+    const catalog = new ToolCatalog();
+    catalog.register('echo_ok', {
+      actionClass: 'read',
+      riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0, properties: {} },
+    });
+    envApp = createApp(cfg, deadPool, catalog);
   });
 
   afterAll(() => { envApp?.stop(); });
@@ -60,7 +68,7 @@ describe('DB-down: env mode — valid token, DB unavailable on action route', ()
       .set('Authorization', `Bearer ${AGENT_TOKEN}`)
       .send({
         idempotency_key: 'db-down-test-01',
-        tool_name: 'any_tool',
+        tool_name: 'echo_ok',
         payload: {},
       });
     expect(res.status).toBe(503);
@@ -95,7 +103,13 @@ describe('DB-down: db mode — DbTokenIdentityProvider returns 503', () => {
 
     const cfg = loadConfig();
     const idp = new DbTokenIdentityProvider(deadPool, PEPPER, 0); // cache disabled
-    dbApp = createApp(cfg, deadPool, new ToolCatalog(), undefined, undefined, idp);
+    const dbCatalog = new ToolCatalog();
+    dbCatalog.register('echo_ok', {
+      actionClass: 'read',
+      riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, maxProperties: 0, properties: {} },
+    });
+    dbApp = createApp(cfg, deadPool, dbCatalog, undefined, undefined, idp);
   });
 
   afterAll(() => { dbApp?.stop(); });
@@ -107,7 +121,7 @@ describe('DB-down: db mode — DbTokenIdentityProvider returns 503', () => {
       .set('Authorization', `Bearer ${AGENT_TOKEN}`)
       .send({
         idempotency_key: 'db-down-dbmode-01',
-        tool_name: 'any_tool',
+        tool_name: 'echo_ok',
         payload: {},
       });
     expect(res.status).toBe(503);

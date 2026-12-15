@@ -41,6 +41,14 @@ jest.mock('../src/app', () => ({
   })),
 }));
 
+// Mock createSweeper so sweeper timers never fire after tests end.
+jest.mock('../src/sweeper', () => ({
+  createSweeper: jest.fn().mockImplementation(() => ({
+    start: jest.fn(),
+    stop: jest.fn().mockResolvedValue(undefined),
+  })),
+}));
+
 // Mock node:http so server.ts's createServer() returns an object whose
 // listen method we can spy on. The factory closes over mockListen so it
 // picks up whatever jest.fn() was assigned in beforeEach.
@@ -60,6 +68,7 @@ jest.mock('node:http', () => ({
 // main() is importable without side effects because server.ts guards its
 // auto-invocation with `require.main === module`.
 import { main, SERVER_TIMEOUTS } from '../src/server';
+import { join } from 'node:path';
 
 describe('SERVER_TIMEOUTS constants', () => {
   it('headersTimeout is less than requestTimeout (prevents 431 masking request errors)', () => {
@@ -103,6 +112,47 @@ describe('server main() — superuser guard', () => {
     await main();
     expect(mockListen).toHaveBeenCalledTimes(1);
     expect(exitSpy).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// boot warning: warnIfMissingAllowlist wired into main()
+// ---------------------------------------------------------------------------
+describe('server main() — boot warning for missing allowlists', () => {
+  let exitSpy: jest.SpyInstance;
+  let warnSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    mockListen = jest.fn((_port: number, _host: string, cb: () => void) => { cb(); return {} as never; });
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false }] } as QueryResult);
+    exitSpy = jest.spyOn(process, 'exit').mockImplementation((_code?) => {
+      throw new Error(`process.exit(${_code})`);
+    });
+    warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    exitSpy.mockRestore();
+    warnSpy.mockRestore();
+    delete process.env['CATALOG_PATH'];
+  });
+
+  it('logs a JSON warn when booting with tools.json (get_issue lacks resourceAllowlist)', async () => {
+    process.env['CATALOG_PATH'] = join(__dirname, '..', 'config', 'tools.json');
+    await main();
+    const warned = warnSpy.mock.calls.some(
+      args => typeof args[0] === 'string' && args[0].includes('resourceAllowlist'),
+    );
+    expect(warned).toBe(true);
+  });
+
+  it('logs no resourceAllowlist warn when booting with tools.demo.json (all tools allowlisted)', async () => {
+    process.env['CATALOG_PATH'] = join(__dirname, '..', 'config', 'tools.demo.json');
+    await main();
+    const warned = warnSpy.mock.calls.some(
+      args => typeof args[0] === 'string' && args[0].includes('resourceAllowlist'),
+    );
+    expect(warned).toBe(false);
   });
 });
 

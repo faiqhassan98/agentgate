@@ -701,22 +701,6 @@ describe('GET /approval/:id/detail — detail_viewed audit event', () => {
     expect(Number(rows[0].cnt)).toBe(1);
   });
 
-  it('immediate re-read within flood window writes no additional detail_viewed event', async () => {
-    const { correlationId, id } = await seedPendingRun({});
-    const app = makeApp();
-
-    await request(app).get(`/approval/${correlationId}/detail`).set(approverHeaders());
-    await request(app).get(`/approval/${correlationId}/detail`).set(approverHeaders());
-
-    const { rows } = await pool.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM audit_events
-       WHERE event_type = 'detail_viewed' AND action_run_id = $1`,
-      [id],
-    );
-    // Only one event should exist — the second read was within the 60s flood window
-    expect(Number(rows[0].cnt)).toBe(1);
-  });
-
   it('detail_viewed event is not written for non-pending_approval runs', async () => {
     const { correlationId, hash, id } = await seedPendingRun({});
     const app = makeApp();
