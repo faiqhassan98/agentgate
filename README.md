@@ -35,6 +35,22 @@ npm run build
 npm start
 ```
 
+## Tool catalog and resource allowlists
+
+The gateway loads a JSON tool catalog (`packages/gateway/config/tools.json` or `$CATALOG_PATH`).
+Each tool entry can restrict which resource values an agent may target via `resourceAllowlist`.
+
+**`resourceAllowlist` uses exact-match, not prefix-match.**
+When a payload field value is checked against `resourceAllowlist`, the check is:
+```
+allowlist.includes(resolvedResourceKey)
+```
+Entries are exact strings. A payload value of `"my-org/my-repo/subdir"` is **not** allowed by an
+entry of `"my-org/my-repo"` — the two strings are different. Use the exact value the agent will send.
+
+A demo catalog (`packages/gateway/config/tools.demo.json`) shows the three GitHub tools with
+allowlists set to `["demo-org/demo-repo"]`. Copy and edit it to restrict your own deployment.
+
 ## What is in place
 
 | Area | Guarantee | Where |
@@ -62,7 +78,7 @@ Two CLI commands are provided (run `npm run build` first):
 
 ```bash
 # Export the current chain head (signed JSON) for external storage
-DATABASE_URL=<gateway-url> \
+DATABASE_URL_VERIFIER=<verifier-url> \
 AUDIT_HMAC_KEYS=k1:<key> \
 AUDIT_HMAC_ACTIVE_KEY_ID=k1 \
   node dist/cli/export-head.js --out /path/to/head.json
@@ -73,15 +89,16 @@ AUDIT_HMAC_KEYS=k1:<key> \
 AUDIT_HMAC_ACTIVE_KEY_ID=k1 \
   node dist/cli/verify-chain.js --head /path/to/head.json
 
-# Or via npm scripts:
+# Or via npm scripts (DATABASE_URL_VERIFIER must be in the environment):
 npm run verify-chain -- --head /path/to/head.json
 npm run export-head -- --out /path/to/head.json
 ```
 
-`DATABASE_URL_VERIFIER` should use the `agentgate_verifier` DB role (migration 016 creates it).
+Both CLIs use `DATABASE_URL_VERIFIER` (the `agentgate_verifier` read-only role, created by migration 016).
 That role has SELECT-only grants; it cannot see `payload_encrypted` or `payload_key_id`.
+Full gateway access (`DATABASE_URL`) is not required for either operation.
 
-**Exit codes**: 0 = chain valid, 1 = verification failed (JSON on stdout), 2 = config error.
+**Exit codes**: 0 = chain valid, 1 = verification failed (JSON on stdout), 2 = config/connect error, 3 = could not complete after connecting.
 
 > **Security note**: the host running verify/export holds `AUDIT_HMAC_KEYS`, which can forge a
 > chain. Store exported head files off the database host (CI artifact, cold storage) so a DB

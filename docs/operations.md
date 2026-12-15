@@ -13,7 +13,7 @@ tools for use in cron jobs and systemd timers.
 
 | Variable | Required | Description |
 |---|---|---|
-| `DATABASE_URL` | Yes | PostgreSQL connection string (read-only user is sufficient for verify) |
+| `DATABASE_URL_VERIFIER` | Yes | PostgreSQL connection string for the `agentgate_verifier` (read-only) role. Used by both `export-head` and `verify` subcommands. |
 | `AUDIT_HMAC_KEYS` | Yes | Key ring (forwarded to CLI tools) |
 | `AUDIT_HMAC_ACTIVE_KEY_ID` | Yes | Active key ID |
 | `GATEWAY_DIR` | No | Path to `packages/gateway`; defaults to `../packages/gateway` relative to the script |
@@ -46,8 +46,8 @@ scripts/audit-anchor.sh verify /var/lib/agentgate/anchors/audit-head-20260101T00
 **Exit codes:**
 - `0` — chain is valid and matches the head file
 - `1` — chain or head mismatch (possible tampering or truncation)
-- `2` — config error
-- `3` — verification could not complete
+- `2` — config error (missing `DATABASE_URL_VERIFIER` or `GATEWAY_DIR`)
+- `3` — could not complete (DB unreachable, terminated mid-run, or other execution failure)
 
 ### Security note
 

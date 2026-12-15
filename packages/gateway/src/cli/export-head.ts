@@ -1,8 +1,8 @@
 /**
  * export-head: writes the current audit chain head to a signed JSON file.
  *
- * Uses DATABASE_URL (the full gateway URL — this operation requires read access
- * to audit_chain_head and audit_events, and uses the audit HMAC keys to sign).
+ * Uses DATABASE_URL_VERIFIER (the agentgate_verifier read-only role — SELECT on
+ * audit_chain_head and audit_events is sufficient; full gateway access is not needed).
  *
  * Usage: export-head --out <file>
  *
@@ -83,9 +83,9 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  const dbUrl = (process.env['DATABASE_URL'] ?? '').trim();
+  const dbUrl = (process.env['DATABASE_URL_VERIFIER'] ?? '').trim();
   if (!dbUrl) {
-    process.stderr.write('DATABASE_URL not set\n');
+    process.stderr.write('DATABASE_URL_VERIFIER not set\n');
     process.exit(2);
   }
 

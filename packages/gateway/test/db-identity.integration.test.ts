@@ -488,7 +488,76 @@ describe('identity audit events', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 10. Attack tests
+// 10. Migration 018 — UNIQUE hash constraints
+//     Mutation: replacing the UNIQUE constraint with CHECK(true) must fail these tests.
+// ---------------------------------------------------------------------------
+
+describe('migration 018 — UNIQUE on token_hash', () => {
+  it('duplicate token_hash insert is rejected', async () => {
+    const hash = hmacToken(makeToken());
+    await adminPool.query(
+      `INSERT INTO identities (id, role, token_hash) VALUES ($1, 'agent', $2)`,
+      ['uniq-018-a', hash],
+    );
+    await expect(
+      adminPool.query(
+        `INSERT INTO identities (id, role, token_hash) VALUES ($1, 'agent', $2)`,
+        ['uniq-018-b', hash],
+      ),
+    ).rejects.toThrow(/unique|duplicate/i);
+  });
+
+  it('duplicate token_hash insert is rejected even with session_replication_role=replica', async () => {
+    // session_replication_role=replica skips row-level triggers but NOT index constraints.
+    const client = await adminPool.connect();
+    try {
+      await client.query("SET session_replication_role = replica");
+      const hash = hmacToken(makeToken());
+      await client.query(
+        `INSERT INTO identities (id, role, token_hash) VALUES ($1, 'agent', $2)`,
+        ['uniq-018-c', hash],
+      );
+      await expect(
+        client.query(
+          `INSERT INTO identities (id, role, token_hash) VALUES ($1, 'agent', $2)`,
+          ['uniq-018-d', hash],
+        ),
+      ).rejects.toThrow(/unique|duplicate/i);
+    } finally {
+      await client.query("SET session_replication_role = DEFAULT").catch(() => {});
+      client.release();
+    }
+  });
+
+  it('token_next_hash colliding with another identity token_hash is rejected', async () => {
+    const tA = makeToken();
+    const tB = makeToken();
+    const hashA = hmacToken(tA);
+    const hashB = hmacToken(tB);
+
+    // Insert identity A with its own hash
+    await adminPool.query(
+      `INSERT INTO identities (id, role, token_hash) VALUES ($1, 'agent', $2)`,
+      ['uniq-018-e', hashA],
+    );
+    // Insert identity B, then try to rotate B's next hash to A's current hash
+    await adminPool.query(
+      `INSERT INTO identities (id, role, token_hash) VALUES ($1, 'agent', $2)`,
+      ['uniq-018-f', hashB],
+    );
+
+    // Setting token_next_hash = hashA should be rejected (conflicts with identity A's token_hash)
+    await expect(
+      adminPool.query(
+        `UPDATE identities SET token_next_hash = $1 WHERE id = $2`,
+        [hashA, 'uniq-018-f'],
+      ),
+    ).rejects.toThrow(/conflicts|constraint|integrity/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Attack tests
 // ---------------------------------------------------------------------------
 
 describe('attack tests', () => {

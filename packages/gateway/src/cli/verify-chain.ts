@@ -7,7 +7,8 @@
  * Exit codes:
  *   0 — chain is valid, reconcile clean (JSON on stdout)
  *   1 — verification failed (JSON on stdout)
- *   2 — usage / config / connection error (message on stderr)
+ *   2 — usage / config / connection error (never connected to DB)
+ *   3 — could not complete after connecting (e.g. query error, terminated mid-run)
  */
 
 import { readFileSync, existsSync } from 'node:fs';
@@ -102,8 +103,8 @@ export interface RunVerifyOpts {
 }
 
 export interface RunVerifyResult {
-  exitCode: 0 | 1 | 2;
-  /** JSON string for stdout (exitCode 0/1) or error message for stderr (exitCode 2). */
+  exitCode: 0 | 1 | 2 | 3;
+  /** JSON string for stdout (exitCode 0/1) or error message for stderr (exitCode 2/3). */
   output: string;
 }
 
@@ -280,7 +281,8 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
     return { exitCode: 0, output: JSON.stringify({ ok: true, count: totalCount }) };
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    return { exitCode: 2, output: `Error: ${(err as Error).message}` };
+    // exitCode 3: could not complete after connecting (e.g. query error, terminated mid-run)
+    return { exitCode: 3, output: `Error: ${(err as Error).message}` };
   } finally {
     client.release();
     await pool.end();
@@ -317,7 +319,7 @@ async function main(): Promise<void> {
     headFile: opts.headFile,
   });
 
-  if (result.exitCode === 2) {
+  if (result.exitCode === 2 || result.exitCode === 3) {
     process.stderr.write(result.output + '\n');
   } else {
     process.stdout.write(result.output + '\n');

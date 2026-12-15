@@ -87,6 +87,10 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
       return { kind: 'not_found' };
     }
 
+    // Known scaling boundary: the FOR UPDATE lock on the action_runs row is held across
+    // the appendAuditEvent call, which acquires the audit_chain_head lock.  Under heavy
+    // approver-detail load, all concurrent reads for the same run serialise here and also
+    // contend with every other chain append.  Mitigation: shard the chain or batch appends.
     // Write detail_viewed on every detail view. Fail closed: if this throws, no payload is returned.
     try {
       await appendAuditEvent(client, {

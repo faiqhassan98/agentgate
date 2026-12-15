@@ -61,13 +61,17 @@ transaction. Concurrent appends are invisible to the snapshot; they cannot cause
 
 ### D. `DATABASE_URL_VERIFIER` only; no `--db` flag
 
-The verify CLI reads `DATABASE_URL_VERIFIER` from the environment. A `--db` command-line flag is
-intentionally omitted — connection strings on `argv` appear in `ps` output and shell history,
-leaking passwords.
+Both `export-head` and `verify-chain` read `DATABASE_URL_VERIFIER` from the environment.
+A `--db` command-line flag is intentionally omitted — connection strings on `argv` appear in
+`ps` output and shell history, leaking passwords.
+
+`export-head` previously used `DATABASE_URL` (the full app role). It was switched to
+`DATABASE_URL_VERIFIER` because it only needs SELECT on `audit_chain_head` and `audit_events`,
+both of which the verifier role already has.
 
 **Why**: principle of least privilege for operator tooling. The verifier role (`agentgate_verifier`)
-has SELECT-only grants; using a separate URL enforces that the privileged URL is never on the
-command line.
+has SELECT-only grants; using a separate URL enforces that neither CLI ever needs the privileged
+app URL.
 
 ### E. Signed chain-head export
 
@@ -87,17 +91,32 @@ With an exported head, truncation is caught when the event at `exported.seq_no` 
 
 ### F. `detail_viewed` audit event
 
-Written at most once per (run, approver) per 60 seconds. The flood check and audit write happen
-inside the same transaction as the row lock (`SELECT ... FOR UPDATE`) and the payload decrypt.
+Written on **every** detail view (flood window removed in Fix 2/2). The audit write happens inside
+the same transaction as the row lock (`SELECT ... FOR UPDATE`) and the payload decrypt.
 If the audit write fails, the transaction is rolled back and 503 is returned — no payload is
-ever returned without a corresponding audit event. The flood window uses `clock_timestamp()`
-(DB time), not `NOW()` (which freezes at transaction start).
+ever returned without a corresponding audit event.
 
 `payloadHash` for `detail_viewed` is the all-zeros sentinel (`'0' * 64`) because no payload hash
 is applicable; the value satisfies the `'^[0-9a-f]{64}$'` DB constraint.
 
 **Why**: approver access to plaintext payloads must be audited. Fail-closed prevents an audit
 failure from silently returning sensitive data.
+
+### G. Redaction token design notes
+
+Redaction tokens (`hmac:<first 16 hex chars>`) are **deterministic** by design: equal plaintext
+values produce equal tokens, enabling correlation queries across audit rows without exposing the
+value. `REDACTION_HMAC_KEY` must therefore be treated like an audit key — it is sufficient to
+reconstruct the token for any value an attacker already knows.
+
+Strike counts (rate-cap, grind-cap, escalation-cap) are **accumulated over the run's whole
+lifetime**, not reset between approval cycles. A run TTL of at most 7 days bounds the worst-case
+count naturally. This is intentional: an agent that spams detail views cannot reset its strike
+count by cycling through approval states.
+
+An `export-head` on an **empty chain** (no audit events yet) produces `seq_no: 0`,
+`event_hash: <GENESIS_HASH>`, and `hmac_key_id: ""` (empty string). The verify CLI treats a
+genesis export as unconditionally valid — no event lookup is performed for `seq_no = 0`.
 
 ## Consequences
 

@@ -1,4 +1,5 @@
 import { openSync, writeSync, closeSync, renameSync, fsyncSync, unlinkSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
 import { canonicalize, hmacHex } from './canonical';
@@ -90,6 +91,10 @@ export async function exportChainHead(
     if (fd !== null) closeSync(fd);
   }
   renameSync(tmpPath, outputPath);
+
+  // fsync the containing directory so the rename (directory entry update) is durable.
+  const dirFd = openSync(dirname(outputPath), 'r');
+  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
 
   return exportObj;
 }

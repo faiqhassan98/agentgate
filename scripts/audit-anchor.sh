@@ -10,13 +10,14 @@
 #   audit-anchor.sh verify <head-file>
 #       Verifies the full audit chain against the DB and checks the given head
 #       file. Exit 0 = valid, 1 = chain/head mismatch, 2 = config error,
-#       3 if verification cannot complete.
+#       3 if verification cannot complete (DB unreachable, terminated mid-run, etc.).
 #
 # Required env vars:
-#   DATABASE_URL          — connection string for the gateway DB (read-only user)
-#   GATEWAY_DIR           — path to the gateway package (default: same dir as this script/../packages/gateway)
+#   DATABASE_URL_VERIFIER — connection string for the agentgate_verifier (read-only) role
+#                           Used by both export-head and verify subcommands.
 #
 # Optional:
+#   GATEWAY_DIR           — path to packages/gateway (default: same dir as this script/../packages/gateway)
 #   AUDIT_HMAC_KEYS, AUDIT_HMAC_ACTIVE_KEY_ID — forwarded to the CLI tools
 
 set -euo pipefail
@@ -31,8 +32,8 @@ usage() {
 }
 
 check_config() {
-  if [[ -z "${DATABASE_URL:-}" ]]; then
-    echo "ERROR: DATABASE_URL is not set" >&2
+  if [[ -z "${DATABASE_URL_VERIFIER:-}" ]]; then
+    echo "ERROR: DATABASE_URL_VERIFIER is not set" >&2
     exit 2
   fi
   if [[ ! -d "${GATEWAY_DIR}" ]]; then
@@ -60,7 +61,7 @@ cmd_export_head() {
   local out_file="${dest_dir}/audit-head-${timestamp}.json"
 
   # Run export-head CLI; it writes to the given path.
-  if ! (cd "${GATEWAY_DIR}" && npm run export-head -- --output "${out_file}") 2>&1; then
+  if ! (cd "${GATEWAY_DIR}" && npm run export-head -- --out "${out_file}") 2>&1; then
     echo "ERROR: export-head failed" >&2
     exit 3
   fi
@@ -82,8 +83,10 @@ cmd_verify() {
     exit 3
   fi
 
-  # Run verify-chain CLI; exit codes from that tool map directly.
-  # 0 = valid, 1 = chain/head mismatch, 2 = config error.
+  # Run verify-chain CLI.
+  # CLI exit codes: 0 = valid, 1 = chain/head mismatch, 2 = config/connect failure,
+  # 3 = could not complete after connecting.
+  # Script maps: 0→0, 1→1, anything else→3 (execution failure).
   local exit_code=0
   (cd "${GATEWAY_DIR}" && npm run verify-chain -- --head "${head_file}") || exit_code=$?
 
@@ -91,8 +94,6 @@ cmd_verify() {
     echo "Audit chain verified successfully against: ${head_file}"
   elif [[ "${exit_code}" -eq 1 ]]; then
     echo "ERROR: audit chain verification FAILED (chain/head mismatch)" >&2
-  elif [[ "${exit_code}" -eq 2 ]]; then
-    echo "ERROR: verify-chain config error" >&2
   else
     echo "ERROR: verify-chain could not complete (exit ${exit_code})" >&2
     exit 3
