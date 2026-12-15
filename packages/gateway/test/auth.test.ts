@@ -42,11 +42,35 @@ function makeConfig(overrides: Partial<Record<string,string>> = {}): GatewayConf
   }
 }
 
+// All env vars that loadConfig reads — must be cleared before each isolated test run.
+const CONFIG_KEYS = [
+  'AGENT_ID', 'AGENT_TOKEN', 'APPROVER_ID', 'APPROVER_TOKEN',
+  'AUDIT_HMAC_KEYS', 'AUDIT_HMAC_ACTIVE_KEY_ID',
+  'PAYLOAD_KEYS', 'PAYLOAD_ACTIVE_KEY_ID',
+  'DATABASE_URL', 'REDACTION_HMAC_KEY',
+  'IDENTITY_TABLE_MODE', 'TOKEN_HMAC_PEPPER',
+  'TTL_DEFAULT_SECONDS', 'DB_POOL_MAX',
+  'MAX_INFLIGHT_PER_ACTOR', 'RATE_BUCKET_CAPACITY', 'RATE_REFILL_PER_SEC',
+  'EXPIRY_SWEEP_INTERVAL_MS', 'EXPIRY_SWEEP_BATCH_SIZE',
+  'EXECUTING_STALE_SECONDS', 'RETENTION_DAYS',
+  'TRUST_PROXY_HOPS', 'AUTH_FAIL_BURST', 'AUTH_FAIL_PER_MIN',
+  'HSTS', 'AUTH_CACHE_TTL_MS',
+];
+
 function withEnv(vars: Record<string,string|undefined>, fn: () => void) {
   const saved: Record<string,string|undefined> = {};
-  for (const k of Object.keys(vars)) { saved[k] = process.env[k]; if (vars[k] === undefined) delete process.env[k]; else process.env[k] = vars[k]; }
+  // Save and clear ALL config-relevant keys so outer-env values cannot bleed in.
+  for (const k of CONFIG_KEYS) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  // Apply requested overrides.
+  for (const k of Object.keys(vars)) {
+    saved[k] = saved[k] !== undefined ? saved[k] : process.env[k];
+    if (vars[k] === undefined) delete process.env[k]; else process.env[k] = vars[k];
+  }
   try { fn(); } finally {
-    for (const k of Object.keys(saved)) {
+    for (const k of CONFIG_KEYS) {
       if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
     }
   }
@@ -351,16 +375,19 @@ describe('loadConfig', () => {
 // authenticate middleware
 // ---------------------------------------------------------------------------
 describe('authenticate middleware', () => {
-  let app: AppBundle;
+  let app: express.Express;
   let cfg: GatewayConfig;
 
   beforeAll(() => {
     cfg = makeConfig();
-    app = createApp(cfg, stubPool, new ToolCatalog());
-    // Protected test route
+    // Build a minimal express app with just auth middleware + test route.
+    // Not using createApp so /test is registered before any catch-all 404.
+    app = express();
+    app.use(express.json());
+    app.get('/health', (_req, res) => { res.json({ ok: true }); });
+    app.use(authenticate(new EnvTokenIdentityProvider(cfg)));
     app.get('/test', (_req, res) => res.json({ actorId: _req.identity.actorId, role: _req.identity.role }));
   });
-  afterAll(() => { app?.stop(); });
 
   it('returns 401 when Authorization header is missing', async () => {
     const res = await request(app).get('/test');
@@ -663,23 +690,20 @@ describe('createIpAuthBucket', () => {
   });
 
   it('403 (wrong role) does not consume a token', async () => {
-    // burst=2: exhaust with 2 auth failures, then confirm 403 did not consume
+    // burst=2: exhaust with 2 auth failures, then confirm 403 did not consume.
+    // Uses POST /approval/:id/approve which is approver-only via requireRole.
+    const { randomUUID } = await import('node:crypto');
     const cfg = makeConfig({ AUTH_FAIL_BURST: '2', AUTH_FAIL_PER_MIN: '1' });
     const testApp = createApp(cfg, stubPool, new ToolCatalog());
-    // Add an approver-only route for the test
-    testApp.get('/approver-only', (req, res, next) => {
-      if (req.identity?.role !== 'approver') { res.status(403).json({ error: 'Forbidden' }); return; }
-      res.json({ ok: true });
-      void next;
-    });
 
     // Consume 1 token (bad auth)
     await request(testApp).post('/actions'); // 401 → 1 token consumed
 
-    // 403 path: valid agent credentials on approver route — gate.onAuthFailure never called
+    // 403 path: valid agent credentials on approver-only route — gate.onAuthFailure never called
     const r403 = await request(testApp)
-      .get('/approver-only')
-      .set('Authorization', `Bearer ${AGENT_TOKEN}`);
+      .post(`/approval/${randomUUID()}/approve`)
+      .set('Authorization', `Bearer ${AGENT_TOKEN}`)
+      .send({ binding_hash: 'a'.repeat(64) });
     expect(r403.status).toBe(403); // role mismatch, not rate limit
 
     // Consume 2nd token (bad auth)
@@ -692,9 +716,11 @@ describe('createIpAuthBucket', () => {
 
   it('XFF header is ignored when trustProxyHops=0 (trust proxy off)', async () => {
     // With trust proxy off (default), req.ip is the socket address,
-    // not the X-Forwarded-For value.  Build a minimal Express app to verify.
+    // not the X-Forwarded-For value.  Build a plain Express app to verify.
     const cfg = makeConfig({ TRUST_PROXY_HOPS: '0' });
-    const testApp = createApp(cfg, stubPool, new ToolCatalog());
+    const testApp = express();
+    // No trust proxy (cfg.trustProxyHops === 0 → not set)
+    testApp.use(authenticate(new EnvTokenIdentityProvider(cfg)));
     testApp.get('/whoami', (req, res) => { res.json({ ip: req.ip }); });
 
     const res = await request(testApp)
@@ -705,6 +731,66 @@ describe('createIpAuthBucket', () => {
     // With trust proxy off, req.ip should NOT be 1.2.3.4
     expect(res.status).toBe(200);
     expect(res.body.ip).not.toBe('1.2.3.4');
+  });
+
+  it('peekLimit: exhausted bucket recovers after elapsed-time refill (injectable clock)', () => {
+    let fakeNow = 0;
+    const bucket = createIpAuthBucket({ burst: 2, perMinute: 60, now: () => fakeNow });
+    try {
+      const fakeReq = { ip: '9.9.9.9' } as express.Request;
+      // Exhaust 2 tokens
+      bucket.gate.onAuthFailure(fakeReq); // -1
+      bucket.gate.onAuthFailure(fakeReq); // -1 (now 0 tokens)
+      // Before refill: peekLimit should be limited
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(true);
+      // Advance 2 seconds (rate = 60/min = 1/s, so 2 seconds = 2 tokens refilled)
+      fakeNow += 2000;
+      // After refill: peekLimit should not be limited
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(false);
+    } finally {
+      bucket.stop();
+    }
+  });
+
+  it('peekLimit: refill never exceeds burst capacity', () => {
+    let fakeNow = 0;
+    const bucket = createIpAuthBucket({ burst: 3, perMinute: 60, now: () => fakeNow });
+    try {
+      const fakeReq = { ip: '8.8.8.8' } as express.Request;
+      // Consume all tokens
+      bucket.gate.onAuthFailure(fakeReq);
+      bucket.gate.onAuthFailure(fakeReq);
+      bucket.gate.onAuthFailure(fakeReq);
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(true);
+      // Advance 100 seconds (much more than burst=3 tokens would need)
+      fakeNow += 100_000;
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(false);
+      // Confirm actual onAuthFailure still works (doesn't get stuck at > burst)
+      bucket.gate.onAuthFailure(fakeReq); // -1
+      bucket.gate.onAuthFailure(fakeReq); // -1
+      bucket.gate.onAuthFailure(fakeReq); // -1 (burst=3, should be 0 now)
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(true);
+    } finally {
+      bucket.stop();
+    }
+  });
+
+  it('peekLimit: read-only — does not consume tokens', () => {
+    const bucket = createIpAuthBucket({ burst: 2, perMinute: 60 });
+    try {
+      const fakeReq = { ip: '7.7.7.7' } as express.Request;
+      // Consume 1 token via auth failure
+      bucket.gate.onAuthFailure(fakeReq); // tokens: 1 remaining
+      // peekLimit should return not-limited, repeatedly, without consuming
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(false);
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(false);
+      expect(bucket.gate.peekLimit(fakeReq).limited).toBe(false);
+      // 2nd auth failure should still work (1 token remaining, not 0)
+      const r = bucket.gate.onAuthFailure(fakeReq);
+      expect(r.limited).toBe(false);
+    } finally {
+      bucket.stop();
+    }
   });
 });
 
@@ -749,5 +835,124 @@ describe('requireRole middleware', () => {
   it('returns 403 when approver token is used on agent-only route', async () => {
     const res = await request(app).get('/agent-only').set('Authorization', `Bearer ${APPROVER_TOKEN}`);
     expect(res.status).toBe(403);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ToolCatalog.warnIfMissingAllowlist
+// ---------------------------------------------------------------------------
+describe('ToolCatalog.warnIfMissingAllowlist', () => {
+  it('warns for tools with resourceField but no resourceAllowlist', () => {
+    const c = new ToolCatalog();
+    c.register('needs_allowlist', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, properties: { p: { type: 'string', maxLength: 10 } }, maxProperties: 1 },
+      resourceField: 'p',
+    });
+    c.register('has_allowlist', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, properties: { p: { type: 'string', maxLength: 10 } }, maxProperties: 1 },
+      resourceField: 'p',
+      resourceAllowlist: ['/safe'],
+    });
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      c.warnIfMissingAllowlist();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const arg = warnSpy.mock.calls[0]?.[0] as string;
+      const parsed = JSON.parse(arg) as { tools: string[] };
+      expect(parsed.tools).toEqual(['needs_allowlist']);
+      expect(parsed.tools).not.toContain('has_allowlist');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('warns for tools with resourceKey but no resourceAllowlist', () => {
+    const c = new ToolCatalog();
+    c.register('key_no_list', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, properties: { owner: { type: 'string', maxLength: 64 }, repo: { type: 'string', maxLength: 64 } }, maxProperties: 2 },
+      resourceKey: '{owner}/{repo}',
+    });
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      c.warnIfMissingAllowlist();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const arg = warnSpy.mock.calls[0]?.[0] as string;
+      expect((JSON.parse(arg) as { tools: string[] }).tools).toContain('key_no_list');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('no warning when all tools with resourceField/resourceKey have non-empty resourceAllowlist', () => {
+    const c = new ToolCatalog();
+    c.register('all_good', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', additionalProperties: false, properties: { p: { type: 'string', maxLength: 10 } }, maxProperties: 1 },
+      resourceField: 'p',
+      resourceAllowlist: ['/ok'],
+    });
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      c.warnIfMissingAllowlist();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('no warning for tools without resourceField or resourceKey', () => {
+    const c = new ToolCatalog();
+    c.register('plain_tool', {
+      actionClass: 'write', riskTier: 2,
+      schema: { type: 'object', additionalProperties: false, properties: {}, maxProperties: 0 },
+    });
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      c.warnIfMissingAllowlist();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Catch-all 404 JSON — authenticated requests to unknown routes
+// ---------------------------------------------------------------------------
+describe('catch-all 404', () => {
+  let app: AppBundle;
+
+  beforeAll(() => {
+    app = createApp(makeConfig(), stubPool, new ToolCatalog());
+  });
+  afterAll(() => { app?.stop(); });
+
+  it('GET /ACTIONS (wrong case) with valid token → 404 JSON NOT_FOUND', async () => {
+    const res = await request(app).get('/ACTIONS').set('Authorization', `Bearer ${AGENT_TOKEN}`);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: 'NOT_FOUND' });
+    expect(res.headers['content-type']).toMatch(/application\/json/);
+  });
+
+  it('POST /nope with valid token → 404 JSON NOT_FOUND', async () => {
+    const res = await request(app).post('/nope').set('Authorization', `Bearer ${AGENT_TOKEN}`);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: 'NOT_FOUND' });
+    expect(res.headers['content-type']).toMatch(/application\/json/);
+  });
+
+  it('OPTIONS /x with valid token → 404 JSON NOT_FOUND', async () => {
+    const res = await request(app).options('/x').set('Authorization', `Bearer ${AGENT_TOKEN}`);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: 'NOT_FOUND' });
+    expect(res.headers['content-type']).toMatch(/application\/json/);
+  });
+
+  it('unauthenticated request to unknown route → 401 (auth runs first)', async () => {
+    const res = await request(app).get('/nope');
+    expect(res.status).toBe(401);
   });
 });

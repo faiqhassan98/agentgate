@@ -214,3 +214,66 @@ describe('actorThrottle — stop()', () => {
     expect(() => { t.stop(); t.stop(); }).not.toThrow();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 6. maxEntries cap injectable
+// ---------------------------------------------------------------------------
+
+describe('actorThrottle — maxEntries cap injectable', () => {
+  it('size never exceeds maxEntries', () => {
+    const t = createActorThrottle({ maxInFlightPerActor: 100, bucketCapacity: 100, maxEntries: 5 });
+    try {
+      for (let i = 0; i < 10; i++) {
+        const r = pass(t, `cap-actor-${i}`);
+        r._close?.(); // mark as idle so they can be evicted
+      }
+      // After 10 actors all idle, size should be <= 5 due to eviction
+      // (each new actor after cap is reached evicts the oldest idle)
+      expect(t.size()).toBeLessThanOrEqual(5);
+    } finally { t.stop(); }
+  });
+
+  it('6th idle actor evicts oldest idle when cap is 5', () => {
+    const t = createActorThrottle({ maxInFlightPerActor: 100, bucketCapacity: 100, maxEntries: 5 });
+    try {
+      // Fill cap with idle actors
+      for (let i = 0; i < 5; i++) {
+        const r = pass(t, `idle-${i}`);
+        r._close?.();
+      }
+      expect(t.size()).toBe(5);
+      // 6th actor: evicts oldest idle, size stays 5
+      const r = pass(t, 'idle-5');
+      r._close?.();
+      expect(t.size()).toBe(5);
+    } finally { t.stop(); }
+  });
+
+  it('6th actor when all 5 are in-flight fails closed with 429', () => {
+    const t = createActorThrottle({ maxInFlightPerActor: 100, bucketCapacity: 100, maxEntries: 5 });
+    try {
+      // Fill cap with in-flight actors (not completed)
+      for (let i = 0; i < 5; i++) {
+        pass(t, `inflight-${i}`); // keep in-flight
+      }
+      expect(t.size()).toBe(5);
+      // 6th actor: nothing evictable, fail closed
+      const r = makeRes();
+      const next = jest.fn();
+      t.handler(makeReq('inflight-6'), r as unknown as Response, next as unknown as NextFunction);
+      expect(r.status).toHaveBeenCalledWith(429);
+      expect(next).not.toHaveBeenCalled();
+    } finally { t.stop(); }
+  });
+
+  it('default cap (10,000) handles 10,001 distinct actors by evicting oldest idle', () => {
+    const t = createActorThrottle({ maxInFlightPerActor: 100, bucketCapacity: 100 });
+    try {
+      for (let i = 0; i < 10_001; i++) {
+        const r = pass(t, `big-${i}`);
+        r._close?.();
+      }
+      expect(t.size()).toBeLessThanOrEqual(10_000);
+    } finally { t.stop(); }
+  });
+});

@@ -25,6 +25,10 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // converting it to ISO 8601 is I/O parsing, not an app-clock call.
   'cli/verify-chain.ts:new Date(r.created_at)',
 
+  // In-process auth cache TTL in DbTokenIdentityProvider. The cache is local memory;
+  // DB time cannot be used here. Date.now() is intentional and correct.
+  'auth/dbIdentity.ts:Date.now()',
+
 ];
 
 function srcRoot(): string {

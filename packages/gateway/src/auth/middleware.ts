@@ -27,6 +27,16 @@ declare global {
  */
 export function authenticate(idp: IdentityProvider, gate?: AuthFailureGate) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    // Cache hit bypasses both peekLimit and DB lookup entirely.
+    if (idp.fromCache) {
+      const cached = idp.fromCache(req);
+      if (cached !== undefined) {
+        req.identity = cached!;
+        next();
+        return;
+      }
+    }
+
     // For DB-backed providers: check IP gate BEFORE the DB lookup to prevent
     // invalid-token floods from amplifying into DB queries.
     if (gate && idp.requiresPreAuthGate) {

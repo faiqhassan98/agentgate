@@ -4,6 +4,23 @@ import type { Pool } from 'pg';
 import type { IdentityProvider, Identity, Role } from './identity';
 import { isUnavailableError } from '../db/pool';
 
+const AUTH_CACHE_MAX_ENTRIES = 1_000;
+const AUTH_CACHE_TTL_DEFAULT_MS = 5_000;
+const AUTH_CACHE_TTL_MAX_MS = 30_000;
+
+interface CacheEntry {
+  identity: Identity;
+  expiresAt: number; // Date.now() value
+}
+
+function loadCacheTtlMs(): number {
+  const raw = (process.env['AUTH_CACHE_TTL_MS'] ?? '').trim();
+  if (!raw) return AUTH_CACHE_TTL_DEFAULT_MS;
+  const v = Number(raw);
+  if (!Number.isInteger(v) || v < 0) return AUTH_CACHE_TTL_DEFAULT_MS;
+  return Math.min(v, AUTH_CACHE_TTL_MAX_MS);
+}
+
 /** Wraps a DB unavailability so the auth middleware can distinguish it from bad credentials. */
 export class DbUnavailableError extends Error {
   readonly cause: unknown;
@@ -35,21 +52,46 @@ interface IdentityRow {
 /**
  * Token-based identity provider backed by the identities table.
  *
- * Auth path (per amendment 4):
+ * Auth path:
  *   1. Extract Bearer token.
  *   2. Compute HMAC(pepper, token) once — not attacker-steerable.
- *   3. Query WHERE (token_hash=$1 OR token_next_hash=$1) AND disabled_at IS NULL (index scan).
- *   4. timingSafeEqual on the fetched hash as defence in depth (both always evaluated).
- *   5. DB unavailable → throw DbUnavailableError (caller maps to 503).
+ *   3. Check positive auth cache (key = hmac hex, TTL = AUTH_CACHE_TTL_MS, max 1000 entries).
+ *      Cache hit → return immediately (bypasses peekLimit and DB).
+ *   4. peekLimit checked by authenticate() middleware before this method is called.
+ *   5. Query WHERE (token_hash=$1 OR token_next_hash=$1) AND disabled_at IS NULL (index scan).
+ *      >1 row → fail closed (ambiguous identity).
+ *   6. timingSafeEqual on the fetched hash as defence in depth (both always evaluated).
+ *   7. DB unavailable → throw DbUnavailableError (caller maps to 503).
  */
 export class DbTokenIdentityProvider implements IdentityProvider {
   /** Tells authenticate() to run peekLimit before the DB lookup. */
   readonly requiresPreAuthGate = true;
 
+  private readonly cacheTtlMs: number;
+  // Map insertion order = oldest first for O(1) eviction when cap is reached.
+  private readonly cache = new Map<string, CacheEntry>();
+
   constructor(
     private readonly pool: Pool,
     private readonly pepper: string,
-  ) {}
+    cacheTtlMs?: number,
+  ) {
+    this.cacheTtlMs = cacheTtlMs !== undefined ? cacheTtlMs : loadCacheTtlMs();
+  }
+
+  fromCache(req: Request): Identity | null | undefined {
+    if (this.cacheTtlMs === 0) return undefined; // cache disabled
+    const token = extractBearer(req);
+    if (!token) return undefined;
+    const key = hmacToken(this.pepper, token).toString('hex');
+    const entry = this.cache.get(key);
+    if (!entry) return undefined;
+    if (Date.now() > entry.expiresAt) {
+      this.cache.delete(key);
+      return undefined;
+    }
+    return entry.identity;
+  }
 
   async identify(req: Request): Promise<Identity | null> {
     const token = extractBearer(req);
@@ -75,14 +117,36 @@ export class DbTokenIdentityProvider implements IdentityProvider {
 
     if (rows.length === 0) return null;
 
+    if (rows.length > 1) {
+      // Fail closed: ambiguous — two identities share a hash. Log without tokens.
+      console.error(JSON.stringify({
+        level: 'error',
+        msg: 'ambiguous token hash: multiple identities matched — failing closed',
+        identity_ids: rows.map(r => r.id),
+      }));
+      return null;
+    }
+
     // Always evaluate both comparisons to avoid timing side-channels.
     for (const row of rows) {
       const matchCurrent = timingSafeEqual(hash, row.token_hash);
       const matchNext    = row.token_next_hash !== null && timingSafeEqual(hash, row.token_next_hash);
       if (matchCurrent || matchNext) {
-        return { actorId: row.id, role: row.role };
+        const identity: Identity = { actorId: row.id, role: row.role };
+        this.putCache(hash.toString('hex'), identity);
+        return identity;
       }
     }
     return null;
+  }
+
+  private putCache(key: string, identity: Identity): void {
+    if (this.cacheTtlMs === 0) return;
+    // Evict oldest if at capacity
+    if (this.cache.size >= AUTH_CACHE_MAX_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+    this.cache.set(key, { identity, expiresAt: Date.now() + this.cacheTtlMs });
   }
 }

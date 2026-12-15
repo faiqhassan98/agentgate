@@ -17,6 +17,12 @@ export interface IdentityProvider {
    * on providers whose identify() makes a DB call.
    */
   requiresPreAuthGate?: boolean;
+  /**
+   * Returns a cached identity for this request without hitting the DB, or
+   * undefined if the token is not in the cache (proceed with normal auth).
+   * A cache hit bypasses both peekLimit and the DB lookup.
+   */
+  fromCache?(req: Request): Identity | null | undefined;
 }
 
 function extractBearer(req: Request): string | null {

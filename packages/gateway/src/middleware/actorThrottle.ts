@@ -2,8 +2,8 @@ import { performance } from 'node:perf_hooks';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { ReasonCode } from '../errors/codes';
 
-const ACTOR_MAP_MAX       = 10_000;
-const ACTOR_IDLE_TTL_MS   = 10 * 60 * 1000; // 10 min
+const ACTOR_MAP_MAX_DEFAULT = 10_000;
+const ACTOR_IDLE_TTL_MS     = 10 * 60 * 1000; // 10 min
 
 export interface ThrottleOptions {
   /** Max concurrent in-flight requests per actor. */
@@ -12,6 +12,8 @@ export interface ThrottleOptions {
   bucketCapacity?: number;
   /** Token bucket refill rate in tokens per second (default 10). */
   bucketRefillPerSec?: number;
+  /** Maximum number of tracked actors in the LRU map (default 10,000). Fails closed when reached. */
+  maxEntries?: number;
 }
 
 export interface ActorThrottle {
@@ -55,6 +57,7 @@ export function createActorThrottle(opts: ThrottleOptions): ActorThrottle {
     maxInFlightPerActor,
     bucketCapacity = 20,
     bucketRefillPerSec = 10,
+    maxEntries = ACTOR_MAP_MAX_DEFAULT,
   } = opts;
 
   // Map insertion order = LRU: delete+set on access keeps newest at the back.
@@ -79,7 +82,7 @@ export function createActorThrottle(opts: ThrottleOptions): ActorThrottle {
       return existing;
     }
 
-    if (actors.size >= ACTOR_MAP_MAX) {
+    if (actors.size >= maxEntries) {
       // Try to evict the oldest idle entry.
       for (const [id, entry] of actors) {
         if (entry.inFlight === 0) {
@@ -88,7 +91,7 @@ export function createActorThrottle(opts: ThrottleOptions): ActorThrottle {
         }
       }
       // If nothing was evictable, fail closed.
-      if (actors.size >= ACTOR_MAP_MAX) return null;
+      if (actors.size >= maxEntries) return null;
     }
 
     const entry: ActorEntry = {

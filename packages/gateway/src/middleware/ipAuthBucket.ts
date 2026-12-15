@@ -16,6 +16,8 @@ export interface AuthFailureGate {
 export interface IpAuthBucketConfig {
   burst: number;
   perMinute: number;
+  /** Injectable clock (default: performance.now). For tests only. */
+  now?: () => number;
 }
 
 export interface IpAuthBucket {
@@ -30,6 +32,8 @@ interface BucketEntry {
 }
 
 export function createIpAuthBucket(config: IpAuthBucketConfig): IpAuthBucket {
+  const nowFn = config.now ?? (() => performance.now());
+
   // Map insertion order = LRU: delete+set on access keeps newest at the back,
   // oldest at the front for O(1) eviction.
   const buckets = new Map<string, BucketEntry>();
@@ -47,7 +51,7 @@ export function createIpAuthBucket(config: IpAuthBucketConfig): IpAuthBucket {
   }
 
   function getOrCreate(ip: string): BucketEntry {
-    const now = performance.now();
+    const now = nowFn();
     const existing = buckets.get(ip);
 
     if (existing) {
@@ -78,7 +82,7 @@ export function createIpAuthBucket(config: IpAuthBucketConfig): IpAuthBucket {
     return entry;
   }
 
-  const timer = setInterval(() => evictAllExpired(performance.now()), 60_000);
+  const timer = setInterval(() => evictAllExpired(nowFn()), 60_000);
   if (timer.unref) timer.unref();
 
   const gate: AuthFailureGate = {
@@ -97,11 +101,14 @@ export function createIpAuthBucket(config: IpAuthBucketConfig): IpAuthBucket {
 
     peekLimit(req: Request): { limited: boolean; retryAfterSec: number } {
       const ip = req.ip ?? '0.0.0.0';
-      const now = performance.now();
+      const now = nowFn();
       const existing = buckets.get(ip);
       if (!existing) return { limited: false, retryAfterSec: 0 };
       if (now - existing.lastAccessMs > IP_BUCKET_IDLE_TTL_MS) return { limited: false, retryAfterSec: 0 };
-      if (existing.tokens < 1) {
+      // Apply elapsed-time refill read-only (do NOT mutate entry — no consumption, no lastAccessMs change).
+      const elapsedSec = (now - existing.lastAccessMs) / 1000;
+      const refilled = Math.min(config.burst, existing.tokens + elapsedSec * (config.perMinute / 60));
+      if (refilled < 1) {
         return { limited: true, retryAfterSec: Math.ceil(60 / config.perMinute) };
       }
       return { limited: false, retryAfterSec: 0 };

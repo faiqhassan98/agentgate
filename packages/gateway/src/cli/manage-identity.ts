@@ -5,11 +5,15 @@
  * token hashing; reads AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID for
  * chaining audit events in the same transaction as the identity change.
  *
- * Token rotation procedure for TOKEN_HMAC_PEPPER rotation:
- *   1. Set new pepper, leave old one running.
- *   2. For each identity: manage-identity rotate <id>, manage-identity commit <id>.
- *   3. All old-pepper hashes are now gone; remove old pepper.
- *   Note: re-creating identities is the alternative if rotation order does not matter.
+ * TOKEN_HMAC_PEPPER rotation:
+ *   Rotating the pepper invalidates ALL existing tokens immediately — there is no zero-downtime
+ *   path in v0.1. Procedure:
+ *     1. Stop the gateway.
+ *     2. Set TOKEN_HMAC_PEPPER to the new value.
+ *     3. For each identity: manage-identity rotate <id>, then manage-identity commit <id>.
+ *        (This rehashes every token with the new pepper and promotes the new hash.)
+ *     4. Start the gateway.
+ *   A pepper key ring for gradual rotation without downtime is planned for a future version.
  *
  * Exit codes: 0 success, 1 identity/constraint error, 2 usage/config/connection error.
  */
@@ -367,6 +371,13 @@ class IdentityOpError extends Error {
   constructor(msg: string) { super(msg); this.name = 'IdentityOpError'; }
 }
 
+/** Returns true for Postgres SQLSTATE class 23 (integrity constraint violations). */
+function isConstraintError(err: unknown): boolean {
+  if (err == null || typeof err !== 'object') return false;
+  const code = (err as Record<string, unknown>)['code'];
+  return typeof code === 'string' && code.startsWith('23');
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -431,8 +442,8 @@ async function main(): Promise<void> {
         break;
     }
   } catch (err) {
-    if (err instanceof IdentityOpError) {
-      process.stderr.write(err.message + '\n');
+    if (err instanceof IdentityOpError || isConstraintError(err)) {
+      process.stderr.write((err as Error).message + '\n');
       client.release();
       await pool.end().catch(() => { /* ignore */ });
       process.exit(1);
