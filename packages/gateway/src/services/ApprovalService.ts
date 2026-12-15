@@ -87,33 +87,22 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
       return { kind: 'not_found' };
     }
 
-    // Flood protection: at most one detail_viewed per (run, approver) per 60 seconds (DB time).
-    const { rows: floodRows } = await client.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM audit_events
-       WHERE action_run_id = $1 AND event_type = 'detail_viewed' AND actor_id = $2
-         AND created_at > clock_timestamp() - INTERVAL '60 seconds'`,
-      [r.id, input.approverId],
-    );
-    const recentCount = Number(floodRows[0].cnt);
-
-    if (recentCount === 0) {
-      // Write detail_viewed audit event. Fail closed: if this throws, no payload is returned.
-      try {
-        await appendAuditEvent(client, {
-          actionRunId: r.id,
-          eventType: 'detail_viewed',
-          actorId: input.approverId,
-          toolName: r.tool_name,
-          // No payload is exposed by this event; use all-zeros as a neutral sentinel
-          // that satisfies the '^[0-9a-f]{64}$' DB constraint.
-          payloadHash: '0'.repeat(64),
-          metadata: { approver_id: input.approverId },
-        }, config.auditHmacKeys);
-      } catch (auditErr) {
-        console.error('detail_viewed audit write failed for correlation_id', input.correlationId, (auditErr as Error).message);
-        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-        return { kind: 'audit_error' };
-      }
+    // Write detail_viewed on every detail view. Fail closed: if this throws, no payload is returned.
+    try {
+      await appendAuditEvent(client, {
+        actionRunId: r.id,
+        eventType: 'detail_viewed',
+        actorId: input.approverId,
+        toolName: r.tool_name,
+        // No payload is exposed by this event; use all-zeros as a neutral sentinel
+        // that satisfies the '^[0-9a-f]{64}$' DB constraint.
+        payloadHash: '0'.repeat(64),
+        metadata: { approver_id: input.approverId },
+      }, config.auditHmacKeys);
+    } catch (auditErr) {
+      console.error('detail_viewed audit write failed for correlation_id', input.correlationId, (auditErr as Error).message);
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      return { kind: 'audit_error' };
     }
 
     const catalogVersion = r.catalog_version ?? null;

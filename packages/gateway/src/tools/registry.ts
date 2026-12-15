@@ -248,5 +248,26 @@ export class ToolCatalog {
   clear(): void {
     this.entries.clear();
   }
+
+  /**
+   * Logs a structured warning for every registered tool that declares
+   * resourceField or resourceKey but has a missing or empty resourceAllowlist.
+   * Call once at boot after all tools are registered.
+   */
+  warnIfMissingAllowlist(): void {
+    const tools: string[] = [];
+    for (const [name, { def }] of this.entries) {
+      if ((def.resourceField || def.resourceKey) && (!def.resourceAllowlist || def.resourceAllowlist.length === 0)) {
+        tools.push(name);
+      }
+    }
+    if (tools.length > 0) {
+      console.warn(JSON.stringify({
+        level: 'warn',
+        msg: 'tools with resourceField/resourceKey but no resourceAllowlist (allowlist enforcement disabled)',
+        tools,
+      }));
+    }
+  }
 }
 

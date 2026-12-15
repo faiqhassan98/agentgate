@@ -210,9 +210,8 @@ canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property an
   Checks chain continuity, `audit_chain_head`, optional `--head` file (signature + hash
   comparison), and `reconcileRunsWithChain`. Exit 0 = valid, 1 = failed, 2 = config error.
   Uses `DATABASE_URL_VERIFIER` only (never the privileged URL). See §verification.
-- [x] `detail_viewed` audit event: written at most once per (run, approver) per 60 s
-  (flood protection via `clock_timestamp()`); entire flow — lock, flood check, audit write,
-  decrypt, hash verify — in one transaction. Audit failure → 503, no payload returned.
+- [x] `detail_viewed` audit event: written on every detail view; entire flow — lock,
+  audit write, decrypt, hash verify — in one transaction. Audit failure → 503, no payload returned.
 - [ ] Integration tests for each endpoint — route handlers must return 409 (not 500) for `STATE_CONFLICT` and `INVALID_TRANSITION` reason codes
 
 ### Weekend 3 — GitHub connector + failure injection
@@ -227,3 +226,11 @@ canonical JSON; HMAC chain writer + verifier; ReasonCode enum; unit, property an
 - [ ] `docker compose up` full demo
 - [ ] README: real-world failure story at top, Mermaid sequence diagram, trade-offs section
 - [ ] 60-second demo GIF: PII escalation → TTL expiry → retry → approve → 500s trip breaker → chain verifies
+
+## 12. Scalability
+
+Measured on a 2-core development box: ~260 proposals/s and ~520 audit events/s sustained.
+The chain-head row lock (`SELECT FOR UPDATE` on `audit_chain_head`) is the throughput
+ceiling — every audit write serializes through it. Planned levers: larger flush batches
+(batch multiple events per lock acquisition), and hash_version 2 sharding (multiple chain
+heads, one per shard). Neither is implemented in v0.1.

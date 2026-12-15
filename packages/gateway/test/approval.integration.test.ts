@@ -248,45 +248,19 @@ describe('GET /approval/:id/detail', () => {
     }
   });
 
-  it('flood window: second read within 60s writes no additional event', async () => {
+  it('each detail view writes one detail_viewed event (N views → N events)', async () => {
     const { correlationId, id } = await seedPendingRun({});
+    const app = makeApp();
 
-    const res1 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
-    expect(res1.status).toBe(200);
-
-    const res2 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
-    expect(res2.status).toBe(200);
-
-    const { rows } = await pool.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM audit_events WHERE action_run_id = $1 AND event_type = 'detail_viewed'`,
-      [id],
-    );
-    expect(Number(rows[0]!.cnt)).toBe(1);
-  });
-
-  it('flood window: read after 60s window writes another event', async () => {
-    const { correlationId, id } = await seedPendingRun({});
-
-    const res1 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
-    expect(res1.status).toBe(200);
-
-    // Backdate the existing detail_viewed event to beyond the 60s flood window.
-    // audit_events has an immutability trigger; bypass via adminSeed (superuser + replication role).
-    await seed(
-      `UPDATE audit_events
-       SET created_at = clock_timestamp() - INTERVAL '61 seconds'
-       WHERE action_run_id = $1 AND event_type = 'detail_viewed'`,
-      [id],
-    );
-
-    const res2 = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
-    expect(res2.status).toBe(200);
-
-    const { rows } = await pool.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM audit_events WHERE action_run_id = $1 AND event_type = 'detail_viewed'`,
-      [id],
-    );
-    expect(Number(rows[0]!.cnt)).toBe(2);
+    for (let i = 1; i <= 3; i++) {
+      const res = await request(app).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+      expect(res.status).toBe(200);
+      const { rows } = await pool.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM audit_events WHERE action_run_id = $1 AND event_type = 'detail_viewed'`,
+        [id],
+      );
+      expect(Number(rows[0]!.cnt)).toBe(i);
+    }
   });
 });
 

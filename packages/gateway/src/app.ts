@@ -93,6 +93,11 @@ export function createApp(
   app.use('/actions',  actionsRouter(actionService));
   app.use('/approval', approvalRouter(approvalService));
 
+  // Catch-all: any authenticated request that did not match a router → 404 JSON.
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: 'NOT_FOUND' });
+  });
+
   const bundle = Object.assign(app, { stop: () => { ipBucket.stop(); throttle.stop(); } });
 
   bundle.use((err: unknown, req: Request, res: Response, next: NextFunction) => {

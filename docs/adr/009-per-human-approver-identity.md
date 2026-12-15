@@ -43,8 +43,10 @@ export interface Identity {
 The pepper binds all hashes to the deployment, protecting against a DB-only
 credential leak. It does **not** protect against offline brute-force: tokens are
 256-bit random so brute-force is infeasible regardless. This is defence-in-depth,
-not the primary security control. Rotating the pepper invalidates all tokens; the
-rotation procedure is: re-create all identities with `npm run manage-identity`.
+not the primary security control. Rotating the pepper invalidates all existing tokens.
+Rotation procedure: stop the gateway, set the new `TOKEN_HMAC_PEPPER`, re-run
+`rotate`+`commit` (or `create`) for every identity to rehash with the new pepper,
+then restart. No zero-downtime pepper rotation in v0.1 (planned).
 
 **Token rotation** (two-slot): each identity has `token_hash` (active) and
 `token_next_hash` (staging). Rotation: `rotate` stages a new token; `commit`
@@ -105,6 +107,18 @@ and the DB has `CHECK (approved_by <> actor_id)` on `action_runs`.
 - No OIDC/JWT integration in v0.1; identities are created and managed manually
   by an operator with `DATABASE_ADMIN_URL`.
 - `env` mode will be refused in production (Prompt 7).
+
+## Limits (v0.1)
+
+- **Approver scope:** approvers are a trusted review role; agentgate does not enforce
+  per-actor or per-team scoping of which approvers can approve which agents' requests.
+  That is out of scope for v0.1.
+- **Multi-tenancy:** identity namespacing and tenant isolation are roadmap items;
+  v0.1 is a single-tenant deployment.
+- **Pepper key ring:** `TOKEN_HMAC_PEPPER` is a single string in v0.1. A pepper key
+  ring (enabling gradual rotation without downtime) is planned for a future version.
+  For now, pepper rotation requires a maintenance window (stop gateway, re-create/rotate+commit
+  all identities, restart).
 
 ## Alternatives considered
 
