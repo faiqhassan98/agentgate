@@ -12,7 +12,7 @@
   "scripts": {
     "lint": "eslint \"src/**/*.ts\" \"test/**/*.ts\"",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --project tsconfig.build.json",
+    "build": "tsc --project tsconfig.build.json && tsc-alias -p tsconfig.build.json",
     "start": "node --env-file-if-exists .env dist/server.js",
     "test": "jest --testPathIgnorePatterns integration",
     "test:integration": "jest integration --runInBand",
@@ -45,6 +45,7 @@
     "jest": "^30.5.2",
     "supertest": "^7.3.2",
     "ts-jest": "^29.4.15",
+    "tsc-alias": "^1.9.12",
     "typescript": "^5.9.3"
   }
 }

@@ -28,7 +28,9 @@ export async function rateCapRule(
 
   if (!rows[0]) throw new Error('rate_cap upsert returned no rows');
   const count = rows[0].action_count;
-  if (count > RATE_CAPS[actionClass]) {
+  const cap = RATE_CAPS[actionClass];
+  if (cap === undefined) throw new Error(`rateCapRule: no cap configured for actionClass '${actionClass}'`);
+  if (count > cap) {
     return { rule: 'rateCap', outcome: 'escalate', reason: ReasonCode.ESCALATED_RATE_CAP };
   }
   return { rule: 'rateCap', outcome: 'allow' };

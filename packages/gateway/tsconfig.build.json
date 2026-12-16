@@ -2,9 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": "src",
-    "outDir": "dist",
-    "baseUrl": "src",
-    "paths": { "@gateway/*": ["./"] }
+    "outDir": "dist"
   },
   "include": ["src"],
   "exclude": ["test", "node_modules"]
