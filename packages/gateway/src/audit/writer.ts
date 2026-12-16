@@ -43,6 +43,7 @@ export async function batchFlush(
      FROM audit_chain_head h WHERE h.id = 1 FOR UPDATE`,
   );
   if (rows.length !== 1) throw new Error('audit_chain_head missing — run migrations');
+  const headRow = rows[0]!; // length checked above
 
   let now: Date;
   if (clock) {
@@ -51,11 +52,11 @@ export async function batchFlush(
     now = clock.now();
   } else {
     // Production path: use DB wall-clock, clamped to prevent NTP step-backs.
-    const dbNow = rows[0].db_now;
-    const prevCreatedAt = rows[0].prev_created_at;
+    const dbNow = headRow.db_now;
+    const prevCreatedAt = headRow.prev_created_at;
     now = prevCreatedAt && prevCreatedAt > dbNow ? prevCreatedAt : dbNow;
   }
-  let head = { seqNo: Number(rows[0].seq_no), eventHash: rows[0].event_hash };
+  let head = { seqNo: Number(headRow.seq_no), eventHash: headRow.event_hash };
   const events: ChainedEvent[] = [];
   for (const input of inputs) {
     const ev = chainEvent(input, head, keyRing, now);
@@ -101,8 +102,9 @@ export async function batchFlush(
 export async function appendAuditEvent(
   client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, clock?: Clock,
 ): Promise<ChainedEvent> {
-  const [ev] = await batchFlush(client, [input], keyRing, clock);
-  return ev;
+  const events = await batchFlush(client, [input], keyRing, clock);
+  if (events.length !== 1) throw new Error('batchFlush returned unexpected count');
+  return events[0]!;
 }
 
 export async function loadChain(client: PoolClient): Promise<ChainedEvent[]> {

@@ -82,7 +82,7 @@ async function seedPendingRun(opts: {
      RETURNING id, correlation_id`,
     [idemKey, randomUUID(), toolName, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
   );
-  const { id, correlation_id: correlationId } = rows[0];
+  const { id, correlation_id: correlationId } = rows[0]!;
   return { id, correlationId, hash };
 }
 
@@ -400,7 +400,7 @@ describe('POST /approval/:id/approve', () => {
     // Run must now be in 'failed' state
     const { rows } = await pool.query<{ current_state: string }>(
       'SELECT current_state FROM action_runs WHERE correlation_id = $1', [correlationId]);
-    expect(rows[0].current_state).toBe('failed');
+    expect(rows[0]!.current_state).toBe('failed');
   });
 });
 
@@ -543,7 +543,7 @@ describe('POST /approval/:id/approve — fail-closed integrity (missing cipherte
     // Run must remain in pending_approval (not approved)
     const { rows } = await pool.query<{ current_state: string }>(
       'SELECT current_state FROM action_runs WHERE correlation_id = $1', [correlationId]);
-    expect(rows[0].current_state).toBe('pending_approval');
+    expect(rows[0]!.current_state).toBe('pending_approval');
   });
 
   it('wrong payload_key_id in DB (key not in key ring) → approve fails closed (PAYLOAD_INTEGRITY_FAILED)', async () => {
@@ -599,7 +599,7 @@ describe('POST /actions — idempotent replay after catalog change', () => {
            AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
         [correlationId],
       );
-      expect(Number(rows[0].cnt)).toBe(0);
+      expect(Number(rows[0]!.cnt)).toBe(0);
     } finally {
       config.catalogVersion = originalVersion;
     }
@@ -638,7 +638,6 @@ describe('POST /actions — idempotent replay after catalog change', () => {
 describe('POST /actions — different tool_name with same key is always a mismatch', () => {
   it('propose test_read with key K, then test_write with same key + same payload → 409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH', async () => {
     const idemKey = uniqueKey();
-    const payload = { x: 1 };
 
     // Propose with test_read
     const r1 = await request(makeApp())
@@ -663,14 +662,14 @@ describe('POST /actions — different tool_name with same key is always a mismat
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId],
     );
-    expect(Number(evtRows[0].cnt)).toBe(1);
+    expect(Number(evtRows[0]!.cnt)).toBe(1);
 
     // No new action_runs row was created for the second (mismatched) attempt
     const { rows: runRows } = await pool.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2`,
       [AGENT_ID, idemKey],
     );
-    expect(Number(runRows[0].cnt)).toBe(1);
+    expect(Number(runRows[0]!.cnt)).toBe(1);
 
     // Verify: same key + same tool + same payload (without catalog change) is still idempotent
     const r3 = await request(makeApp())
@@ -698,7 +697,7 @@ describe('GET /approval/:id/detail — detail_viewed audit event', () => {
        WHERE event_type = 'detail_viewed' AND action_run_id = $1`,
       [id],
     );
-    expect(Number(rows[0].cnt)).toBe(1);
+    expect(Number(rows[0]!.cnt)).toBe(1);
   });
 
   it('detail_viewed event is not written for non-pending_approval runs', async () => {
@@ -723,7 +722,7 @@ describe('GET /approval/:id/detail — detail_viewed audit event', () => {
        WHERE event_type = 'detail_viewed' AND action_run_id = $1`,
       [id],
     );
-    expect(Number(rows[0].cnt)).toBe(0);
+    expect(Number(rows[0]!.cnt)).toBe(0);
   });
 
   it('detail_viewed metadata carries approver_id', async () => {
@@ -829,14 +828,14 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
 
     const { rows } = await pool.query<{ current_state: string }>(
       `SELECT current_state FROM action_runs WHERE correlation_id = $1`, [correlationId]);
-    expect(rows[0].current_state).toBe('pending_approval');
+    expect(rows[0]!.current_state).toBe('pending_approval');
 
     const { rows: evtRows } = await pool.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE event_type = 'approval_hash_mismatch'
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId]);
-    expect(Number(evtRows[0].cnt)).toBe(1);
+    expect(Number(evtRows[0]!.cnt)).toBe(1);
   });
 
   it('2nd mismatch: run stays pending_approval, 2 mismatch events', async () => {
@@ -851,14 +850,14 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
 
     const { rows } = await pool.query<{ current_state: string }>(
       `SELECT current_state FROM action_runs WHERE correlation_id = $1`, [correlationId]);
-    expect(rows[0].current_state).toBe('pending_approval');
+    expect(rows[0]!.current_state).toBe('pending_approval');
 
     const { rows: evtRows } = await pool.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE event_type = 'approval_hash_mismatch'
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId]);
-    expect(Number(evtRows[0].cnt)).toBe(2);
+    expect(Number(evtRows[0]!.cnt)).toBe(2);
   });
 
   it('3rd mismatch: run transitions to rejected, audit events = 3 mismatch + 1 rejected', async () => {
@@ -875,14 +874,14 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
 
     const { rows } = await pool.query<{ current_state: string }>(
       `SELECT current_state FROM action_runs WHERE correlation_id = $1`, [correlationId]);
-    expect(rows[0].current_state).toBe('rejected');
+    expect(rows[0]!.current_state).toBe('rejected');
 
     const { rows: mismatchRows } = await pool.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE event_type = 'approval_hash_mismatch'
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId]);
-    expect(Number(mismatchRows[0].cnt)).toBe(3);
+    expect(Number(mismatchRows[0]!.cnt)).toBe(3);
 
     const { rows: rejectedRows } = await pool.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
@@ -890,7 +889,7 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)
          AND metadata->>'reason' = $2`,
       [correlationId, ReasonCode.PAYLOAD_HASH_MISMATCH]);
-    expect(Number(rejectedRows[0].cnt)).toBe(1);
+    expect(Number(rejectedRows[0]!.cnt)).toBe(1);
 
     // The rejected event must carry metadata.strikes = 3
     const { rows: strikeMeta } = await pool.query<{ metadata: Record<string, unknown> }>(
@@ -898,7 +897,7 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
        WHERE event_type = 'rejected'
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId]);
-    expect(strikeMeta[0].metadata['strikes']).toBe(3);
+    expect(strikeMeta[0]!.metadata['strikes']).toBe(3);
   });
 
   it('correct hash after 2 strikes approves the run', async () => {
@@ -940,14 +939,14 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
        WHERE event_type = 'approval_hash_mismatch'
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId]);
-    expect(Number(mismatchRows[0].cnt)).toBe(3);
+    expect(Number(mismatchRows[0]!.cnt)).toBe(3);
 
     const { rows: rejectedRows } = await pool.query<{ cnt: string }>(
       `SELECT COUNT(*) AS cnt FROM audit_events
        WHERE event_type = 'rejected'
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId]);
-    expect(Number(rejectedRows[0].cnt)).toBe(1);
+    expect(Number(rejectedRows[0]!.cnt)).toBe(1);
   }, 15_000);
 
   it('expired run with wrong hash expires (not a strike)', async () => {
@@ -964,6 +963,6 @@ describe('POST /approval/:id/approve — 3-strike hash mismatch', () => {
        WHERE event_type = 'approval_hash_mismatch'
          AND action_run_id = (SELECT id FROM action_runs WHERE correlation_id = $1)`,
       [correlationId]);
-    expect(Number(mismatchRows[0].cnt)).toBe(0);
+    expect(Number(mismatchRows[0]!.cnt)).toBe(0);
   });
 });

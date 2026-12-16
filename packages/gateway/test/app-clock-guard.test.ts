@@ -58,7 +58,7 @@ test('no new Date() or Date.now() in src/ outside the explicit allowlist', () =>
   for (const { file, line, text } of matches) {
     const relPath = path.relative(root, file).replace(/\\/g, '/');
     const allowed = ALLOWLIST.some(entry => {
-      const [pathFrag, matchText] = entry.split(':');
+      const [pathFrag = '', matchText = ''] = entry.split(':');
       return relPath.includes(pathFrag) && text.includes(matchText);
     });
     if (!allowed) {

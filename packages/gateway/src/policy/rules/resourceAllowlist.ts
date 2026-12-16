@@ -1,5 +1,5 @@
-import { ReasonCode } from '../../errors/codes';
-import type { ToolCatalog } from '../../tools/registry';
+import { ReasonCode } from '@gateway/errors/codes';
+import type { ToolCatalog } from '@gateway/tools/registry';
 import type { PolicyVerdict } from '../types';
 
 /** Resolves a composite key template like "{owner}/{repo}" against the payload.

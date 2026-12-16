@@ -7,10 +7,9 @@
  *   - peekLimit flood test: exhausted IP gate prevents DB queries
  *   - Attack tests: disabled mid-rotation, token A never auths as B, etc.
  */
-import { Pool, PoolClient } from 'pg';
-import { createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
+import { Pool } from 'pg';
+import { createHmac, randomBytes } from 'node:crypto';
 import { resetAndMigrate } from './helpers/migrate';
-import { adminSeed } from './helpers/adminSeed';
 import { makeKeyRing } from '../src/config';
 import { GENESIS_HASH } from '../src/audit/chain';
 import { appendAuditEvent } from '../src/audit/writer';
@@ -18,8 +17,7 @@ import { DbTokenIdentityProvider } from '../src/auth/dbIdentity';
 import { createIpAuthBucket } from '../src/middleware/ipAuthBucket';
 import type { Request } from 'express';
 
-const DB_URL       = process.env['DATABASE_URL'] ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
-const APP_DB_URL   = process.env['DATABASE_URL_APP'] ?? DB_URL.replace(/\/\/[^@]+@/, '//agentgate_app:agentgate_app_pw@');
+const DB_URL = process.env['DATABASE_URL'] ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
 
 // Use the admin (superuser) pool for setup and the app pool to test permissions.
 let adminPool: Pool;

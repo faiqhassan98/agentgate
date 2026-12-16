@@ -1,4 +1,4 @@
-import { ReasonCode } from '../../errors/codes';
+import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
 
 /** Can only return allow or escalate — never block (security invariant 1). */

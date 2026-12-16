@@ -125,13 +125,13 @@ describe('securityHeaders middleware', () => {
       try { return JSON.parse(l).step === 'auth_rate_limited'; } catch { return false; }
     });
     expect(rateLimitLines).toHaveLength(1);
-    const parsed = JSON.parse(rateLimitLines[0]);
+    const parsed = JSON.parse(rateLimitLines[0]!);
     expect(parsed.level).toBe('warn');
     expect(parsed.status).toBe(429);
     expect(parsed.ip).toBeDefined();
     expect(parsed.path).toBeDefined();
     // No token or Authorization value in the log line
-    expect(rateLimitLines[0]).not.toContain('bad-token-not-real');
-    expect(rateLimitLines[0]).not.toContain('Authorization');
+    expect(rateLimitLines[0]!).not.toContain('bad-token-not-real');
+    expect(rateLimitLines[0]!).not.toContain('Authorization');
   });
 });

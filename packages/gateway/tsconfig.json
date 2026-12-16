@@ -1,4 +1,5 @@
 { "compilerOptions": { "target": "ES2022", "lib": ["ES2024"], "module": "commonjs", "strict": true, "esModuleInterop": true,
-  "outDir": "dist", "rootDir": ".", "skipLibCheck": true, "types": ["jest","node"], "noUncheckedIndexedAccess": false,
-  "noUnusedParameters": true },
+  "outDir": "dist", "rootDir": ".", "skipLibCheck": true, "types": ["jest","node"],
+  "noUncheckedIndexedAccess": true, "noUnusedLocals": true, "noUnusedParameters": true,
+  "baseUrl": ".", "paths": { "@gateway/*": ["src/*"] } },
   "include": ["src", "test"] }

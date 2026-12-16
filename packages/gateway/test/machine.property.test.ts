@@ -1,5 +1,5 @@
 import fc from 'fast-check';
-import { transition, Event, RunSnapshot, State, TERMINAL_STATES, AuditEventType } from '../src/state-machine/machine';
+import { transition, Event, RunSnapshot, State, TERMINAL_STATES } from '../src/state-machine/machine';
 import { ReasonCode } from '../src/errors/codes';
 
 const T0 = Date.UTC(2026, 0, 1);

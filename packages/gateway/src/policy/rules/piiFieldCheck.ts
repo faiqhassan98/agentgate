@@ -1,4 +1,4 @@
-import { ReasonCode } from '../../errors/codes';
+import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
 
 // Key-name normalisation: lowercase + strip underscores and hyphens

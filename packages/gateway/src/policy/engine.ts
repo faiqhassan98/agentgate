@@ -17,15 +17,15 @@ import type { PolicyFn, PolicyOutput, PolicyParams, PolicyVerdict } from './type
 export function combineVerdicts(verdicts: PolicyVerdict[]): Event {
   const blocks = verdicts.filter(v => v.outcome === 'block');
   if (blocks.length > 0) {
-    const reason = blocks[0].reason;
-    if (!reason) throw new Error(`block verdict from rule '${blocks[0].rule}' has no reason`);
-    return { type: 'policy_block', reason: reason as ReasonCode };
+    const b = blocks[0]!;
+    if (!b.reason) throw new Error(`block verdict from rule '${b.rule}' has no reason`);
+    return { type: 'policy_block', reason: b.reason as ReasonCode };
   }
   const escalates = verdicts.filter(v => v.outcome === 'escalate');
   if (escalates.length > 0) {
-    const reason = escalates[0].reason;
-    if (!reason) throw new Error(`escalate verdict from rule '${escalates[0].rule}' has no reason`);
-    return { type: 'policy_escalate', reason: reason as ReasonCode };
+    const e = escalates[0]!;
+    if (!e.reason) throw new Error(`escalate verdict from rule '${e.rule}' has no reason`);
+    return { type: 'policy_escalate', reason: e.reason as ReasonCode };
   }
   return { type: 'policy_allow' };
 }
@@ -43,7 +43,7 @@ export function createPolicyEngine(config: GatewayConfig, catalog: ToolCatalog):
   const threshold = config.advisoryThreshold;
 
   return async function policyEngine(params: PolicyParams, client: PoolClient): Promise<PolicyOutput> {
-    const { toolName, actionClass, actorId, idempotencyKey, payload, advisorySignal, clockOverride } = params;
+    const { toolName, actionClass, actorId, payload, advisorySignal, clockOverride } = params;
 
     // Serialise per-actor policy evaluation to make escalation/grind cap counts accurate
     // under concurrency. Lock is transaction-scoped — released on COMMIT/ROLLBACK.

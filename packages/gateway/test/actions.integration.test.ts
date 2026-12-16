@@ -439,8 +439,8 @@ describe('POST /actions — pre-INSERT rate limit', () => {
     );
     const { rows: afterAudit } = await pool.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
 
-    expect(afterRuns[0].cnt).toBe(beforeRuns[0].cnt); // no new run row
-    expect(afterAudit[0].cnt).toBe(beforeAudit[0].cnt); // no new audit event
+    expect(afterRuns[0]!.cnt).toBe(beforeRuns[0]!.cnt); // no new run row
+    expect(afterAudit[0]!.cnt).toBe(beforeAudit[0]!.cnt); // no new audit event
   }, 15_000);
 });
 
@@ -527,7 +527,7 @@ describe('TxAudit — concurrent proposals from different actors do not share ad
     );
     const seqNos = rows.map(r => Number(r.seq_no));
     for (let i = 1; i < seqNos.length; i++) {
-      expect(seqNos[i]).toBe(seqNos[i - 1] + 1);
+      expect(seqNos[i]!).toBe(seqNos[i - 1]! + 1);
     }
   }, 10_000);
 });
@@ -600,7 +600,7 @@ describe('POST /actions — idempotency mismatch cap: audit event written once',
         WHERE actor_id = $1 AND event_type = 'idempotency_mismatch_capped'`,
       [capOnceId],
     );
-    expect(Number(rows[0].cnt)).toBe(1);
+    expect(Number(rows[0]!.cnt)).toBe(1);
   });
 
   // The advisory lock serialises concurrent cap checks so the capped event is
@@ -642,7 +642,7 @@ describe('POST /actions — idempotency mismatch cap: audit event written once',
         WHERE actor_id = $1 AND event_type = 'idempotency_mismatch_capped'`,
       [capConcId],
     );
-    expect(Number(rows[0].cnt)).toBe(1);
+    expect(Number(rows[0]!.cnt)).toBe(1);
   });
 });
 

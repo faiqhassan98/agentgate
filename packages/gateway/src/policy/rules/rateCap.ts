@@ -1,9 +1,9 @@
 import type { PoolClient } from 'pg';
-import { ReasonCode } from '../../errors/codes';
-import type { ActionClass } from '../../tools/registry';
+import { ReasonCode } from '@gateway/errors/codes';
+import type { ActionClass } from '@gateway/tools/registry';
 import type { PolicyVerdict } from '../types';
 import { RATE_CAPS } from '../limits';
-import { coalesceNow } from '../../db/time';
+import { coalesceNow } from '@gateway/db/time';
 
 /**
  * Atomically increments the per-actor/tool/minute bucket and checks against the cap.

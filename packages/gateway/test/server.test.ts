@@ -4,7 +4,7 @@
  * Also verifies the headersTimeout < requestTimeout invariant.
  * Tests warnIfTrustProxy helper.
  */
-import type { Pool, QueryResult } from 'pg';
+import type { QueryResult } from 'pg';
 import { warnIfTrustProxy } from '../src/warnIfTrustProxy';
 
 // Set required env vars before importing loadConfig
@@ -164,7 +164,7 @@ describe('warnIfTrustProxy', () => {
     const lines: string[] = [];
     warnIfTrustProxy({ trustProxyHops: 2 }, (msg) => lines.push(msg));
     expect(lines).toHaveLength(1);
-    const parsed = JSON.parse(lines[0]);
+    const parsed = JSON.parse(lines[0]!);
     expect(parsed.level).toBe('warn');
     expect(parsed.msg).toMatch(/X-Forwarded-For/);
     expect(parsed.msg).toMatch(/AUTH_FAIL_\*/);

@@ -36,7 +36,7 @@ describe('encryptPayload / decryptPayload', () => {
   it('throws when a byte is flipped (auth tag failure)', () => {
     const { ciphertext } = encryptPayload(KEY_RING, '"test"', AAD);
     const tampered = Buffer.from(ciphertext);
-    tampered[12] ^= 0xff; // flip a byte in the ciphertext body
+    tampered[12] = tampered[12]! ^ 0xff; // flip a byte in the ciphertext body
     expect(() => decryptPayload(KEY_RING, 'k1', tampered, AAD)).toThrow();
   });
 

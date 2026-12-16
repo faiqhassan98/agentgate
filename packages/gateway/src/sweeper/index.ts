@@ -178,7 +178,7 @@ export async function sweepExpiredApprovals(
         await client.query('ROLLBACK');
         break;
       }
-      rowId = rows[0].id;
+      rowId = rows[0]!.id;
 
       const result = await applyEventTx(
         client, rowId, { type: 'expire' }, config,
@@ -244,7 +244,7 @@ export async function sweepStaleExecuting(
         await client.query('ROLLBACK');
         break;
       }
-      rowId = rows[0].id;
+      rowId = rows[0]!.id;
 
       const result = await applyEventTx(
         client, rowId, { type: 'mark_stale' }, config,

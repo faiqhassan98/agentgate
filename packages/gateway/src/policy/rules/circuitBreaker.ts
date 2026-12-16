@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
-import { ReasonCode } from '../../errors/codes';
+import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
-import { coalesceNow } from '../../db/time';
+import { coalesceNow } from '@gateway/db/time';
 
 /** Blocks if the circuit is tripped AND (reset_at IS NULL OR reset_at > DB now). */
 export async function circuitBreakerRule(

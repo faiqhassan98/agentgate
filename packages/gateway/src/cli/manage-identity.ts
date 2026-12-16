@@ -19,7 +19,7 @@
  */
 
 import { randomBytes, createHmac } from 'node:crypto';
-import { openSync, writeSync, closeSync, writeFileSync } from 'node:fs';
+import { openSync, writeSync, closeSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
@@ -287,8 +287,9 @@ async function cmdCommit(
       [id],
     );
     if (rows.length === 0) throw new IdentityOpError(`identity '${id}' not found or is disabled`);
-    if (rows[0].token_next_hash === null) throw new IdentityOpError(`identity '${id}' has no pending rotation`);
-    const role = rows[0].role;
+    const commitRow = rows[0]!;
+    if (commitRow.token_next_hash === null) throw new IdentityOpError(`identity '${id}' has no pending rotation`);
+    const role = commitRow.role;
 
     // Trigger enforces: token_hash = old.token_next_hash AND token_next_hash = NULL
     await c.query(
@@ -321,7 +322,7 @@ async function cmdDisable(
       [id],
     );
     if (rows.length === 0) throw new IdentityOpError(`identity '${id}' not found or already disabled`);
-    const role = rows[0].role;
+    const role = rows[0]!.role;
 
     await c.query(
       `UPDATE identities SET disabled_at = clock_timestamp() WHERE id = $1`,

@@ -286,7 +286,7 @@ async function handleHashMismatch(
        WHERE action_run_id = $1 AND event_type = 'approval_hash_mismatch'`,
       [run.id],
     );
-    const strikes = Number(countRows[0].cnt);
+    const strikes = Number(countRows[0]!.cnt);
 
     if (strikes >= 3) {
       // Third strike: apply reject with PAYLOAD_HASH_MISMATCH reason in the same tx.

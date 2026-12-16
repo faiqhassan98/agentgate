@@ -39,7 +39,7 @@ describe('hash chain', () => {
     expect(verifyChain(build(5), KEY_RING)).toMatchObject({ valid: true, count: 5 });
   });
   it('detects an altered row', () => {
-    const c = build(5); c[2] = { ...c[2], actorId: 'attacker' };
+    const c = build(5); c[2] = { ...c[2]!, actorId: 'attacker' };
     expect(verifyChain(c, KEY_RING)).toMatchObject({ valid: false, brokenAtSeq: 3 });
   });
   it('detects a deleted row', () => {
@@ -51,7 +51,7 @@ describe('hash chain', () => {
   });
   it('fails on an unknown hmac_key_id', () => {
     const events = build(3);
-    events[0] = { ...events[0], hmacKeyId: 'nonexistent-key' };
+    events[0] = { ...events[0]!, hmacKeyId: 'nonexistent-key' };
     expect(verifyChain(events, KEY_RING)).toMatchObject({ valid: false, brokenAtSeq: 1, why: expect.stringMatching(/unknown hmac_key_id/) });
   });
 });
@@ -64,7 +64,7 @@ describe('hash_version', () => {
 
   it('verifyChain fails closed on an unknown hash_version', () => {
     const events = build(3);
-    events[1] = { ...events[1], hashVersion: 99 };
+    events[1] = { ...events[1]!, hashVersion: 99 };
     expect(verifyChain(events, KEY_RING)).toMatchObject({
       valid: false, brokenAtSeq: 2, why: expect.stringMatching(/unknown hash_version 99/),
     });
@@ -74,7 +74,7 @@ describe('hash_version', () => {
     // Build a valid chain, then flip hashVersion on event 2 without recomputing eventHash.
     // hashedContent includes v:hashVersion, so the HMAC no longer matches.
     const events = build(3);
-    events[1] = { ...events[1], hashVersion: 2 };
+    events[1] = { ...events[1]!, hashVersion: 2 };
     expect(verifyChain(events, KEY_RING)).toMatchObject({
       valid: false, brokenAtSeq: 2,
     });
@@ -97,8 +97,8 @@ describe('loadChain: does not apply ?? fallbacks', () => {
     } as unknown as PoolClient;
 
     const events = await loadChain(client);
-    expect(events[0].hmacKeyId).toBe('custom-key-id');
-    expect(events[0].hashVersion).toBe(3);
+    expect(events[0]!.hmacKeyId).toBe('custom-key-id');
+    expect(events[0]!.hashVersion).toBe(3);
   });
 
   it('propagates undefined hmac_key_id without substituting a fallback', async () => {
@@ -119,7 +119,7 @@ describe('loadChain: does not apply ?? fallbacks', () => {
 
     const events = await loadChain(client);
     // Without fallback: undefined passes through → not 'k1' or 1
-    expect(events[0].hmacKeyId).toBeUndefined();
-    expect(events[0].hashVersion).toBeUndefined();
+    expect(events[0]!.hmacKeyId).toBeUndefined();
+    expect(events[0]!.hashVersion).toBeUndefined();
   });
 });

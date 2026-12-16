@@ -1,5 +1,5 @@
-import { ReasonCode } from '../../errors/codes';
-import type { ToolCatalog } from '../../tools/registry';
+import { ReasonCode } from '@gateway/errors/codes';
+import type { ToolCatalog } from '@gateway/tools/registry';
 import type { PolicyVerdict } from '../types';
 
 /** Validates payload against the tool's compiled JSON Schema. Fails closed: missing schema → block. */

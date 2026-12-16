@@ -134,7 +134,7 @@ test('monotonic clamp: batch stamped after a future-dated head does not go backw
     await c1.query('COMMIT');
   } finally { c1.release(); }
 
-  expect(new Date(seedEvents[0].createdAt).getTime()).toBeCloseTo(futureDate.getTime(), -3);
+  expect(new Date(seedEvents[0]!.createdAt).getTime()).toBeCloseTo(futureDate.getTime(), -3);
 
   // Now flush without an injected clock — production path uses DB time + clamp.
   const c2 = await gw.connect();
@@ -152,11 +152,11 @@ test('monotonic clamp: batch stamped after a future-dated head does not go backw
   } finally { c2.release(); }
 
   expect(events).toHaveLength(1);
-  const ev = events[0];
+  const ev = events[0]!;
 
   // The clamped timestamp must be >= the future seed event's created_at (NTP step-back protection).
   expect(new Date(ev.createdAt).getTime())
-    .toBeGreaterThanOrEqual(new Date(seedEvents[0].createdAt).getTime());
+    .toBeGreaterThanOrEqual(new Date(seedEvents[0]!.createdAt).getTime());
 
   // Chain must still be valid end-to-end.
   const c3 = await gw.connect();
@@ -187,7 +187,7 @@ test('injected Clock.now() wins over DB time when explicitly provided', async ()
     await c.query('COMMIT');
   } finally { c.release(); }
 
-  expect(events[0].createdAt).toBe(fixedTs.toISOString());
+  expect(events[0]!.createdAt).toBe(fixedTs.toISOString());
 });
 
 // ---------------------------------------------------------------------------
@@ -214,7 +214,7 @@ test.each([
       if (result.kind !== 'pending_approval') return;
 
       // Read stored TTL and DB time in one query to minimise clock drift.
-      const { rows: [row] } = await admin.query<{
+      const { rows: ttlRows } = await admin.query<{
         ar_ttl: Date;
         db_now: Date;
       }>(
@@ -223,7 +223,8 @@ test.each([
         [result.correlationId],
       );
 
-      expect(row).toBeDefined();
+      expect(ttlRows[0]).toBeDefined();
+      const row = ttlRows[0]!;
 
       // Stored TTL must be ~defaultTtlSeconds after DB time, NOT after the faked JS Date.
       // db_now is sampled after the INSERT, so it's slightly later than the actual insert
@@ -248,9 +249,10 @@ test.each([
 
 test('flush with DB time (no injected clock), loadChain, verifyChain valid', async () => {
   // Record head before so we can isolate our events.
-  const { rows: [{ seq_no: startSeq }] } = await gw.query<{ seq_no: string }>(
+  const { rows: headRows } = await gw.query<{ seq_no: string }>(
     'SELECT seq_no FROM audit_chain_head WHERE id = 1',
   );
+  const startSeq = headRows[0]!.seq_no;
 
   const c = await gw.connect();
   let flushed;
@@ -264,7 +266,7 @@ test('flush with DB time (no injected clock), loadChain, verifyChain valid', asy
   } finally { c.release(); }
 
   // Timestamps must be identical within the batch (same DB clock_timestamp() read).
-  expect(flushed[0].createdAt).toBe(flushed[1].createdAt);
+  expect(flushed[0]!.createdAt).toBe(flushed[1]!.createdAt);
 
   // Load from DB and verify HMAC chain — this round-trips through Postgres storage.
   const c2 = await gw.connect();
@@ -276,9 +278,9 @@ test('flush with DB time (no injected clock), loadChain, verifyChain valid', asy
     // The flushed events are present and their createdAt survived the round-trip.
     const mine = chain.filter(e => e.seqNo > Number(startSeq));
     expect(mine.length).toBeGreaterThanOrEqual(2);
-    const last = mine[mine.length - 1];
+    const last = mine[mine.length - 1]!;
     // Both flushed events share the same DB-derived timestamp.
-    expect(last.createdAt).toBe(flushed[flushed.length - 1].createdAt);
+    expect(last.createdAt).toBe(flushed[flushed.length - 1]!.createdAt);
   } finally { c2.release(); }
 });
 
@@ -381,8 +383,8 @@ async function seedAuditEvents(
   count: number,
   pastMs: number,  // ms before DB clock_timestamp() at seed time
 ): Promise<void> {
-  const { rows: [{ db_now }] } = await admin.query<{ db_now: Date }>('SELECT clock_timestamp() AS db_now');
-  const seedTime = new Date(db_now.getTime() - pastMs);
+  const { rows: nowRows } = await admin.query<{ db_now: Date }>('SELECT clock_timestamp() AS db_now');
+  const seedTime = new Date(nowRows[0]!.db_now.getTime() - pastMs);
   const seedClock: Clock = { now: () => seedTime };
 
   const inputs = Array.from({ length: count }, (_, i) => ({

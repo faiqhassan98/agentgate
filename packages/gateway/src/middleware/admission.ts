@@ -35,7 +35,7 @@ export function preAuthAdmission(): RequestHandler {
 
     if (hasBody(req)) {
       const ct = req.headers['content-type'] ?? '';
-      const mime = ct.split(';')[0].trim().toLowerCase();
+      const mime = (ct.split(';')[0] ?? '').trim().toLowerCase();
       if (mime !== 'application/json') {
         res.status(415).json({ error: 'UNSUPPORTED_MEDIA_TYPE' });
         return;

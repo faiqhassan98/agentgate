@@ -27,7 +27,7 @@ async function newPendingRun(actor = 'agent-1') {
        payload_hash, current_state, risk_tier, ttl_expires_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'github.create_pull_request', 'write', $1,
        repeat('a',64), 'pending_approval', 2, NOW() + interval '5 minutes') RETURNING id`, [actor]);
-  return rows[0].id as string;
+  return rows[0]!.id as string;
 }
 
 test('100 concurrent appends produce one valid, gap-free chain', async () => {
@@ -62,12 +62,12 @@ test('batchFlush: 3 events get consecutive seq_nos, correct chain, verifyChain p
     await c.query('COMMIT');
     // seq_nos are consecutive
     for (let i = 1; i < events.length; i++) {
-      expect(events[i].seqNo).toBe(events[i - 1].seqNo + 1);
-      expect(events[i].prevEventHash).toBe(events[i - 1].eventHash);
+      expect(events[i]!.seqNo).toBe(events[i - 1]!.seqNo + 1);
+      expect(events[i]!.prevEventHash).toBe(events[i - 1]!.eventHash);
     }
     // all share one timestamp
-    expect(events[0].createdAt).toBe(events[1].createdAt);
-    expect(events[1].createdAt).toBe(events[2].createdAt);
+    expect(events[0]!.createdAt).toBe(events[1]!.createdAt);
+    expect(events[1]!.createdAt).toBe(events[2]!.createdAt);
   } finally { c.release(); }
   const c2 = await gw.connect();
   try { expect(verifyChain(await loadChain(c2), KEY)).toMatchObject({ valid: true }); }
@@ -91,7 +91,7 @@ test('concurrent batchFlush calls produce non-decreasing created_at in seq_no or
   const baseInput = { eventType: 'proposed', toolName: 't', payloadHash: 'a'.repeat(64) };
   // Record seq_no before so we only check events this test adds.
   const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
-  const startSeq = Number(before.rows[0].seq_no);
+  const startSeq = Number(before.rows[0]!.seq_no);
 
   await Promise.all(Array.from({ length: 8 }, async (_, i) => {
     const c = await gw.connect();
@@ -113,8 +113,8 @@ test('concurrent batchFlush calls produce non-decreasing created_at in seq_no or
     expect(mine).toHaveLength(16);
     expect(verifyChain(chain, KEY)).toMatchObject({ valid: true });
     for (let i = 1; i < mine.length; i++) {
-      expect(new Date(mine[i].createdAt).getTime())
-        .toBeGreaterThanOrEqual(new Date(mine[i - 1].createdAt).getTime());
+      expect(new Date(mine[i]!.createdAt).getTime())
+        .toBeGreaterThanOrEqual(new Date(mine[i - 1]!.createdAt).getTime());
     }
   } finally { c.release(); }
 }, 15000);
@@ -159,7 +159,7 @@ test('concurrent approve + reject: exactly one wins, run leaves pending_approval
   expect(results.filter(r => r.ok)).toHaveLength(1);
   expect(results.find(r => !r.ok)).toMatchObject({ reason: expect.stringMatching(/STATE_CONFLICT|INVALID_TRANSITION/) });
   const q = await admin.query<{ current_state: string }>('SELECT current_state FROM action_runs WHERE id = $1', [id]);
-  expect(['approved', 'rejected']).toContain(q.rows[0].current_state);
+  expect(['approved', 'rejected']).toContain(q.rows[0]!.current_state);
 });
 
 test('self-approval is refused by the machine and by the DB constraint', async () => {
@@ -248,9 +248,9 @@ test('assertJsonbSafe guard fires BEFORE the FOR UPDATE lock (no lock contention
 
 test('batchFlush with lone-surrogate metadata throws JsonbUnsafeError, DB unchanged', async () => {
   const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
-  const startSeq = Number(before.rows[0].seq_no);
+  const startSeq = Number(before.rows[0]!.seq_no);
   const { rows: beforeEvents } = await gw.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
-  const beforeCount = Number(beforeEvents[0].cnt);
+  const beforeCount = Number(beforeEvents[0]!.cnt);
 
   const c = await gw.connect();
   try {
@@ -267,9 +267,9 @@ test('batchFlush with lone-surrogate metadata throws JsonbUnsafeError, DB unchan
   } finally { c.release(); }
 
   const after = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
-  expect(Number(after.rows[0].seq_no)).toBe(startSeq);
+  expect(Number(after.rows[0]!.seq_no)).toBe(startSeq);
   const { rows: afterEvents } = await gw.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
-  expect(Number(afterEvents[0].cnt)).toBe(beforeCount);
+  expect(Number(afterEvents[0]!.cnt)).toBe(beforeCount);
 });
 
 // ---------------------------------------------------------------------------
@@ -294,7 +294,7 @@ test('property: arbitrary JSON-safe metadata round-trips and verifyChain stays v
       if (str != null && /[^\x00-\x7F]/.test(str)) nonAsciiCount++;
 
       const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
-      const startSeq = Number(before.rows[0].seq_no);
+      const startSeq = Number(before.rows[0]!.seq_no);
 
       const c = await gw.connect();
       try {
@@ -318,7 +318,7 @@ test('property: arbitrary JSON-safe metadata round-trips and verifyChain stays v
         // Compare via JSON round-trip: normalises -0 → 0 and undefined → null,
         // matching what Postgres JSONB stores and pg returns.
         const normalizedInput = JSON.parse(JSON.stringify(metadata ?? null));
-        const normalizedLoaded = JSON.parse(JSON.stringify(mine[0].metadata ?? null));
+        const normalizedLoaded = JSON.parse(JSON.stringify(mine[0]!.metadata ?? null));
         expect(normalizedLoaded).toEqual(normalizedInput);
         expect(verifyChain(chain, KEY)).toMatchObject({ valid: true });
       } finally { c2.release(); }
@@ -336,7 +336,7 @@ test('property: arbitrary JSON-safe metadata round-trips and verifyChain stays v
 describe('batchFlush: edge-case metadata/payloadRedacted round-trips', () => {
   async function flush(meta: unknown, payloadRedacted?: unknown): Promise<void> {
     const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
-    const startSeq = Number(before.rows[0].seq_no);
+    const startSeq = Number(before.rows[0]!.seq_no);
 
     const c = await gw.connect();
     try {

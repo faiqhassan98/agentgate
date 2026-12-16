@@ -1,5 +1,5 @@
-import { ReasonCode } from '../../errors/codes';
-import type { ActionClass } from '../../tools/registry';
+import { ReasonCode } from '@gateway/errors/codes';
+import type { ActionClass } from '@gateway/tools/registry';
 import type { PolicyVerdict } from '../types';
 
 export function actionClassRule(actionClass: ActionClass): PolicyVerdict {

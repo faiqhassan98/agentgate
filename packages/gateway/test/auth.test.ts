@@ -614,9 +614,9 @@ describe('authLogger: 401 and 403 produce structured log lines', () => {
       try { return JSON.parse(l).step === 'auth_rate_limited'; } catch { return false; }
     });
     expect(rateLimitLines).toHaveLength(1);
-    const parsed = JSON.parse(rateLimitLines[0]);
+    const parsed = JSON.parse(rateLimitLines[0]!);
     expect(parsed.status).toBe(429);
-    expect(rateLimitLines[0]).not.toContain(badToken);
+    expect(rateLimitLines[0]!).not.toContain(badToken);
     // No auth_failure line for the 429 (only for 401/403)
     const failLines = logLines.filter(l => {
       try { const p = JSON.parse(l); return p.step === 'auth_failure' && p.status === 429; } catch { return false; }

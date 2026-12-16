@@ -16,7 +16,7 @@ function extractVarNames(src: string): string[] {
   const re = /\bget\(\s*'([A-Z_][A-Z0-9_]*)'\s*\)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(src)) !== null) {
-    names.add(m[1]);
+    names.add(m[1]!);
   }
   return [...names].sort();
 }

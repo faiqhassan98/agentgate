@@ -74,7 +74,7 @@ async function propose(
        AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
     [actorId, clockOverride, PRE_CHECK_WINDOW_MS / 1000],
   );
-  if (Number(preCheckRows[0].cnt) > PRE_CHECK_CAP) {
+  if (Number(preCheckRows[0]!.cnt) > PRE_CHECK_CAP) {
     return { kind: 'rate_limited' };
   }
 
@@ -102,7 +102,7 @@ async function propose(
       return await handleIdempotentConflict(client, config, actorId, idempotencyKey, payload, toolName, clockOverride, clock);
     }
 
-    const run = inserted[0];
+    const run = inserted[0]!;
     const txAudit = new TxAudit(clock);
 
     // Collect 'proposed' event — will be flushed just before COMMIT.
@@ -234,7 +234,7 @@ async function handleIdempotentConflict(
       [actorId, clockOverride, MISMATCH_WINDOW_MS / 1000],
     );
 
-    if (Number(capRows[0].cnt) >= MISMATCH_CAP) {
+    if (Number(capRows[0]!.cnt) >= MISMATCH_CAP) {
       // Check if a capped event was already written in this window.
       const { rows: cappedRows } = await client.query<{ cnt: string }>(
         `SELECT COUNT(*) AS cnt FROM audit_events
@@ -242,7 +242,7 @@ async function handleIdempotentConflict(
            AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
         [actorId, clockOverride, MISMATCH_WINDOW_MS / 1000],
       );
-      if (Number(cappedRows[0].cnt) === 0) {
+      if (Number(cappedRows[0]!.cnt) === 0) {
         try {
           await appendAuditEvent(client, {
             actionRunId: ex.id,

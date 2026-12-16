@@ -1,8 +1,8 @@
 import type { PoolClient } from 'pg';
-import { ReasonCode } from '../../errors/codes';
+import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
 import { ESCALATION_CAP, ESCALATION_WINDOW_MS, GRIND_CAP, GRIND_WINDOW_MS } from '../limits';
-import { coalesceNow, intervalSecs } from '../../db/time';
+import { coalesceNow, intervalSecs } from '@gateway/db/time';
 
 /**
  * Dual-check rule.
@@ -29,7 +29,7 @@ export async function escalationCapRule(
        AND created_at > ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
     [actorId, clockOverride, ESCALATION_WINDOW_MS / 1000],
   );
-  if (Number(escRows[0].cnt) >= ESCALATION_CAP) {
+  if (Number(escRows[0]!.cnt) >= ESCALATION_CAP) {
     verdicts.push({ rule: 'escalationCap', outcome: 'block', reason: ReasonCode.BLOCKED_ESCALATION_CAP });
   } else {
     verdicts.push({ rule: 'escalationCap', outcome: 'allow' });
@@ -41,7 +41,7 @@ export async function escalationCapRule(
        AND created_at > ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
     [actorId, clockOverride, GRIND_WINDOW_MS / 1000],
   );
-  if (Number(grindRows[0].cnt) > GRIND_CAP) {
+  if (Number(grindRows[0]!.cnt) > GRIND_CAP) {
     verdicts.push({ rule: 'grindCap', outcome: 'block', reason: ReasonCode.BLOCKED_IDEMPOTENCY_GRIND });
   } else {
     verdicts.push({ rule: 'grindCap', outcome: 'allow' });

@@ -82,7 +82,7 @@ async function insertExpiredPending(actor = 'swp-agent'): Promise<{ id: string; 
      RETURNING id, correlation_id`,
     [randomUUID(), actor],
   );
-  const run = rows[0];
+  const run = rows[0]!;
   return { id: run.id, correlationId: run.correlation_id };
 }
 
@@ -99,7 +99,7 @@ async function insertExecutingRun(opts: { stale: boolean; actor?: string } = { s
      RETURNING id`,
     [opts.actor ?? 'swp-exec-actor'],
   );
-  return rows[0].id;
+  return rows[0]!.id;
 }
 
 async function countAuditEvents(runId: string, eventType: string): Promise<number> {
@@ -107,7 +107,7 @@ async function countAuditEvents(runId: string, eventType: string): Promise<numbe
     `SELECT count(*) AS cnt FROM audit_events WHERE action_run_id = $1 AND event_type = $2`,
     [runId, eventType],
   );
-  return Number(rows[0].cnt);
+  return Number(rows[0]!.cnt);
 }
 
 async function getRunState(id: string): Promise<string | null> {
@@ -246,7 +246,7 @@ test('non-expired pending run is NOT swept by sweepExpiredApprovals', async () =
      RETURNING id, correlation_id`,
     [randomUUID()],
   );
-  const { id } = rows[0];
+  const { id } = rows[0]!;
 
   await sweepExpiredApprovals(gw, SWEEP_CFG);
   // Run must still be pending_approval — TTL has not expired.
@@ -316,7 +316,7 @@ test('purgeTerminalRuns purges past-retention terminal runs but never outcome_un
              repeat('a',64), 'expired', 1, clock_timestamp() - interval '1 day')
      RETURNING id`,
   );
-  const expiredId = expiredRows[0].id;
+  const expiredId = expiredRows[0]!.id;
 
   // Insert an outcome_unknown run with old retention_delete_at.
   const { rows: unknownRows } = await admin.query<{ id: string }>(
@@ -327,7 +327,7 @@ test('purgeTerminalRuns purges past-retention terminal runs but never outcome_un
              repeat('a',64), 'outcome_unknown', 1, clock_timestamp() - interval '1 day')
      RETURNING id`,
   );
-  const unknownId = unknownRows[0].id;
+  const unknownId = unknownRows[0]!.id;
 
   const deleted = await purgeTerminalRuns(gw, 30, 100);
   expect(deleted).toBeGreaterThanOrEqual(1);
@@ -367,7 +367,7 @@ describe('API surface for outcome_unknown', () => {
        RETURNING id, correlation_id`,
       [randomUUID(), AGENT_ID],
     );
-    return { id: rows[0].id, correlationId: rows[0].correlation_id };
+    return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id };
   }
 
   test('GET /approval/:id returns 200 with status outcome_unknown', async () => {
@@ -405,7 +405,7 @@ describe('API surface for outcome_unknown', () => {
     const { rows: found } = await admin.query<{ correlation_id: string }>(
       `SELECT correlation_id FROM action_runs WHERE idempotency_key = $1`, [idemKey],
     );
-    const correlationId = found[0].correlation_id;
+    const correlationId = found[0]!.correlation_id;
 
     const res = await request(app)
       .get(`/approval/${correlationId}`)
@@ -455,7 +455,7 @@ async function insertExecutingWithPayload(): Promise<string> {
      RETURNING id`,
     [SWEEP_CFG.executingStaleSeconds + 10],
   );
-  return rows[0].id;
+  return rows[0]!.id;
 }
 
 test('late execution_succeeded on outcome_unknown writes audit event with late:true', async () => {
@@ -470,7 +470,7 @@ test('late execution_succeeded on outcome_unknown writes audit event with late:t
     [id],
   );
   expect(rows.length).toBe(1);
-  expect(rows[0].metadata.late).toBe(true);
+  expect(rows[0]!.metadata.late).toBe(true);
 });
 
 test('normal executing + execution_succeeded does NOT inject late:true', async () => {
@@ -482,7 +482,7 @@ test('normal executing + execution_succeeded does NOT inject late:true', async (
     [id],
   );
   expect(rows.length).toBe(1);
-  expect(rows[0].metadata.late).toBeUndefined();
+  expect(rows[0]!.metadata.late).toBeUndefined();
 });
 
 // ---------------------------------------------------------------------------
@@ -495,14 +495,14 @@ test('payload_encrypted is NULL after sweepStaleExecuting (mark_stale)', async (
   const { rows: before } = await admin.query<{ payload_encrypted: Buffer | null }>(
     `SELECT payload_encrypted FROM action_runs WHERE id = $1`, [id],
   );
-  expect(before[0].payload_encrypted).not.toBeNull();
+  expect(before[0]!.payload_encrypted).not.toBeNull();
 
   await sweepStaleExecuting(gw, SWEEP_CFG);
 
   const { rows: after } = await admin.query<{ payload_encrypted: Buffer | null }>(
     `SELECT payload_encrypted FROM action_runs WHERE id = $1`, [id],
   );
-  expect(after[0].payload_encrypted).toBeNull();
+  expect(after[0]!.payload_encrypted).toBeNull();
 });
 
 // ---------------------------------------------------------------------------
@@ -519,7 +519,7 @@ async function insertProposedRun(): Promise<string> {
              repeat('a',64), 'proposed', 2)
      RETURNING id`,
   );
-  return rows[0].id;
+  return rows[0]!.id;
 }
 
 test('rejected run gets retention_delete_at set', async () => {

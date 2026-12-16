@@ -47,9 +47,6 @@ async function seedRun(state: string, opts: {
   retentionDeleteAt?: string | null;
   ttlPast?: boolean;
 } = {}): Promise<string> {
-  const retentionSql = opts.retentionDeleteAt !== undefined
-    ? `'${opts.retentionDeleteAt}'::timestamptz`
-    : 'NULL';
   const ttlSql = opts.ttlPast
     ? `clock_timestamp() - interval '1 second'`
     : `clock_timestamp() + interval '5 minutes'`;
@@ -64,7 +61,7 @@ async function seedRun(state: string, opts: {
      RETURNING id`,
     [state],
   );
-  return rows[0].id;
+  return rows[0]!.id;
 }
 
 // Helper: bypass triggers with session_replication_role = replica
@@ -250,7 +247,7 @@ describe('reconcileRunsWithChain', () => {
                repeat('a', 64), 'proposed', 2, clock_timestamp() + interval '5 minutes')
        RETURNING id, correlation_id`,
     );
-    const runId = inserted[0].id;
+    const runId = inserted[0]!.id;
 
     // Transition to executing via applyEvent
     await applyEvent(admin, runId, { type: 'policy_allow' }, REPO_CONFIG);
@@ -300,7 +297,7 @@ describe('reconcileRunsWithChain', () => {
                repeat('a', 64), 'proposed', 2, clock_timestamp() + interval '5 minutes')
        RETURNING id`,
     );
-    const runId = inserted[0].id;
+    const runId = inserted[0]!.id;
 
     // Transition via applyEvent so there's an audit event with to='executing'
     await applyEvent(admin, runId, { type: 'policy_allow' }, REPO_CONFIG);
@@ -318,8 +315,8 @@ describe('reconcileRunsWithChain', () => {
       const mismatches = await reconcileRunsWithChain(c);
       const myMismatch = mismatches.filter(r => r.runId === runId);
       expect(myMismatch).toHaveLength(1);
-      expect(myMismatch[0].runState).toBe('failed');
-      expect(myMismatch[0].lastAuditTo).toBe('executing');
+      expect(myMismatch[0]!.runState).toBe('failed');
+      expect(myMismatch[0]!.lastAuditTo).toBe('executing');
     } finally { c.release(); }
   });
 });
