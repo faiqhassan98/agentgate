@@ -1,7 +1,9 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import type { Pool } from 'pg';
+import pinoHttp from 'pino-http';
 import type { GatewayConfig } from './config';
+import { logger } from './logger';
 import { authenticate } from './auth/middleware';
 import { EnvTokenIdentityProvider } from './auth/identity';
 import type { IdentityProvider } from './auth/identity';
@@ -28,8 +30,7 @@ function log5xx(
   const stack = typeof err.stack === 'string'
     ? err.stack.split('\n').slice(0, 5).join('\n')
     : undefined;
-  console.error(JSON.stringify({
-    level: 'error',
+  logger.error({
     msg: `${req.method} ${req.path} → ${status}`,
     method: req.method,
     path: req.path,
@@ -38,7 +39,7 @@ function log5xx(
     errCode: typeof err.code === 'string' ? err.code : undefined,
     errMessage: typeof err.message === 'string' ? err.message : String(err),
     stack,
-  }));
+  });
 }
 
 export type AppBundle = express.Application & { stop(): void };
@@ -70,6 +71,31 @@ export function createApp(
 
   // /health is registered first so it is exempt from admission and auth.
   app.get('/health', (_req, res) => { res.json({ ok: true }); });
+
+  // /ready: readiness probe — checks DB connectivity and catalog. Use for K8s readinessProbe.
+  // /health is for liveness (always 200 if the process is up);
+  // /ready is for readiness (503 until DB is reachable and catalog is loaded).
+  app.get('/ready', async (_req, res) => {
+    try {
+      await pool.query('SELECT 1');
+    } catch {
+      res.status(503).json({ ok: false, reason: 'db_unavailable' });
+      return;
+    }
+    if (config.catalogVersion === undefined) {
+      res.status(503).json({ ok: false, reason: 'catalog_not_loaded' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Request logging via pino-http (skip /health and /ready to avoid noise).
+  app.use(pinoHttp({
+    logger,
+    autoLogging: {
+      ignore: (req) => req.url === '/health' || req.url === '/ready',
+    },
+  }));
 
   // Pre-auth: reject oversized or non-JSON bodies before reading them.
   app.use(preAuthAdmission());

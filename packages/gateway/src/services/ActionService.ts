@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
+import { logger } from '../logger';
 import { connectFromPool } from '../db/pool';
 import { canonicalize, bindingHash } from '../audit/canonical';
 import { encryptPayload, makeAad } from '../crypto/payload';
@@ -253,7 +254,7 @@ async function handleIdempotentConflict(
             metadata: { reason: ReasonCode.IDEMPOTENCY_MISMATCH_CAP },
           }, config.auditHmacKeys, clock);
         } catch (auditErr) {
-          console.error('idempotency_mismatch_capped audit write failed', (auditErr as Error).message);
+          logger.error({ err: (auditErr as Error).message }, 'idempotency_mismatch_capped audit write failed');
         }
       }
       await client.query('COMMIT');
@@ -262,12 +263,7 @@ async function handleIdempotentConflict(
 
     // Below cap: structured log line + write mismatch event.
     const keyFingerprint = createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 8);
-    console.log(JSON.stringify({
-      level: 'warn',
-      step: 'idempotency_mismatch',
-      actor: actorId,
-      keyFingerprint,
-    }));
+    logger.warn({ step: 'idempotency_mismatch', actor: actorId, keyFingerprint });
 
     try {
       await appendAuditEvent(client, {
@@ -283,7 +279,7 @@ async function handleIdempotentConflict(
       }, config.auditHmacKeys, clock);
       await client.query('COMMIT');
     } catch (auditErr) {
-      console.error('idempotency_mismatch audit write failed', (auditErr as Error).message);
+      logger.error({ err: (auditErr as Error).message }, 'idempotency_mismatch audit write failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     }
 

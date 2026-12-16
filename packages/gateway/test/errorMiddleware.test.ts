@@ -21,6 +21,7 @@ import type { Pool } from 'pg';
 import { createApp } from '../src/app';
 import { loadConfig } from '../src/config';
 import { ToolCatalog } from '../src/tools/registry';
+import { logger } from '../src/logger';
 
 const AGENT_TOKEN = 'em-agent-token-that-is-32-chars!!';
 const config = loadConfig();
@@ -69,11 +70,11 @@ describe('app.ts error middleware — 503 (unavailable)', () => {
 });
 
 describe('app.ts error middleware — 500 (internal) + structured logging', () => {
-  it('unknown error → 500 + exactly one JSON log line; log contains no auth token or request body', async () => {
+  it('unknown error → 500 + exactly one structured log entry; log contains no auth token or request body', async () => {
     const internalErr = new Error('disk full');
     const app = createApp(config, makeMockPool(internalErr), makeTestCatalog());
 
-    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => logger);
     try {
       const secretBody = {
         idempotency_key: 'em-secret-idem-key-99',
@@ -89,21 +90,19 @@ describe('app.ts error middleware — 500 (internal) + structured logging', () =
       // Exactly one log call
       expect(errorSpy).toHaveBeenCalledTimes(1);
 
-      const logArg = errorSpy.mock.calls[0]?.[0] as string;
-      expect(typeof logArg).toBe('string');
+      const logObj = errorSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(typeof logObj).toBe('object');
 
-      // Must be valid JSON with expected fields
-      const log = JSON.parse(logArg) as Record<string, unknown>;
-      expect(log.level).toBe('error');
-      expect(log.status).toBe(500);
-      expect(typeof log.method).toBe('string');
-      expect(typeof log.path).toBe('string');
+      // Must have expected structured fields
+      expect(logObj['status']).toBe(500);
+      expect(typeof logObj['method']).toBe('string');
+      expect(typeof logObj['path']).toBe('string');
 
-      // Must NOT contain the Authorization token value
-      expect(logArg).not.toContain(AGENT_TOKEN);
-      // Must NOT contain request body content
-      expect(logArg).not.toContain('super-secret-value');
-      expect(logArg).not.toContain('em-secret-idem-key-99');
+      // Serialise to check no token or body leaks into the log object
+      const serialised = JSON.stringify(logObj);
+      expect(serialised).not.toContain(AGENT_TOKEN);
+      expect(serialised).not.toContain('super-secret-value');
+      expect(serialised).not.toContain('em-secret-idem-key-99');
     } finally {
       errorSpy.mockRestore();
     }

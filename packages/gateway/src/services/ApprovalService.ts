@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
+import { logger } from '../logger';
 import { decryptPayload, makeAad, rehashStoredPayload } from '../crypto/payload';
 import { bindingHash } from '../audit/canonical';
 import { appendAuditEvent } from '../audit/writer';
@@ -104,7 +105,7 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
         metadata: { approver_id: input.approverId },
       }, config.auditHmacKeys);
     } catch (auditErr) {
-      console.error('detail_viewed audit write failed for correlation_id', input.correlationId, (auditErr as Error).message);
+      logger.error({ correlationId: input.correlationId, err: (auditErr as Error).message }, 'detail_viewed audit write failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       return { kind: 'audit_error' };
     }
@@ -116,7 +117,7 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
       const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
       plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
     } catch (err) {
-      console.error('decryptPayload failed for correlation_id', input.correlationId, (err as Error).message);
+      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'decryptPayload failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       return { kind: 'decrypt_error' };
     }
@@ -125,13 +126,13 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
     try {
       payload = JSON.parse(plaintext);
     } catch (err) {
-      console.error('JSON.parse failed for correlation_id', input.correlationId, (err as Error).message);
+      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'JSON.parse failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       return { kind: 'decrypt_error' };
     }
 
     if (bindingHash(r.tool_name, catalogVersion, payload) !== r.payload_hash) {
-      console.error('PAYLOAD_INTEGRITY_FAILED for correlation_id', input.correlationId);
+      logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       return { kind: 'integrity_failed' };
     }
@@ -165,7 +166,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
   if (run.current_state === 'pending_approval') {
     // Integrity check: re-derive binding hash from stored ciphertext.
     if (!run.payload_encrypted) {
-      console.error('PAYLOAD_INTEGRITY_FAILED: missing ciphertext on approve for correlation_id', input.correlationId);
+      logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED: missing ciphertext on approve');
       return { kind: 'integrity_failed' };
     }
     const keyId = run.payload_key_id ?? config.payloadKeys.activeKeyId;
@@ -177,11 +178,11 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
         run.tool_name, run.catalog_version,
       );
       if (recomputed !== run.payload_hash) {
-        console.error('PAYLOAD_INTEGRITY_FAILED on approve for correlation_id', input.correlationId);
+        logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED on approve');
         return { kind: 'integrity_failed' };
       }
     } catch (err) {
-      console.error('integrity check failed on approve for correlation_id', input.correlationId, (err as Error).message);
+      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'integrity check failed on approve');
       return { kind: 'integrity_failed' };
     }
 

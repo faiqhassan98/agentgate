@@ -4,6 +4,7 @@ import type { Request } from 'express';
 import type { Pool } from 'pg';
 import type { IdentityProvider, Identity, Role } from './identity';
 import { isUnavailableError } from '../db/pool';
+import { logger } from '../logger';
 
 const AUTH_CACHE_MAX_ENTRIES = 1_000;
 const AUTH_CACHE_TTL_DEFAULT_MS = 5_000;
@@ -120,11 +121,10 @@ export class DbTokenIdentityProvider implements IdentityProvider {
 
     if (rows.length > 1) {
       // Fail closed: ambiguous — two identities share a hash. Log without tokens.
-      console.error(JSON.stringify({
-        level: 'error',
+      logger.error({
         msg: 'ambiguous token hash: multiple identities matched — failing closed',
         identity_ids: rows.map(r => r.id),
-      }));
+      });
       return null;
     }
 
