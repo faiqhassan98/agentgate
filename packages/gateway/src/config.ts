@@ -1,4 +1,5 @@
 import { timingSafeEqual, createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 // ---- Key ring ---------------------------------------------------------------
 
@@ -21,6 +22,43 @@ export function activeKey<T>(ring: KeyRing<T>): T {
 }
 
 const KEY_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+// ---- _FILE secret-mount helpers ---------------------------------------------
+
+/**
+ * Names of env vars that support a _FILE sibling variant for container secret mounts.
+ * When VAR_FILE is set, the value is read from the named file instead of from VAR.
+ * Both VAR and VAR_FILE being set simultaneously is a configuration error.
+ */
+const FILE_SUPPORTED_VARS = new Set([
+  'AGENT_TOKEN', 'APPROVER_TOKEN', 'AUDIT_HMAC_KEYS', 'PAYLOAD_KEYS',
+  'REDACTION_HMAC_KEY', 'TOKEN_HMAC_PEPPER', 'DATABASE_URL', 'DATABASE_URL_VERIFIER',
+]);
+
+/**
+ * Resolves a secret env var, supporting a _FILE sibling for container secret mounts.
+ * - If both VAR and VAR_FILE are set → throws (conflict).
+ * - If VAR_FILE is set → reads and trims the file content.
+ * - Otherwise → returns process.env[name] (may be undefined).
+ */
+export function resolveSecret(name: string): string | undefined {
+  if (!FILE_SUPPORTED_VARS.has(name)) {
+    return (process.env[name] ?? '').trim() || undefined;
+  }
+  const direct = process.env[name];
+  const filePath = process.env[`${name}_FILE`];
+  if (direct !== undefined && direct.trim() !== '' && filePath !== undefined && filePath.trim() !== '') {
+    throw new Error(`${name} and ${name}_FILE are both set — use one or the other`);
+  }
+  if (filePath !== undefined && filePath.trim() !== '') {
+    try {
+      return readFileSync(filePath.trim(), 'utf8').trim();
+    } catch (e) {
+      throw new Error(`${name}_FILE: cannot read '${filePath.trim()}': ${(e as Error).message}`);
+    }
+  }
+  return direct !== undefined ? direct.trim() || undefined : undefined;
+}
 
 // ---- GatewayConfig ----------------------------------------------------------
 
@@ -138,9 +176,81 @@ function parsePayloadKeyRing(keysStr: string, activeId: string): KeyRing<Buffer>
   return { keys, activeKeyId: activeId };
 }
 
+// ---- Production boot guards -------------------------------------------------
+
+// The .env.example example PAYLOAD_KEYS value that is trivially weak.
+const WEAK_PAYLOAD_HEX_VALUES = new Set([
+  '0'.repeat(64),                          // pure 64 zeros
+  '0'.repeat(63) + '1',                   // .env.example example value
+]);
+
+/**
+ * Refuses to boot with unsafe configuration in production (NODE_ENV=production).
+ * Only called at the end of loadConfig.
+ */
+function checkProductionGuards(
+  raw: {
+    agentToken: string | undefined;
+    approverToken: string | undefined;
+    auditHmacKeys: KeyRing<string>;
+    redactionHmacKey: string;
+    tokenHmacPepper: string | undefined;
+    payloadKeysRaw: string;
+    databaseUrl: string;
+  },
+): void {
+  if (process.env['NODE_ENV'] !== 'production') return;
+
+  const checkChangeme = (name: string, value: string | undefined): void => {
+    if (value !== undefined && value.startsWith('change-me')) {
+      throw new Error(`${name}: refusing to boot in production with a placeholder value`);
+    }
+  };
+
+  checkChangeme('AGENT_TOKEN', raw.agentToken);
+  checkChangeme('APPROVER_TOKEN', raw.approverToken);
+  checkChangeme('REDACTION_HMAC_KEY', raw.redactionHmacKey);
+  checkChangeme('TOKEN_HMAC_PEPPER', raw.tokenHmacPepper);
+
+  for (const [id, keyValue] of raw.auditHmacKeys.keys) {
+    if (keyValue.startsWith('change-me')) {
+      throw new Error(
+        `AUDIT_HMAC_KEYS[${id}]: refusing to boot in production with a placeholder value`,
+      );
+    }
+  }
+
+  // Reject trivially weak PAYLOAD_KEYS hex values.
+  for (const entry of raw.payloadKeysRaw.split(',')) {
+    const colonIdx = entry.indexOf(':');
+    if (colonIdx === -1) continue;
+    const id = entry.slice(0, colonIdx).trim();
+    const hexVal = entry.slice(colonIdx + 1).trim();
+    if (WEAK_PAYLOAD_HEX_VALUES.has(hexVal)) {
+      throw new Error(
+        `PAYLOAD_KEYS[${id}]: refusing to boot in production with the example all-zero key`,
+      );
+    }
+  }
+
+  // Require TLS for DATABASE_URL in production.
+  const hasTls = (
+    raw.databaseUrl.includes('sslmode=require') ||
+    raw.databaseUrl.includes('sslmode=verify-ca') ||
+    raw.databaseUrl.includes('sslmode=verify-full')
+  );
+  if (!hasTls && (process.env['ALLOW_INSECURE_DB_TLS'] ?? '').toLowerCase() !== 'true') {
+    throw new Error(
+      'DATABASE_URL: refusing to boot in production without TLS ' +
+      '(sslmode=require/verify-ca/verify-full). ' +
+      'Set ALLOW_INSECURE_DB_TLS=true if TLS is handled at the network layer.',
+    );
+  }
+}
+
 /** Loads and validates all required env vars. Throws on any problem. */
 export function loadConfig(): GatewayConfig {
-  const get = (k: string): string => (process.env[k] ?? '').trim();
+  const get = (k: string): string => (resolveSecret(k) ?? '');
 
   const identityModeRaw = get('IDENTITY_TABLE_MODE');
   const identityMode: 'env' | 'db' = identityModeRaw === 'db' ? 'db' : 'env';
@@ -174,27 +284,32 @@ export function loadConfig(): GatewayConfig {
   let approverId = '';
   let approverTokenHash: Buffer = Buffer.alloc(32);
 
+  // Capture raw token values for production guard checks before hashing.
+  let rawAgentToken: string | undefined;
+  let rawApproverToken: string | undefined;
+
   if (identityMode === 'env') {
     agentId       = get('AGENT_ID');
-    const agentToken    = get('AGENT_TOKEN');
+    rawAgentToken    = get('AGENT_TOKEN');
     approverId    = get('APPROVER_ID');
-    const approverToken = get('APPROVER_TOKEN');
+    rawApproverToken = get('APPROVER_TOKEN');
 
-    if (agentToken.length < 32) throw new Error('AGENT_TOKEN must be at least 32 characters');
-    if (approverToken.length < 32) throw new Error('APPROVER_TOKEN must be at least 32 characters');
-    if (agentToken === approverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
+    if (rawAgentToken.length < 32) throw new Error('AGENT_TOKEN must be at least 32 characters');
+    if (rawApproverToken.length < 32) throw new Error('APPROVER_TOKEN must be at least 32 characters');
+    if (rawAgentToken === rawApproverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
     if (agentId === approverId) throw new Error('AGENT_ID and APPROVER_ID must differ');
     if (agentId.length > 128) throw new Error('AGENT_ID must be at most 128 characters');
     if (approverId.length > 128) throw new Error('APPROVER_ID must be at most 128 characters');
     if (/[\x00-\x1f\x7f]/.test(agentId)) throw new Error('AGENT_ID must not contain control characters');
     if (/[\x00-\x1f\x7f]/.test(approverId)) throw new Error('APPROVER_ID must not contain control characters');
 
-    agentTokenHash    = hashToken(agentToken);
-    approverTokenHash = hashToken(approverToken);
+    agentTokenHash    = hashToken(rawAgentToken);
+    approverTokenHash = hashToken(rawApproverToken);
   }
 
+  const payloadKeysRaw = get('PAYLOAD_KEYS');
   const auditHmacKeys = parseHmacKeyRing(get('AUDIT_HMAC_KEYS'), get('AUDIT_HMAC_ACTIVE_KEY_ID'));
-  const payloadKeys   = parsePayloadKeyRing(get('PAYLOAD_KEYS'), get('PAYLOAD_ACTIVE_KEY_ID'));
+  const payloadKeys   = parsePayloadKeyRing(payloadKeysRaw, get('PAYLOAD_ACTIVE_KEY_ID'));
 
   const ttlRaw = get('TTL_DEFAULT_SECONDS');
   const defaultTtlSeconds = ttlRaw ? Number(ttlRaw) : 300;
@@ -301,6 +416,16 @@ export function loadConfig(): GatewayConfig {
     if (raw === redactionHmacKey) throw new Error('TOKEN_HMAC_PEPPER must differ from REDACTION_HMAC_KEY');
     tokenHmacPepper = raw;
   }
+
+  checkProductionGuards({
+    agentToken: rawAgentToken,
+    approverToken: rawApproverToken,
+    auditHmacKeys,
+    redactionHmacKey,
+    tokenHmacPepper,
+    payloadKeysRaw,
+    databaseUrl,
+  });
 
   return {
     agentId, agentTokenHash,

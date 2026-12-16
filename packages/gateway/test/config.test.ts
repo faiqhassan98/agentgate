@@ -1,0 +1,202 @@
+/**
+ * Tests for loadConfig boot guards and resolveSecret _FILE helpers.
+ */
+import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+
+// Keep original env to restore after each test.
+let savedEnv: NodeJS.ProcessEnv;
+
+const BASE_ENV: NodeJS.ProcessEnv = {
+  AGENT_ID: 'agent-001',
+  AGENT_TOKEN: 'prod-agent-token-that-is-32-chars-min',
+  APPROVER_ID: 'approver-001',
+  APPROVER_TOKEN: 'prod-approver-token-that-is-32-chars!',
+  AUDIT_HMAC_KEYS: 'k1:prod-audit-hmac-key-that-is-32-chars!!',
+  AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+  PAYLOAD_KEYS: `k1:${'a'.repeat(64)}`,
+  PAYLOAD_ACTIVE_KEY_ID: 'k1',
+  DATABASE_URL: 'postgres://app:pw@localhost/db?sslmode=require',
+  REDACTION_HMAC_KEY: 'prod-redaction-key-that-is-32-chars!',
+  NODE_ENV: 'production',
+};
+
+function setEnv(overrides: NodeJS.ProcessEnv): void {
+  // Clear everything relevant, then apply base + overrides
+  for (const k of Object.keys(process.env)) {
+    if (k in BASE_ENV || k.endsWith('_FILE') || k === 'NODE_ENV' || k === 'ALLOW_INSECURE_DB_TLS' ||
+        k === 'IDENTITY_TABLE_MODE' || k === 'TOKEN_HMAC_PEPPER') {
+      delete process.env[k];
+    }
+  }
+  Object.assign(process.env, BASE_ENV, overrides);
+  // Remove keys explicitly set to undefined
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) delete process.env[k];
+  }
+}
+
+beforeEach(() => {
+  savedEnv = { ...process.env };
+  jest.resetModules();
+});
+
+afterEach(() => {
+  // Restore env
+  for (const k of Object.keys(process.env)) {
+    if (!(k in savedEnv)) delete process.env[k];
+  }
+  Object.assign(process.env, savedEnv);
+});
+
+function loadConfig(): ReturnType<typeof import('../src/config').loadConfig> {
+  // Re-require after jest.resetModules() so env changes take effect
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { loadConfig: lc } = require('../src/config') as typeof import('../src/config');
+  return lc();
+}
+
+function resolveSecret(name: string): string | undefined {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { resolveSecret: rs } = require('../src/config') as typeof import('../src/config');
+  return rs(name);
+}
+
+describe('loadConfig — production boot guards', () => {
+  it('passes with valid production env', () => {
+    setEnv({});
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('throws when NODE_ENV=development with placeholders', () => {
+    setEnv({
+      NODE_ENV: 'development',
+      AGENT_TOKEN: 'change-me-agent-token-at-least-32-chars',
+      DATABASE_URL: 'postgres://app:pw@localhost/db',
+    });
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('throws in production when AGENT_TOKEN starts with change-me', () => {
+    setEnv({ AGENT_TOKEN: 'change-me-agent-token-at-least-32-chars' });
+    expect(() => loadConfig()).toThrow(/AGENT_TOKEN.*placeholder/);
+  });
+
+  it('throws in production when APPROVER_TOKEN starts with change-me', () => {
+    setEnv({ APPROVER_TOKEN: 'change-me-approver-token-at-least-32ch' });
+    expect(() => loadConfig()).toThrow(/APPROVER_TOKEN.*placeholder/);
+  });
+
+  it('throws in production when an AUDIT_HMAC_KEYS key value starts with change-me', () => {
+    setEnv({ AUDIT_HMAC_KEYS: 'k1:change-me-audit-hmac-secret-at-least' });
+    expect(() => loadConfig()).toThrow(/AUDIT_HMAC_KEYS.*placeholder/);
+  });
+
+  it('throws in production when REDACTION_HMAC_KEY starts with change-me', () => {
+    setEnv({ REDACTION_HMAC_KEY: 'change-me-redaction-key-at-least-32ch' });
+    expect(() => loadConfig()).toThrow(/REDACTION_HMAC_KEY.*placeholder/);
+  });
+
+  it('throws in production when TOKEN_HMAC_PEPPER starts with change-me (db mode)', () => {
+    setEnv({
+      IDENTITY_TABLE_MODE: 'db',
+      AGENT_TOKEN: undefined,
+      APPROVER_TOKEN: undefined,
+      AGENT_ID: undefined,
+      APPROVER_ID: undefined,
+      TOKEN_HMAC_PEPPER: 'change-me-token-pepper-at-least-32ch',
+    });
+    expect(() => loadConfig()).toThrow(/TOKEN_HMAC_PEPPER.*placeholder/);
+  });
+
+  it('throws in production when PAYLOAD_KEYS has 64 zeros key', () => {
+    setEnv({ PAYLOAD_KEYS: `k1:${'0'.repeat(64)}` });
+    expect(() => loadConfig()).toThrow(/PAYLOAD_KEYS.*all-zero/);
+  });
+
+  it('throws in production when PAYLOAD_KEYS has the .env.example key (63 zeros + 1)', () => {
+    setEnv({ PAYLOAD_KEYS: `k1:${'0'.repeat(63)}1` });
+    expect(() => loadConfig()).toThrow(/PAYLOAD_KEYS.*all-zero/);
+  });
+
+  it('throws in production when DATABASE_URL has no sslmode', () => {
+    setEnv({ DATABASE_URL: 'postgres://app:pw@localhost/db' });
+    expect(() => loadConfig()).toThrow(/DATABASE_URL.*TLS/);
+  });
+
+  it('throws in production when DATABASE_URL has sslmode=disable', () => {
+    setEnv({ DATABASE_URL: 'postgres://app:pw@localhost/db?sslmode=disable' });
+    expect(() => loadConfig()).toThrow(/DATABASE_URL.*TLS/);
+  });
+
+  it('passes in production when DATABASE_URL has sslmode=require', () => {
+    setEnv({ DATABASE_URL: 'postgres://app:pw@localhost/db?sslmode=require' });
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('passes in production when DATABASE_URL has sslmode=verify-full', () => {
+    setEnv({ DATABASE_URL: 'postgres://app:pw@localhost/db?sslmode=verify-full' });
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('passes in production without TLS when ALLOW_INSECURE_DB_TLS=true', () => {
+    setEnv({
+      DATABASE_URL: 'postgres://app:pw@localhost/db',
+      ALLOW_INSECURE_DB_TLS: 'true',
+    });
+    expect(() => loadConfig()).not.toThrow();
+  });
+});
+
+describe('resolveSecret — _FILE support', () => {
+  let tmpDir: string;
+
+  beforeAll(() => {
+    tmpDir = join(tmpdir(), `config-secret-test-${randomUUID()}`);
+    mkdirSync(tmpDir, { recursive: true });
+  });
+
+  afterAll(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('reads AGENT_TOKEN_FILE when AGENT_TOKEN is not set', () => {
+    const file = join(tmpDir, 'agent-token.txt');
+    writeFileSync(file, '  my-secret-value  \n');
+    delete process.env['AGENT_TOKEN'];
+    process.env['AGENT_TOKEN_FILE'] = file;
+    expect(resolveSecret('AGENT_TOKEN')).toBe('my-secret-value');
+    delete process.env['AGENT_TOKEN_FILE'];
+  });
+
+  it('reads DATABASE_URL_FILE when DATABASE_URL_VERIFIER is not set', () => {
+    const file = join(tmpDir, 'db-url.txt');
+    writeFileSync(file, 'postgres://verifier:pw@localhost/db\n');
+    delete process.env['DATABASE_URL_VERIFIER'];
+    process.env['DATABASE_URL_VERIFIER_FILE'] = file;
+    expect(resolveSecret('DATABASE_URL_VERIFIER')).toBe('postgres://verifier:pw@localhost/db');
+    delete process.env['DATABASE_URL_VERIFIER_FILE'];
+  });
+
+  it('throws when both AGENT_TOKEN and AGENT_TOKEN_FILE are set', () => {
+    const file = join(tmpDir, 'agent-token2.txt');
+    writeFileSync(file, 'some-token');
+    process.env['AGENT_TOKEN'] = 'direct-token';
+    process.env['AGENT_TOKEN_FILE'] = file;
+    expect(() => resolveSecret('AGENT_TOKEN')).toThrow(/both set/);
+    delete process.env['AGENT_TOKEN'];
+    delete process.env['AGENT_TOKEN_FILE'];
+  });
+
+  it('applies production guard to value read from _FILE', () => {
+    setEnv({});
+    const file = join(tmpDir, 'placeholder-token.txt');
+    writeFileSync(file, 'change-me-agent-token-at-least-32-chars');
+    delete process.env['AGENT_TOKEN'];
+    process.env['AGENT_TOKEN_FILE'] = file;
+    expect(() => loadConfig()).toThrow(/AGENT_TOKEN.*placeholder/);
+    delete process.env['AGENT_TOKEN_FILE'];
+  });
+});

@@ -28,6 +28,10 @@ export interface LoadCatalogResult {
   catalog: ToolCatalog;
 }
 
+// Each slash-separated segment of a resourceAllowlist entry must match this.
+// The negative lookahead rejects "." and ".." while allowing names that contain dots.
+const RESOURCE_SEGMENT_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+
 /**
  * Reads the JSON catalog at filePath, validates and registers every tool, and returns
  * the catalog_version (hex sha256 of canonical JSON), the parsed content, and an
@@ -63,6 +67,20 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
       auditPlainFields: entry.auditPlainFields,
     };
     catalog.register(entry.name, def);
+  }
+
+  // Boot guard: validate every resourceAllowlist entry's path segments.
+  for (const entry of parsed.tools) {
+    for (const allowedValue of entry.resourceAllowlist ?? []) {
+      for (const segment of allowedValue.split('/')) {
+        if (segment.length === 0 || !RESOURCE_SEGMENT_RE.test(segment)) {
+          throw new Error(
+            `loadCatalog: tool '${entry.name}' resourceAllowlist entry '${allowedValue}'` +
+            ` contains invalid segment '${segment}' — segments must match ^(?!\\.\\.\\.?$)[A-Za-z0-9._-]+$`,
+          );
+        }
+      }
+    }
   }
 
   // Boot guard: auditPlainFields must reference existing top-level schema property names.
