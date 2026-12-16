@@ -3,6 +3,8 @@ on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres:
         image: postgres:16
@@ -13,13 +15,19 @@ jobs:
     env:
       DATABASE_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: 22 }
       - run: npm ci
+      - name: audit
+        run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
-      - run: npm test
+      - run: npm test -- --coverage --coverageReporters=text-summary
       - run: npm run test:integration
+      - name: migrate-twice
+        run: npm run migrate
+        env:
+          DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
       - name: build
         run: npm run build
       - name: start-and-health-check
@@ -101,8 +109,11 @@ jobs:
           PAYLOAD_KEYS: "k1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           PAYLOAD_ACTIVE_KEY_ID: k1
           REDACTION_HMAC_KEY: "ci-redaction-hmac-key-min32chars-xx"
+          TOKEN_HMAC_PEPPER: "ci-token-hmac-pepper-min32chars-xxx"
           DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_smoke"
           DATABASE_URL: "postgres://agentgate_app:ci-smoke-pw@localhost:5432/agentgate_smoke"
+      - name: load-test
+        run: node ../../scripts/load-test.js http://127.0.0.1:3000 20 200
       - name: verify-and-export
         run: |
           # Create a login role for the verifier CLI.
@@ -118,3 +129,17 @@ jobs:
           DATABASE_URL_VERIFIER: "postgres://verifier_ci:ci-verifier-pw@localhost:5432/agentgate_smoke"
           AUDIT_HMAC_KEYS: "k1:ci-audit-hmac-key-that-is-32-chars!!"
           AUDIT_HMAC_ACTIVE_KEY_ID: k1
+  secret-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { fetch-depth: 0 }
+      - name: trufflehog
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+        with:
+          path: .
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          extra_args: --only-verified
