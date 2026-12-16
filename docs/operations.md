@@ -31,8 +31,8 @@ scripts/audit-anchor.sh export-head /var/lib/agentgate/anchors
 
 **Exit codes:**
 - `0` — head exported successfully
-- `2` — config error (missing env vars or GATEWAY_DIR)
-- `3` — export could not complete (DB unreachable, dest dir missing, etc.)
+- `2` — config/usage error (missing env vars, GATEWAY_DIR, or destination directory)
+- `3` — could not complete after connecting (query or write failed)
 
 #### `verify <head-file>`
 

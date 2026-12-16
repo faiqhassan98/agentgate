@@ -5,7 +5,8 @@
 #   audit-anchor.sh export-head <dest-dir>
 #       Queries the DB for the current chain head, writes it as a timestamped
 #       JSON file to <dest-dir>/audit-head-<timestamp>.json.
-#       Exit 0 on success, 2 on config error, 3 if the export cannot complete.
+#       Exit codes pass through from the CLI: 0 = success, 2 = config/connect/usage
+#       error, 3 = could not complete after connecting.
 #
 #   audit-anchor.sh verify <head-file>
 #       Verifies the full audit chain against the DB and checks the given head
@@ -53,20 +54,29 @@ cmd_export_head() {
 
   if [[ ! -d "${dest_dir}" ]]; then
     echo "ERROR: destination directory '${dest_dir}' does not exist" >&2
-    exit 3
+    exit 2  # usage error — not an operational failure
   fi
 
   local timestamp
   timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
   local out_file="${dest_dir}/audit-head-${timestamp}.json"
 
-  # Run export-head CLI; it writes to the given path.
-  if ! (cd "${GATEWAY_DIR}" && npm run export-head -- --out "${out_file}") 2>&1; then
-    echo "ERROR: export-head failed" >&2
-    exit 3
+  # Run export-head CLI; pass its exit code through unchanged (0/2/3).
+  local exit_code=0
+  (cd "${GATEWAY_DIR}" && npm run export-head -- --out "${out_file}") || exit_code=$?
+
+  if [[ "${exit_code}" -eq 0 ]]; then
+    echo "Exported audit chain head to: ${out_file}"
+  elif [[ "${exit_code}" -eq 2 ]]; then
+    echo "ERROR: export-head config/connection error" >&2
+  elif [[ "${exit_code}" -eq 3 ]]; then
+    echo "ERROR: export-head could not complete" >&2
+  else
+    echo "ERROR: export-head unexpected exit ${exit_code}" >&2
+    exit_code=3
   fi
 
-  echo "Exported audit chain head to: ${out_file}"
+  exit "${exit_code}"
 }
 
 cmd_verify() {
@@ -83,10 +93,9 @@ cmd_verify() {
     exit 3
   fi
 
-  # Run verify-chain CLI.
+  # Run verify-chain CLI; pass its exit code through unchanged (0/1/2/3).
   # CLI exit codes: 0 = valid, 1 = chain/head mismatch, 2 = config/connect failure,
   # 3 = could not complete after connecting.
-  # Script maps: 0→0, 1→1, anything else→3 (execution failure).
   local exit_code=0
   (cd "${GATEWAY_DIR}" && npm run verify-chain -- --head "${head_file}") || exit_code=$?
 
@@ -94,9 +103,13 @@ cmd_verify() {
     echo "Audit chain verified successfully against: ${head_file}"
   elif [[ "${exit_code}" -eq 1 ]]; then
     echo "ERROR: audit chain verification FAILED (chain/head mismatch)" >&2
+  elif [[ "${exit_code}" -eq 2 ]]; then
+    echo "ERROR: verify-chain config/connection error" >&2
+  elif [[ "${exit_code}" -eq 3 ]]; then
+    echo "ERROR: verify-chain could not complete after connecting" >&2
   else
-    echo "ERROR: verify-chain could not complete (exit ${exit_code})" >&2
-    exit 3
+    echo "ERROR: verify-chain unexpected exit ${exit_code}" >&2
+    exit_code=3
   fi
 
   exit "${exit_code}"

@@ -5,10 +5,10 @@
  *   export then verify → 0
  *   tampered head file → 1
  *   missing DATABASE_URL_VERIFIER → 2
- *   unreachable DB → 3
- *
- * Also exercises: DATABASE_URL_VERIFIER for export-head (item 6a),
- * verify-chain exit 3 mapping in the script (item 6c / item 4).
+ *   unreachable DB (verify) → 2
+ *   export-head: AUDIT_HMAC_KEYS unset → 2
+ *   export-head: unreachable DB → 2
+ *   export-head: missing dest dir → 2
  */
 import { Pool } from 'pg';
 import { spawnSync } from 'node:child_process';
@@ -131,7 +131,7 @@ describe('audit-anchor.sh', () => {
     expect(result.stderr).toContain('DATABASE_URL_VERIFIER');
   });
 
-  it('exits 3 when DATABASE_URL_VERIFIER points to an unreachable DB', () => {
+  it('verify exits 2 when DATABASE_URL_VERIFIER points to an unreachable DB', () => {
     if (!existsSync(DIST_CLI_EXP) || !existsSync(DIST_CLI_VER)) return;
 
     // First do a valid export so we have a head file to verify against.
@@ -142,10 +142,38 @@ describe('audit-anchor.sh', () => {
     const headFile = join(tmpDir, files[0] as string);
 
     // Verify with an unreachable DB: verify-chain exits 2 (connect failure);
-    // the script maps any non-0/1 exit from verify-chain to script exit 3.
+    // the script passes exit 2 through unchanged.
     const result = runScript(['verify', headFile], {
       DATABASE_URL_VERIFIER: 'postgres://nobody:nobody@127.0.0.1:19999/nonexistent',
     });
-    expect(result.status).toBe(3);
+    expect(result.status).toBe(2);
+  });
+
+  it('export-head exits 2 when AUDIT_HMAC_KEYS is not set', () => {
+    if (!existsSync(DIST_CLI_EXP)) return;
+
+    const result = runScript(['export-head', tmpDir], {
+      AUDIT_HMAC_KEYS: undefined,
+      AUDIT_HMAC_ACTIVE_KEY_ID: undefined,
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('AUDIT_HMAC_KEYS');
+  });
+
+  it('export-head exits 2 when DATABASE_URL_VERIFIER points to an unreachable DB', () => {
+    if (!existsSync(DIST_CLI_EXP)) return;
+
+    const result = runScript(['export-head', tmpDir], {
+      DATABASE_URL_VERIFIER: 'postgres://nobody:nobody@127.0.0.1:19999/nonexistent',
+    });
+    expect(result.status).toBe(2);
+  });
+
+  it('export-head exits 2 when destination directory does not exist', () => {
+    if (!existsSync(DIST_CLI_EXP)) return;
+
+    const result = runScript(['export-head', join(tmpDir, 'nonexistent-subdir')]);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('nonexistent-subdir');
   });
 });

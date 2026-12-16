@@ -9,8 +9,11 @@
  * Exit codes:
  *   0 — success (JSON written to --out, same JSON printed to stdout without secrets)
  *   2 — usage / config / connection error (message on stderr)
+ *   3 — could not complete after connecting (query or write failed; message on stderr)
  */
 
+import { statSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { Pool } from 'pg';
 import { exportChainHead } from '../audit/export';
 import type { KeyRing } from '../config';
@@ -53,13 +56,37 @@ export interface RunExportOpts {
 }
 
 export interface RunExportResult {
-  exitCode: 0 | 2;
-  /** JSON string for stdout (exitCode 0) or error message for stderr (exitCode 2). */
+  exitCode: 0 | 2 | 3;
+  /** JSON string for stdout (exitCode 0) or error message for stderr (exitCode 2/3). */
   output: string;
 }
 
 export async function runExport(opts: RunExportOpts): Promise<RunExportResult> {
+  // Check destination directory before connecting to DB (usage/config error → exit 2).
+  const dir = dirname(opts.outPath);
+  let dirOk: boolean;
+  try {
+    dirOk = statSync(dir).isDirectory();
+  } catch {
+    dirOk = false;
+  }
+  if (!dirOk) {
+    return { exitCode: 2, output: `Destination directory does not exist: ${dir}` };
+  }
+
   const pool = new Pool({ connectionString: opts.databaseUrl, max: 1 });
+
+  // Test connectivity first to distinguish config/connect failures (exit 2)
+  // from runtime failures during the export operation (exit 3).
+  let client;
+  try {
+    client = await pool.connect();
+  } catch (err) {
+    await pool.end().catch(() => { /* ignore */ });
+    return { exitCode: 2, output: `Connection failed: ${(err as Error).message}` };
+  }
+  client.release();
+
   try {
     const exported = await exportChainHead(pool, opts.auditHmacKeys, opts.outPath);
     // Print the export object without the signature (it's a secret MAC value derived from the key).
@@ -70,7 +97,7 @@ export async function runExport(opts: RunExportOpts): Promise<RunExportResult> {
       output: JSON.stringify({ ...publicFields, signature: '[written to file]' }, null, 2),
     };
   } catch (err) {
-    return { exitCode: 2, output: `Error: ${(err as Error).message}` };
+    return { exitCode: 3, output: `Error: ${(err as Error).message}` };
   } finally {
     await pool.end();
   }
@@ -101,7 +128,7 @@ async function main(): Promise<void> {
     outPath: opts.out,
   });
 
-  if (result.exitCode === 2) {
+  if (result.exitCode === 2 || result.exitCode === 3) {
     process.stderr.write(result.output + '\n');
   } else {
     process.stdout.write(result.output + '\n');

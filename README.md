@@ -98,7 +98,8 @@ Both CLIs use `DATABASE_URL_VERIFIER` (the `agentgate_verifier` read-only role, 
 That role has SELECT-only grants; it cannot see `payload_encrypted` or `payload_key_id`.
 Full gateway access (`DATABASE_URL`) is not required for either operation.
 
-**Exit codes**: 0 = chain valid, 1 = verification failed (JSON on stdout), 2 = config/connect error, 3 = could not complete after connecting.
+**Exit codes (verify-chain)**: 0 = chain valid, 1 = verification failed (JSON on stdout), 2 = config/connect error, 3 = could not complete after connecting.
+**Exit codes (export-head)**: 0 = exported successfully, 2 = config/connect/usage error, 3 = could not complete after connecting.
 
 > **Security note**: the host running verify/export holds `AUDIT_HMAC_KEYS`, which can forge a
 > chain. Store exported head files off the database host (CI artifact, cold storage) so a DB
