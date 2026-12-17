@@ -231,6 +231,57 @@ describe('executor worker — unit', () => {
     expect(failedUpdate.length).toBeGreaterThan(0);
   });
 
+  // Regression: every early-return path in the claim phase must release the client exactly once.
+  // A leaky claim (no try/finally) exhausts the pool on an idle queue.
+  describe('client.release() called exactly once on all early-return paths', () => {
+    function countReleases(pool: ReturnType<typeof makeMockPool>): number {
+      return (pool._client.release as jest.Mock).mock.calls.length;
+    }
+
+    it('releases exactly once when queue is empty', async () => {
+      const catalog = makeCatalog();
+      const queryLog: MockQueryCall[] = [];
+      const pool = makeMockPool(null, queryLog);
+      await claimAndRun(pool as unknown as Parameters<typeof claimAndRun>[0], baseConfig, catalog, {
+        call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
+      });
+      expect(countReleases(pool)).toBe(1);
+    });
+
+    it('releases exactly once when ciphertext is tampered (early return after fail-event)', async () => {
+      const catalog = makeCatalog();
+      const payload = { owner: 'test-org', repo: 'test-repo', number: 99 };
+      const runRow = makeEncryptedRun('get_issue', payload);
+      const tampered = Buffer.from(runRow.payload_encrypted);
+      tampered[12] = (tampered[12] ?? 0) ^ 0xff;
+      const queryLog: MockQueryCall[] = [];
+      const pool = makeMockPool({ ...runRow, payload_encrypted: tampered }, queryLog);
+      await claimAndRun(pool as unknown as Parameters<typeof claimAndRun>[0], baseConfig, catalog, {
+        call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
+      });
+      expect(countReleases(pool)).toBe(1);
+    });
+
+    it('releases exactly once when resourceAllowlist blocks', async () => {
+      const blockCatalog = new ToolCatalog();
+      blockCatalog.register('get_issue', {
+        actionClass: 'read', riskTier: 1,
+        resourceKey: '{owner}/{repo}',
+        resourceAllowlist: ['only-allowed/repo'],
+        schema: { type: 'object', additionalProperties: false, maxProperties: 3,
+          properties: { owner: { type: 'string', maxLength: 100 }, repo: { type: 'string', maxLength: 100 }, number: { type: 'number' } } },
+      });
+      const payload = { owner: 'test-org', repo: 'test-repo', number: 98 };
+      const runRow = makeEncryptedRun('get_issue', payload);
+      const queryLog: MockQueryCall[] = [];
+      const pool = makeMockPool(runRow, queryLog);
+      await claimAndRun(pool as unknown as Parameters<typeof claimAndRun>[0], baseConfig, blockCatalog, {
+        call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
+      });
+      expect(countReleases(pool)).toBe(1);
+    });
+  });
+
   it('transitions to failed without calling connector when resourceAllowlist blocks', async () => {
     // Catalog with an empty allowlist (blocks everything).
     const catalog = new ToolCatalog();

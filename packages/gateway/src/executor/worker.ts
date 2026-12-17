@@ -222,10 +222,10 @@ export async function claimAndRun(
     await client.query('COMMIT');
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    client.release();
     throw err;
+  } finally {
+    client.release();
   }
-  client.release();
 
   // --- Between phases: re-check breaker (may have tripped after claim committed) ---
   if (await isBreakerTripped(pool, run.toolName)) {
