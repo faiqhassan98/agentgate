@@ -18,6 +18,7 @@ interface Props {
   serverDate: string | null;
   fetchStart: number;
   clientReceiveTime: number;
+  isSelected: boolean;
   onClick: () => void;
 }
 
@@ -49,7 +50,7 @@ function formatTTL(ms: number): string {
   return `${s}s`;
 }
 
-export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, onClick }: Props) {
+export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelected, onClick }: Props) {
   const snapshot = run.ttl_expires_at
     ? { ttlExpiresAt: run.ttl_expires_at, serverDateHeader: serverDate, fetchStart, clientReceiveTime }
     : null;
@@ -58,7 +59,12 @@ export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, onClick
   return (
     <tr
       onClick={onClick}
-      className={`cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800/50 motion-safe:transition-colors motion-safe:duration-150 border-l-4 ${RISK_TIER_BORDER[run.risk_tier]}`}
+      aria-selected={isSelected}
+      className={`cursor-pointer motion-safe:transition-colors motion-safe:duration-150 border-l-4 ${RISK_TIER_BORDER[run.risk_tier]} ${
+        isSelected
+          ? 'bg-indigo-50 dark:bg-indigo-950/40'
+          : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
+      }`}
     >
       <td className="px-4 py-3 font-mono text-zinc-900 dark:text-zinc-50">{run.tool_name}</td>
       <td className="px-4 py-3 font-mono text-zinc-600 dark:text-zinc-400">{run.actor_id}</td>

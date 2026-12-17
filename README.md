@@ -73,6 +73,8 @@ npm run dev       # listens on http://localhost:3001
 
 Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOKEN`.
 
+> **Warning:** `npm run test:integration` drops and recreates the `public` schema. Do not point your local dev `DATABASE_URL` at the same database used for integration tests (`agentgate_test`). Keep them separate.
+
 **Seed a pending run for smoke testing**
 
 ```bash

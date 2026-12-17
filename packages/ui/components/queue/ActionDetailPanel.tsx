@@ -154,6 +154,10 @@ export function ActionDetailPanel({ run, onClose }: Props) {
             </div>
           )}
 
+          {!loading && !done && actionError && (
+            <p className="text-sm text-[#991b1b] dark:text-[#f87171]">{actionError}</p>
+          )}
+
           {detail && !done && (
             <>
               <div>
@@ -183,10 +187,6 @@ export function ActionDetailPanel({ run, onClose }: Props) {
                 <SchemaFieldRenderer schema={schema} payload={detail.payload} />
                 <RawPayloadToggle payload={detail.payload} />
               </div>
-
-              {actionError && (
-                <p className="text-sm text-[#991b1b] dark:text-[#f87171]">{actionError}</p>
-              )}
 
               {detail.action_class === 'destructive' ? (
                 <DestructiveConfirm

@@ -99,6 +99,7 @@ export function RunsTable() {
                 serverDate={serverDateRef.current}
                 fetchStart={fetchStartRef.current}
                 clientReceiveTime={clientReceiveRef.current}
+                isSelected={selectedRun?.correlation_id === run.correlation_id}
                 onClick={() => setSelectedRun(run)}
               />
             ))}
