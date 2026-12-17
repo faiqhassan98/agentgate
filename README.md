@@ -4,7 +4,7 @@ Runtime execution control for tool-using AI agents: deterministic policy gates,
 human approval bound to the exact payload, idempotent execution, and a
 tamper-evident audit trail.
 
-> Status: **Weekend 2 of 4**. HTTP API, policy engine, auth, encrypted payload storage, and audit chain are done.
+> Status: **Weekend 4 of 4 complete**. HTTP API, policy engine, auth, encrypted payload storage, audit chain, executor, read endpoints, and Next.js approval UI are done.
 
 ## Quick start
 
@@ -34,6 +34,58 @@ npm run test:integration    # against Postgres
 npm run build
 npm start
 ```
+
+## Local development
+
+Running the full stack locally (gateway + UI) for manual smoke testing. Requires Node >= 22.9 and Docker.
+
+**Terminal 1 — gateway**
+
+```bash
+docker compose up -d postgres
+
+cd packages/gateway
+cp .env.example .env
+# Edit .env: set DATABASE_URL, DATABASE_ADMIN_URL, AGENT_ID, AGENT_TOKEN,
+#            APPROVER_ID, APPROVER_TOKEN, AUDIT_HMAC_KEYS + ACTIVE_KEY_ID,
+#            PAYLOAD_KEYS + ACTIVE_KEY_ID, REDACTION_HMAC_KEY.
+# Leave EXECUTOR_ENABLED=false unless you have a GITHUB_TOKEN.
+# Generate secrets: openssl rand -base64 32 | tr -d '='  (tokens/HMAC keys)
+#                   openssl rand -hex 32                  (PAYLOAD_KEYS value)
+
+npm ci
+npm run migrate   # applies migrations using DATABASE_ADMIN_URL
+npm run build
+npm start         # listens on http://127.0.0.1:3000
+```
+
+**Terminal 2 — UI**
+
+```bash
+cd packages/ui
+cp .env.example .env
+# Edit .env: set GATEWAY_URL=http://localhost:3000, APPROVER_TOKEN (same value
+#            as in gateway .env), SESSION_PASSWORD (openssl rand -base64 32).
+
+npm ci
+npm run dev       # listens on http://localhost:3001
+```
+
+Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOKEN`.
+
+**Seed a pending run for smoke testing**
+
+```bash
+# Replace <AGENT_TOKEN> with the value from your gateway .env.
+# The tool name must match an entry in packages/gateway/config/tools.json.
+curl -s -X POST http://localhost:3000/actions \
+  -H "Authorization: Bearer <AGENT_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"tool_name":"github_create_issue","payload":{"repo":"demo-org/demo-repo","title":"smoke test"}}' \
+  | jq .
+```
+
+The run will appear in the pending queue in the UI within 5 seconds (SWR poll interval).
 
 ## Tool catalog and resource allowlists
 
