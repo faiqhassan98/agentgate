@@ -156,3 +156,9 @@ into Postgres.
 |---|---|---|
 | `POST /actions` throughput | Audit chain serialised globally during the flush critical section | `SELECT FOR UPDATE` on `audit_chain_head` guarantees a gap-free, tamper-evident `seq_no` across all actors. With sharding as a future `hash_version 2`, each shard would get its own lock row, trading global ordering for horizontal scale. |
 | Database names | Dev: `agentgate`, integration tests: `agentgate_test` | Integration tests `DROP` and recreate the `public` schema; they must never point at the dev database. Set `DATABASE_URL` / `DATABASE_ADMIN_URL` accordingly. |
+
+## License
+
+Copyright © 2026 faiqhassan98. All rights reserved.
+
+This repository is shared for portfolio and evaluation purposes. Viewing the source is permitted; no reuse, modification, or redistribution of any part of this code is allowed without explicit written permission from the author.

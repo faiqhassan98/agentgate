@@ -114,6 +114,8 @@ export function transition(run: RunSnapshot, ev: Event): TransitionResult {
         if (ev.payloadHash !== run.payloadHash) return to('failed', 'failed', {}, ReasonCode.PAYLOAD_HASH_MISMATCH);
         return to('executing', 'executing');
       }
+      // Executor can fail a run before execution starts (e.g., ciphertext integrity check failed).
+      if (ev.type === 'execution_failed') return to('failed', 'failed', {}, ReasonCode.EXECUTION_FAILED);
       break;
 
     case 'executing':

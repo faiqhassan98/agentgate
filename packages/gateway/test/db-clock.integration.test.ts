@@ -96,6 +96,10 @@ const svcConfig: GatewayConfig = {
   hsts: false,
   redactionHmacKey: 'dbc-redaction-key-that-is-32ch!!',
   identityMode: 'env',
+  executorPollMs: 2000,
+  executorBatchSize: 5,
+  circuitBreakerResetSecs: 300,
+  executorEnabled: false,
 };
 
 const svcPolicy = createPolicyEngine(svcConfig, svcCatalog);

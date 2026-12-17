@@ -5,6 +5,8 @@ import { loadConfig } from './config';
 import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
 import { createSweeper } from './sweeper';
+import { createExecutor, type Executor } from './executor';
+import { createGitHubConnector } from './connectors/github';
 import { warnIfTrustProxy } from './warnIfTrustProxy';
 import { DbTokenIdentityProvider } from './auth/dbIdentity';
 import type { IdentityProvider } from './auth/identity';
@@ -72,6 +74,15 @@ export async function main(): Promise<void> {
   const sweeper = createSweeper(pool, config);
   sweeper.start();
 
+  let executor: Executor | undefined;
+  if (config.executorEnabled) {
+    executor = createExecutor(
+      pool, config, catalog.catalog,
+      createGitHubConnector(config.githubToken ?? ''),
+    );
+    executor.start();
+  }
+
   // In db mode, create the DB-backed identity provider and warn on zero approvers.
   let idp: IdentityProvider | undefined;
   if (config.identityMode === 'db') {
@@ -111,6 +122,7 @@ export async function main(): Promise<void> {
     server.close(async () => {
       try { app.stop(); } catch { /* ignore */ }
       try { await sweeper.stop(); } catch { /* ignore */ }
+      try { await executor?.stop(); } catch { /* ignore */ }
       try { await pool.end(); } catch { /* ignore */ }
       process.exit(0);
     });

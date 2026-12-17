@@ -33,6 +33,7 @@ const KEY_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const FILE_SUPPORTED_VARS = new Set([
   'AGENT_TOKEN', 'APPROVER_TOKEN', 'AUDIT_HMAC_KEYS', 'PAYLOAD_KEYS',
   'REDACTION_HMAC_KEY', 'TOKEN_HMAC_PEPPER', 'DATABASE_URL', 'DATABASE_URL_VERIFIER',
+  'GITHUB_TOKEN',
 ]);
 
 /**
@@ -124,6 +125,16 @@ export interface GatewayConfig {
    * Rotation procedure: re-create all identities with manage-identity; old tokens are invalidated.
    */
   tokenHmacPepper?: string;
+  /** GitHub personal access token (GITHUB_TOKEN / GITHUB_TOKEN_FILE). */
+  githubToken?: string;
+  /** Executor poll interval in ms (EXECUTOR_POLL_MS, default 2000, min 500). */
+  executorPollMs: number;
+  /** Executor batch size per poll cycle (EXECUTOR_BATCH_SIZE, default 5, min 1). */
+  executorBatchSize: number;
+  /** Circuit breaker auto-reset cooldown in seconds (CIRCUIT_BREAKER_RESET_SECONDS, default 300). */
+  circuitBreakerResetSecs: number;
+  /** Whether the executor is enabled (EXECUTOR_ENABLED, default true). */
+  executorEnabled: boolean;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -417,6 +428,36 @@ export function loadConfig(): GatewayConfig {
     tokenHmacPepper = raw;
   }
 
+  const githubToken = resolveSecret('GITHUB_TOKEN');
+
+  const executorPollRaw = get('EXECUTOR_POLL_MS');
+  const executorPollMs = executorPollRaw ? Number(executorPollRaw) : 2000;
+  if (!Number.isInteger(executorPollMs) || executorPollMs < 500) {
+    throw new Error('EXECUTOR_POLL_MS must be an integer >= 500');
+  }
+
+  const executorBatchRaw = get('EXECUTOR_BATCH_SIZE');
+  const executorBatchSize = executorBatchRaw ? Number(executorBatchRaw) : 5;
+  if (!Number.isInteger(executorBatchSize) || executorBatchSize < 1) {
+    throw new Error('EXECUTOR_BATCH_SIZE must be a positive integer');
+  }
+
+  const cbResetRaw = get('CIRCUIT_BREAKER_RESET_SECONDS');
+  const circuitBreakerResetSecs = cbResetRaw ? Number(cbResetRaw) : 300;
+  if (!Number.isInteger(circuitBreakerResetSecs) || circuitBreakerResetSecs < 1) {
+    throw new Error('CIRCUIT_BREAKER_RESET_SECONDS must be a positive integer');
+  }
+
+  const executorEnabled = get('EXECUTOR_ENABLED').toLowerCase() !== 'false';
+
+  // Boot guard: executor enabled with no token in production → refuse to boot.
+  if (executorEnabled && !githubToken && process.env['NODE_ENV'] === 'production') {
+    throw new Error(
+      'GITHUB_TOKEN or GITHUB_TOKEN_FILE is required when EXECUTOR_ENABLED=true. ' +
+      'Set EXECUTOR_ENABLED=false to disable the executor.',
+    );
+  }
+
   checkProductionGuards({
     agentToken: rawAgentToken,
     approverToken: rawApproverToken,
@@ -436,6 +477,7 @@ export function loadConfig(): GatewayConfig {
     sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,
+    githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, executorEnabled,
   };
 }
 

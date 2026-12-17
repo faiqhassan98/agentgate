@@ -1,0 +1,276 @@
+import type { Pool, PoolClient } from 'pg';
+import type { GatewayConfig } from '@gateway/config';
+import type { ToolCatalog } from '@gateway/tools/registry';
+import type { GitHubConnector } from '@gateway/connectors/types';
+import { connectFromPool } from '@gateway/db/pool';
+import { makeAad, decryptPayload, rehashStoredPayload } from '@gateway/crypto/payload';
+import { resourceAllowlistRule } from '@gateway/policy/rules/resourceAllowlist';
+import { applyEventTx } from '@gateway/state-machine/repository';
+import { redactPayload } from '@gateway/audit/redact';
+import { recordConnectorFailure } from '@gateway/connectors/circuitBreakerWriter';
+import { ReasonCode } from '@gateway/errors/codes';
+
+export interface ExecutorConfig {
+  payloadKeys: GatewayConfig['payloadKeys'];
+  auditHmacKeys: GatewayConfig['auditHmacKeys'];
+  redactionHmacKey: string;
+  retentionDays: number;
+  circuitBreakerResetSecs: number;
+}
+
+interface ClaimedRun {
+  id: string;
+  toolName: string;
+  currentState: 'approved' | 'executing';
+  payloadEncrypted: Buffer;
+  payloadKeyId: string;
+  payloadHash: string;
+  actorId: string;
+  idempotencyKey: string;
+  catalogVersion: string | null;
+}
+
+const BREAKER_ALLOW = `
+  (cb.tool_name IS NULL OR cb.tripped = false
+   OR (cb.reset_at IS NOT NULL AND cb.reset_at <= clock_timestamp()))
+`;
+
+/** Finds and locks one run (approved-state or unclaimed executing-state). */
+async function findOne(
+  client: PoolClient,
+  state: 'approved' | 'executing',
+  extraWhere: string,
+  failedIds: string[],
+): Promise<ClaimedRun | null> {
+  const { rows } = await client.query<{
+    id: string; tool_name: string; current_state: string;
+    payload_encrypted: Buffer; payload_key_id: string;
+    payload_hash: string; actor_id: string;
+    idempotency_key: string; catalog_version: string | null;
+  }>(
+    `SELECT ar.id, ar.tool_name, ar.current_state,
+            ar.payload_encrypted, ar.payload_key_id,
+            ar.payload_hash, ar.actor_id,
+            ar.idempotency_key, ar.catalog_version
+     FROM action_runs ar
+     LEFT JOIN circuit_breaker cb ON cb.tool_name = ar.tool_name
+     WHERE ar.current_state = $1
+       ${extraWhere}
+       AND ${BREAKER_ALLOW}
+       AND NOT (ar.id = ANY($2::uuid[]))
+     FOR UPDATE OF ar SKIP LOCKED
+     LIMIT 1`,
+    [state, failedIds],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    toolName: row.tool_name,
+    currentState: state,
+    payloadEncrypted: row.payload_encrypted,
+    payloadKeyId: row.payload_key_id,
+    payloadHash: row.payload_hash,
+    actorId: row.actor_id,
+    idempotencyKey: row.idempotency_key,
+    catalogVersion: row.catalog_version,
+  };
+}
+
+async function isBreakerTripped(pool: Pool, toolName: string): Promise<boolean> {
+  const { rows } = await pool.query<{ tripped: boolean }>(
+    `SELECT tripped FROM circuit_breaker
+     WHERE tool_name = $1 AND tripped = true
+       AND (reset_at IS NULL OR reset_at > clock_timestamp())`,
+    [toolName],
+  );
+  return rows[0]?.tripped === true;
+}
+
+async function failRun(
+  pool: Pool,
+  runId: string,
+  config: ExecutorConfig,
+  error: string,
+  reasonOverride: ReasonCode,
+): Promise<void> {
+  const c = await connectFromPool(pool);
+  try {
+    await c.query('BEGIN');
+    await applyEventTx(
+      c, runId,
+      { type: 'execution_failed', error },
+      config,
+      { source: 'executor', reason: reasonOverride },
+      undefined, undefined,
+      reasonOverride,
+    );
+    await c.query('COMMIT');
+  } catch {
+    try { await c.query('ROLLBACK'); } catch { /* ignore */ }
+  } finally {
+    c.release();
+  }
+}
+
+/**
+ * Claims and runs one action run.
+ * Returns true if a run was found and processed, false if the queue was empty.
+ * Exported for direct use in tests.
+ */
+export async function claimAndRun(
+  pool: Pool,
+  config: ExecutorConfig,
+  catalog: ToolCatalog,
+  connector: GitHubConnector,
+  failedIds: string[] = [],
+): Promise<boolean> {
+  // --- Phase 1: claim ---
+  const client = await connectFromPool(pool);
+  let run: ClaimedRun | null = null;
+  let decryptedPayload: unknown = null;
+
+  try {
+    await client.query('BEGIN');
+
+    // Try approved first, then unclaimed executing.
+    run = await findOne(client, 'approved', '', failedIds)
+       ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds);
+
+    if (!run) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+
+    const aad = makeAad(run.actorId, run.idempotencyKey, run.toolName, run.catalogVersion);
+
+    // Decrypt payload (throws if GCM auth tag fails — ciphertext tampered).
+    let plaintext: string;
+    try {
+      plaintext = decryptPayload(config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad);
+    } catch {
+      await applyEventTx(
+        client, run.id,
+        { type: 'execution_failed', error: 'ciphertext integrity check failed' },
+        config,
+        { source: 'executor', reason: ReasonCode.PAYLOAD_HASH_MISMATCH },
+        undefined, undefined,
+        ReasonCode.PAYLOAD_HASH_MISMATCH,
+      );
+      await client.query('COMMIT');
+      return true;
+    }
+    decryptedPayload = JSON.parse(plaintext);
+
+    // Recompute binding hash to verify payload was not tampered after encryption.
+    const rehashed = rehashStoredPayload(
+      config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad,
+      run.toolName, run.catalogVersion,
+    );
+
+    // For approved runs: start_execution event (state machine verifies payloadHash).
+    if (run.currentState === 'approved') {
+      const startRes = await applyEventTx(
+        client, run.id,
+        { type: 'start_execution', payloadHash: rehashed },
+        config,
+        { source: 'executor' },
+      );
+      if (!startRes.ok) {
+        // Hash mismatch or concurrency conflict — state machine already handled it.
+        await client.query('COMMIT');
+        return true;
+      }
+    } else {
+      // executing (auto-allow path): verify rehash matches stored payloadHash.
+      if (rehashed !== run.payloadHash) {
+        await applyEventTx(
+          client, run.id,
+          { type: 'execution_failed', error: 'payload hash mismatch after rehash' },
+          config,
+          { source: 'executor', reason: ReasonCode.PAYLOAD_HASH_MISMATCH },
+          undefined, undefined,
+          ReasonCode.PAYLOAD_HASH_MISMATCH,
+        );
+        await client.query('COMMIT');
+        return true;
+      }
+    }
+
+    // Re-check resourceAllowlist against current catalog (may have changed since approval).
+    const verdict = resourceAllowlistRule(run.toolName, decryptedPayload, catalog);
+    if (verdict.outcome === 'block') {
+      const blockReason = (verdict.reason as ReasonCode | undefined) ?? ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED;
+      await applyEventTx(
+        client, run.id,
+        { type: 'execution_failed', error: 'resource not allowed at execution time' },
+        config,
+        { source: 'executor', reason: blockReason },
+        undefined, undefined,
+        blockReason,
+      );
+      await client.query('COMMIT');
+      return true;
+    }
+
+    // Set execution_claimed_at atomically with the state transition.
+    await client.query(
+      `UPDATE action_runs SET execution_claimed_at = clock_timestamp() WHERE id = $1`,
+      [run.id],
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    client.release();
+    throw err;
+  }
+  client.release();
+
+  // --- Between phases: re-check breaker (may have tripped after claim committed) ---
+  if (await isBreakerTripped(pool, run.toolName)) {
+    // Don't count this as a new connector error. Fail the run with BLOCKED_CIRCUIT_OPEN.
+    await failRun(pool, run.id, config, 'circuit breaker tripped after claim', ReasonCode.BLOCKED_CIRCUIT_OPEN);
+    return true;
+  }
+
+  // --- Phase 2: call connector ---
+  const result = await connector.call(run.toolName, decryptedPayload);
+
+  // --- Phase 3: record outcome ---
+  const c2 = await connectFromPool(pool);
+  try {
+    await c2.query('BEGIN');
+    if (result.ok) {
+      await applyEventTx(
+        c2, run.id,
+        { type: 'execution_succeeded' },
+        config,
+        { source: 'executor' },
+      );
+      const redacted = redactPayload(result.data, catalog.lookup(run.toolName), config.redactionHmacKey);
+      await c2.query(
+        `UPDATE action_runs SET execution_result = $1 WHERE id = $2`,
+        [JSON.stringify(redacted), run.id],
+      );
+    } else {
+      await applyEventTx(
+        c2, run.id,
+        { type: 'execution_failed', error: result.message },
+        config,
+        { source: 'executor', transient: result.transient },
+        undefined, undefined,
+        ReasonCode.EXECUTION_FAILED,
+      );
+      await recordConnectorFailure(c2, run.toolName, config.circuitBreakerResetSecs);
+    }
+    await c2.query('COMMIT');
+  } catch (err) {
+    try { await c2.query('ROLLBACK'); } catch { /* ignore */ }
+    c2.release();
+    throw err;
+  }
+  c2.release();
+
+  return true;
+}

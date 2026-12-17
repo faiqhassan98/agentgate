@@ -20,6 +20,7 @@ const BASE_ENV: NodeJS.ProcessEnv = {
   PAYLOAD_ACTIVE_KEY_ID: 'k1',
   DATABASE_URL: 'postgres://app:pw@localhost/db?sslmode=require',
   REDACTION_HMAC_KEY: 'prod-redaction-key-that-is-32-chars!',
+  GITHUB_TOKEN: 'ghp-test-token-32chars-minimum-xxxx!!',
   NODE_ENV: 'production',
 };
 

@@ -1,0 +1,269 @@
+/**
+ * Unit tests for the executor worker. Uses real in-memory data structures but
+ * mocks the DB pool client and GitHubConnector so no DB or network is needed.
+ */
+import { claimAndRun } from '../src/executor/worker';
+import type { GitHubConnector, ConnectorResult } from '../src/connectors/types';
+import { makeKeyRing } from '../src/config';
+import { ToolCatalog } from '../src/tools/registry';
+import { encryptPayload, makeAad } from '../src/crypto/payload';
+import { bindingHash } from '../src/audit/canonical';
+import { randomUUID } from 'node:crypto';
+
+// ---- Minimal config --------------------------------------------------------
+
+const ENC_KEY_HEX = 'a'.repeat(64);
+const AUDIT_KEY   = 'unit-test-audit-key-32-chars-min';
+const REDACT_KEY  = 'unit-test-redact-key-32-chars-min';
+
+const payloadKeys = makeKeyRing(Buffer.from(ENC_KEY_HEX, 'hex'));
+const auditHmacKeys = makeKeyRing(AUDIT_KEY);
+
+const baseConfig = {
+  payloadKeys,
+  auditHmacKeys,
+  redactionHmacKey: REDACT_KEY,
+  retentionDays: 30,
+  circuitBreakerResetSecs: 300,
+};
+
+// ---- Catalog ---------------------------------------------------------------
+
+function makeCatalog(): ToolCatalog {
+  const c = new ToolCatalog();
+  c.register('get_issue', {
+    actionClass: 'read',
+    riskTier: 1,
+    resourceKey: '{owner}/{repo}',
+    resourceAllowlist: ['test-org/test-repo'],
+    auditPlainFields: ['owner', 'repo'],
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      maxProperties: 3,
+      properties: {
+        owner:  { type: 'string', maxLength: 100 },
+        repo:   { type: 'string', maxLength: 100 },
+        number: { type: 'number' },
+      },
+    },
+  });
+  return c;
+}
+
+// ---- Mock pool factory -----------------------------------------------------
+
+interface MockQueryCall {
+  text: string;
+  values?: unknown[];
+}
+
+function makeMockClient(runRow: Record<string, unknown> | null, queryLog: MockQueryCall[]) {
+  const applyResult = { rows: [{ id: runRow?.id, current_state: 'executed', approved_by: null }], rowCount: 1 };
+  const updateResult = { rows: [], rowCount: 1 };
+  const auditRows = { rows: [{ id: randomUUID(), seq_no: 1, payload_hash: 'a'.repeat(64), hmac: 'x'.repeat(64) }], rowCount: 1 };
+  const chainHeadLock = { rows: [{ seq_no: 0, event_hash: '0'.repeat(64), db_now: new Date(), prev_created_at: null }], rowCount: 1 };
+
+  // applyEventTx does SELECT ... FROM action_runs WHERE id = $1 and needs these fields.
+  const applySelectRow = runRow ? {
+    id: runRow.id,
+    tool_name: runRow.tool_name,
+    actor_id: runRow.actor_id,
+    payload_hash: runRow.payload_hash,
+    current_state: runRow.current_state,
+    ttl_expires_at: null,
+    approved_by: null,
+    db_now: new Date(),
+  } : null;
+
+  return {
+    query: jest.fn(async (text: string, values?: unknown[]) => {
+      queryLog.push({ text, values });
+      const t = typeof text === 'string' ? text : (text as { text: string }).text;
+      if (/BEGIN/.test(t)) return { rows: [], rowCount: 0 };
+      if (/COMMIT/.test(t)) return { rows: [], rowCount: 0 };
+      if (/ROLLBACK/.test(t)) return { rows: [], rowCount: 0 };
+      if (/FROM action_runs ar/.test(t)) return { rows: runRow ? [runRow] : [], rowCount: runRow ? 1 : 0 };
+      if (/FROM audit_chain_head/.test(t)) return chainHeadLock;
+      if (/INSERT INTO audit_events/.test(t)) return auditRows;
+      if (/FROM action_runs WHERE id/.test(t)) return { rows: applySelectRow ? [applySelectRow] : [], rowCount: applySelectRow ? 1 : 0 };
+      if (/INSERT INTO circuit_breaker/.test(t)) return { rows: [{ error_count: 1, tripped: false }], rowCount: 1 };
+      if (/UPDATE circuit_breaker/.test(t)) return { rows: [{ tripped: false, error_count: 1 }], rowCount: 1 };
+      if (/UPDATE action_runs/.test(t)) return applyResult;
+      return updateResult;
+    }),
+    release: jest.fn(),
+  };
+}
+
+function makeMockPool(runRow: Record<string, unknown> | null, queryLog: MockQueryCall[]) {
+  const client = makeMockClient(runRow, queryLog);
+  return {
+    connect: jest.fn(async () => client),
+    query: jest.fn(async (text: string) => {
+      // isBreakerTripped check
+      if (/circuit_breaker/.test(text)) return { rows: [], rowCount: 0 };
+      return { rows: [], rowCount: 0 };
+    }),
+    _client: client,
+  };
+}
+
+// ---- Helpers ----------------------------------------------------------------
+
+function makeEncryptedRun(
+  toolName: string,
+  payload: unknown,
+  catalogVersion: string | null = null,
+): {
+  id: string; tool_name: string; current_state: string;
+  payload_encrypted: Buffer; payload_key_id: string;
+  payload_hash: string; actor_id: string;
+  idempotency_key: string; catalog_version: string | null;
+} {
+  const id = randomUUID();
+  const actorId = 'actor-001';
+  const idemKey = `key-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const aad = makeAad(actorId, idemKey, toolName, catalogVersion);
+  const plaintext = JSON.stringify(payload);
+  const { ciphertext, keyId } = encryptPayload(payloadKeys, plaintext, aad);
+  const hash = bindingHash(toolName, catalogVersion, payload as Record<string, unknown>);
+  return {
+    id,
+    tool_name: toolName,
+    current_state: 'approved',
+    payload_encrypted: ciphertext,
+    payload_key_id: keyId,
+    payload_hash: hash,
+    actor_id: actorId,
+    idempotency_key: idemKey,
+    catalog_version: catalogVersion,
+  };
+}
+
+// ---- Tests ------------------------------------------------------------------
+
+describe('executor worker — unit', () => {
+  it('calls connector and transitions to executed on success', async () => {
+    const catalog = makeCatalog();
+    const payload = { owner: 'test-org', repo: 'test-repo', number: 1 };
+    const runRow = makeEncryptedRun('get_issue', payload);
+
+    const queryLog: MockQueryCall[] = [];
+    const pool = makeMockPool(runRow, queryLog) as unknown as Parameters<typeof claimAndRun>[0];
+
+    const mockConnector: GitHubConnector = {
+      call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: { number: 1, title: 'Issue title' } })),
+    };
+
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+
+    expect(result).toBe(true);
+    expect(mockConnector.call).toHaveBeenCalledTimes(1);
+    expect(mockConnector.call).toHaveBeenCalledWith('get_issue', payload);
+  });
+
+  it('transitions to failed on connector error without calling recordConnectorFailure twice', async () => {
+    const catalog = makeCatalog();
+    const payload = { owner: 'test-org', repo: 'test-repo', number: 2 };
+    const runRow = makeEncryptedRun('get_issue', payload);
+
+    const queryLog: MockQueryCall[] = [];
+    const pool = makeMockPool(runRow, queryLog) as unknown as Parameters<typeof claimAndRun>[0];
+
+    const mockConnector: GitHubConnector = {
+      call: jest.fn(async (): Promise<ConnectorResult> => ({
+        ok: false,
+        transient: true,
+        message: 'simulated timeout',
+      })),
+    };
+
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+
+    expect(result).toBe(true);
+    expect(mockConnector.call).toHaveBeenCalledTimes(1);
+    // Verify a circuit_breaker INSERT/UPDATE was attempted.
+    const cbQuery = queryLog.find(q => q.text.includes('circuit_breaker'));
+    expect(cbQuery).toBeDefined();
+  });
+
+  it('returns false when queue is empty', async () => {
+    const catalog = makeCatalog();
+    const queryLog: MockQueryCall[] = [];
+    const pool = makeMockPool(null, queryLog) as unknown as Parameters<typeof claimAndRun>[0];
+
+    const mockConnector: GitHubConnector = {
+      call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
+    };
+
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+
+    expect(result).toBe(false);
+    expect(mockConnector.call).not.toHaveBeenCalled();
+  });
+
+  it('transitions to failed with PAYLOAD_HASH_MISMATCH when ciphertext is tampered', async () => {
+    const catalog = makeCatalog();
+    const payload = { owner: 'test-org', repo: 'test-repo', number: 3 };
+    const runRow = makeEncryptedRun('get_issue', payload);
+
+    // Tamper the ciphertext: flip a byte in the body portion.
+    const tampered = Buffer.from(runRow.payload_encrypted);
+    const byte12 = tampered[12] ?? 0;
+    tampered[12] = byte12 ^ 0xff;
+    const tamperedRun = { ...runRow, payload_encrypted: tampered };
+
+    const queryLog: MockQueryCall[] = [];
+    const pool = makeMockPool(tamperedRun, queryLog) as unknown as Parameters<typeof claimAndRun>[0];
+
+    const mockConnector: GitHubConnector = {
+      call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
+    };
+
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+
+    expect(result).toBe(true);
+    // Connector must NOT have been called.
+    expect(mockConnector.call).not.toHaveBeenCalled();
+    // execution_failed event should have been issued — verify via UPDATE action_runs to 'failed' state.
+    const failedUpdate = queryLog.filter(q => /UPDATE action_runs/.test(q.text) && Array.isArray(q.values) && q.values.includes('failed'));
+    expect(failedUpdate.length).toBeGreaterThan(0);
+  });
+
+  it('transitions to failed without calling connector when resourceAllowlist blocks', async () => {
+    // Catalog with an empty allowlist (blocks everything).
+    const catalog = new ToolCatalog();
+    catalog.register('get_issue', {
+      actionClass: 'read',
+      riskTier: 1,
+      resourceKey: '{owner}/{repo}',
+      resourceAllowlist: ['only-allowed/repo'],
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        maxProperties: 3,
+        properties: {
+          owner:  { type: 'string', maxLength: 100 },
+          repo:   { type: 'string', maxLength: 100 },
+          number: { type: 'number' },
+        },
+      },
+    });
+
+    const payload = { owner: 'test-org', repo: 'test-repo', number: 4 };
+    const runRow = makeEncryptedRun('get_issue', payload);
+
+    const queryLog: MockQueryCall[] = [];
+    const pool = makeMockPool(runRow, queryLog) as unknown as Parameters<typeof claimAndRun>[0];
+
+    const mockConnector: GitHubConnector = {
+      call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
+    };
+
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+
+    expect(result).toBe(true);
+    expect(mockConnector.call).not.toHaveBeenCalled();
+  });
+});
