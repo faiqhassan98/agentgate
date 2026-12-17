@@ -178,6 +178,8 @@ describe('GET /runs — results', () => {
     expect(run!['risk_tier']).toBe(1);
     expect(run!['actor_id']).toBe(AGENT_ID);
     expect(run!['created_at']).toBeDefined();
+    expect(typeof run!['correlation_id']).toBe('string');
+    expect((run!['correlation_id'] as string).length).toBeGreaterThan(0);
   });
 
   it('filters by state — approved runs not returned for state=pending_approval', async () => {

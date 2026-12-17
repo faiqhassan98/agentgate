@@ -4,6 +4,7 @@ import { useTTL } from '@/lib/useTTL';
 
 interface Run {
   id: string;
+  correlation_id: string;
   tool_name: string;
   actor_id: string;
   current_state: string;

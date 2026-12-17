@@ -7,6 +7,7 @@ import { RawPayloadToggle } from '@/components/detail/RawPayloadToggle';
 
 interface Run {
   id: string;
+  correlation_id: string;
   tool_name: string;
   actor_id: string;
   risk_tier: 1 | 2 | 3;
@@ -54,15 +55,21 @@ export function ActionDetailPanel({ run, onClose }: Props) {
   useEffect(() => {
     setLoading(true);
     Promise.all([
-      fetch(`/api/approval/${encodeURIComponent(run.id)}/detail`).then(r => r.json()),
-      fetch('/api/catalog').then(r => r.json()),
+      fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/detail`).then(async r => {
+        if (!r.ok) throw new Error(`Detail fetch failed: ${r.status}`);
+        return r.json() as Promise<DetailResponse>;
+      }),
+      fetch('/api/catalog').then(async r => {
+        if (!r.ok) throw new Error(`Catalog fetch failed: ${r.status}`);
+        return r.json() as Promise<CatalogResponse>;
+      }),
     ]).then(([d, c]) => {
-      setDetail(d as DetailResponse);
-      setCatalog(c as CatalogResponse);
-    }).catch(() => {
-      setActionError('Failed to load detail.');
+      setDetail(d);
+      setCatalog(c);
+    }).catch((err: unknown) => {
+      setActionError(err instanceof Error ? err.message : 'Failed to load detail.');
     }).finally(() => setLoading(false));
-  }, [run.id]);
+  }, [run.correlation_id]);
 
   const schema = catalog?.tools.find(t => t.name === run.tool_name)?.schema ?? {};
 
@@ -70,7 +77,7 @@ export function ActionDetailPanel({ run, onClose }: Props) {
     setActionError(null);
     setActionLoading(true);
     try {
-      const res = await fetch(`/api/approval/${encodeURIComponent(run.id)}/approve`, {
+      const res = await fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ binding_hash: bindingHash }),
@@ -90,7 +97,7 @@ export function ActionDetailPanel({ run, onClose }: Props) {
     setActionError(null);
     setActionLoading(true);
     try {
-      const res = await fetch(`/api/approval/${encodeURIComponent(run.id)}/reject`, {
+      const res = await fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason }),

@@ -76,7 +76,7 @@ export function runsRouter(pool: Pool): express.Router {
       }
 
       type RunRow = {
-        id: string; tool_name: string; actor_id: string;
+        id: string; correlation_id: string; tool_name: string; actor_id: string;
         current_state: string; risk_tier: number;
         ttl_expires_at: Date | null; created_at: Date;
         created_at_pg: string; // raw PG text with µs precision, used for the cursor
@@ -85,7 +85,7 @@ export function runsRouter(pool: Pool): express.Router {
       let rows: RunRow[];
       if (cursor === null) {
         ({ rows } = await pool.query<RunRow>(
-          `SELECT id, tool_name, actor_id, current_state, risk_tier, ttl_expires_at,
+          `SELECT id, correlation_id, tool_name, actor_id, current_state, risk_tier, ttl_expires_at,
                   created_at, created_at::text AS created_at_pg
            FROM action_runs
            WHERE current_state = $1
@@ -95,7 +95,7 @@ export function runsRouter(pool: Pool): express.Router {
         ));
       } else {
         ({ rows } = await pool.query<RunRow>(
-          `SELECT id, tool_name, actor_id, current_state, risk_tier, ttl_expires_at,
+          `SELECT id, correlation_id, tool_name, actor_id, current_state, risk_tier, ttl_expires_at,
                   created_at, created_at::text AS created_at_pg
            FROM action_runs
            WHERE current_state = $1
@@ -114,13 +114,14 @@ export function runsRouter(pool: Pool): express.Router {
 
       res.status(200).json({
         runs: page.map(r => ({
-          id:            r.id,
-          tool_name:     r.tool_name,
-          actor_id:      r.actor_id,
-          current_state: r.current_state,
-          risk_tier:     r.risk_tier,
+          id:             r.id,
+          correlation_id: r.correlation_id,
+          tool_name:      r.tool_name,
+          actor_id:       r.actor_id,
+          current_state:  r.current_state,
+          risk_tier:      r.risk_tier,
           ttl_expires_at: r.ttl_expires_at,
-          created_at:    r.created_at,
+          created_at:     r.created_at,
         })),
         next_cursor: nextCursor,
       });
