@@ -87,6 +87,16 @@ curl -s -X POST http://localhost:3000/actions \
 
 The run will appear in the pending queue in the UI within 5 seconds (SWR poll interval).
 
+**Optional: set up the `verifier_dev` login for `verify-chain` CLI testing**
+
+Only needed if you want to run the `verify-chain` or `export-head` CLIs locally using the read-only verifier role. Run this *after* `npm run migrate`:
+
+```bash
+psql postgres://postgres:postgres@localhost:5432/agentgate -f scripts/init-dev.sql
+```
+
+This creates a `verifier_dev` login (password: `verifier_dev_password`) that is a member of the `agentgate_verifier` role created by migration 016. It is dev-only and must not be used in production.
+
 ## Tool catalog and resource allowlists
 
 The gateway loads a JSON tool catalog (`packages/gateway/config/tools.json` or `$CATALOG_PATH`).
