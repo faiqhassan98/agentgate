@@ -1,0 +1,337 @@
+import { Pool } from 'pg';
+import { join } from 'node:path';
+import request from 'supertest';
+import { randomUUID } from 'node:crypto';
+import { resetAndMigrate } from './helpers/migrate';
+import { createApp } from '../src/app';
+import { loadConfig, GatewayConfig } from '../src/config';
+import { loadCatalog } from '../src/tools/catalog';
+import { ToolCatalog } from '../src/tools/registry';
+import { appendAuditEvent } from '../src/audit/writer';
+import { connectFromPool } from '../src/db/pool';
+
+const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
+const DB_URL           = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+
+const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
+const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';
+const AGENT_ID       = 'agent-audit-001';
+const APPROVER_ID    = 'approver-audit-001';
+const ENC_KEY_HEX    = 'c'.repeat(64);
+const AUDIT_KEY      = 'audit-audit-key-that-is-32chars!';
+
+let pool: Pool;
+let config: GatewayConfig;
+let catalog: ToolCatalog;
+
+function agentHeaders()    { return { Authorization: `Bearer ${AGENT_TOKEN}` }; }
+function approverHeaders() { return { Authorization: `Bearer ${APPROVER_TOKEN}` }; }
+
+function makeApp() { return createApp(config, pool, catalog); }
+
+/** Appends one audit event using the real writer (maintains a valid chain). */
+async function seedAuditEvent(opts: {
+  eventType: string;
+  actorId?: string;
+  toolName?: string;
+  actionRunId?: string;
+}): Promise<number> {
+  const client = await connectFromPool(pool);
+  try {
+    await client.query('BEGIN');
+    const ev = await appendAuditEvent(client, {
+      actionRunId: opts.actionRunId ?? randomUUID(),
+      eventType:   opts.eventType,
+      actorId:     opts.actorId  ?? AGENT_ID,
+      toolName:    opts.toolName ?? 'test_write',
+      payloadHash: '0'.repeat(64),
+    }, config.auditHmacKeys);
+    await client.query('COMMIT');
+    return ev.seqNo;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+beforeAll(async () => {
+  process.env['DATABASE_URL']             = DB_URL;
+  process.env['AGENT_ID']                 = AGENT_ID;
+  process.env['AGENT_TOKEN']              = AGENT_TOKEN;
+  process.env['APPROVER_ID']              = APPROVER_ID;
+  process.env['APPROVER_TOKEN']           = APPROVER_TOKEN;
+  process.env['AUDIT_HMAC_KEYS']          = `k1:${AUDIT_KEY}`;
+  process.env['AUDIT_HMAC_ACTIVE_KEY_ID'] = 'k1';
+  process.env['PAYLOAD_KEYS']             = `k1:${ENC_KEY_HEX}`;
+  process.env['PAYLOAD_ACTIVE_KEY_ID']    = 'k1';
+  process.env['REDACTION_HMAC_KEY']       = 'audit-redact-key-that-is-32char!';
+
+  config  = loadConfig();
+  pool    = new Pool({ connectionString: DB_URL });
+  await resetAndMigrate(pool);
+  catalog = loadCatalog(FIXTURES_CATALOG).catalog;
+});
+
+afterAll(async () => { await pool.end(); });
+
+// ---------------------------------------------------------------------------
+// GET /audit — auth
+// ---------------------------------------------------------------------------
+
+describe('GET /audit — auth', () => {
+  it('returns 401 with no token', async () => {
+    const res = await request(makeApp()).get('/audit');
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 403 for agent token', async () => {
+    const res = await request(makeApp()).get('/audit').set(agentHeaders());
+    expect(res.status).toBe(403);
+  });
+
+  it('returns 200 for approver token on empty log', async () => {
+    const res = await request(makeApp()).get('/audit').set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body.events).toEqual([]);
+    expect(res.body.next_cursor).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /audit — input validation
+// ---------------------------------------------------------------------------
+
+describe('GET /audit — input validation', () => {
+  it('returns 400 for unknown event_type', async () => {
+    const res = await request(makeApp()).get('/audit?event_type=not_an_event').set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('event_type');
+  });
+
+  it('returns 400 for limit=0', async () => {
+    const res = await request(makeApp()).get('/audit?limit=0').set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('limit');
+  });
+
+  it('returns 400 for limit=201', async () => {
+    const res = await request(makeApp()).get('/audit?limit=201').set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('limit');
+  });
+
+  it('returns 400 for a garbage cursor string', async () => {
+    const res = await request(makeApp()).get('/audit?cursor=!!!bad!!!').set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('cursor');
+  });
+
+  it('returns 400 for a cursor missing seq_no', async () => {
+    const bad = Buffer.from(JSON.stringify({ not_seq_no: 1 })).toString('base64url');
+    const res = await request(makeApp()).get(`/audit?cursor=${bad}`).set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('cursor');
+  });
+
+  it('returns 400 for a cursor with negative seq_no', async () => {
+    const bad = Buffer.from(JSON.stringify({ seq_no: -1 })).toString('base64url');
+    const res = await request(makeApp()).get(`/audit?cursor=${bad}`).set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('cursor');
+  });
+
+  it('returns 400 for a cursor with float seq_no', async () => {
+    const bad = Buffer.from(JSON.stringify({ seq_no: 1.5 })).toString('base64url');
+    const res = await request(makeApp()).get(`/audit?cursor=${bad}`).set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('cursor');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /audit — results and filtering
+// ---------------------------------------------------------------------------
+
+describe('GET /audit — results', () => {
+  it('returns seeded events with correct fields', async () => {
+    const seqNo = await seedAuditEvent({ eventType: 'proposed', actorId: AGENT_ID, toolName: 'test_read' });
+    const res = await request(makeApp()).get('/audit').set(approverHeaders());
+    expect(res.status).toBe(200);
+
+    const ev = (res.body.events as Array<Record<string, unknown>>).find(
+      e => (e['seq_no'] as number) === seqNo,
+    );
+    expect(ev).toBeDefined();
+    expect(ev!['event_type']).toBe('proposed');
+    expect(ev!['actor_id']).toBe(AGENT_ID);
+    expect(ev!['tool_name']).toBe('test_read');
+    expect(ev!['created_at']).toBeDefined();
+    // Internal chain fields must NOT be present
+    expect('event_hash' in ev!).toBe(false);
+    expect('prev_event_hash' in ev!).toBe(false);
+    expect('hmac_key_id' in ev!).toBe(false);
+    expect('payload_hash' in ev!).toBe(false);
+  });
+
+  it('filters by tool_name', async () => {
+    const seqA = await seedAuditEvent({ eventType: 'proposed', toolName: 'tool_alpha' });
+    const seqB = await seedAuditEvent({ eventType: 'proposed', toolName: 'tool_beta' });
+
+    const res = await request(makeApp()).get('/audit?tool_name=tool_alpha').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const seqs = (res.body.events as Array<{ seq_no: number }>).map(e => e.seq_no);
+    expect(seqs).toContain(seqA);
+    expect(seqs).not.toContain(seqB);
+  });
+
+  it('filters by actor_id', async () => {
+    const seqA = await seedAuditEvent({ eventType: 'proposed', actorId: 'actor-aaa' });
+    const seqB = await seedAuditEvent({ eventType: 'proposed', actorId: 'actor-bbb' });
+
+    const res = await request(makeApp()).get('/audit?actor_id=actor-aaa').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const seqs = (res.body.events as Array<{ seq_no: number }>).map(e => e.seq_no);
+    expect(seqs).toContain(seqA);
+    expect(seqs).not.toContain(seqB);
+  });
+
+  it('filters by event_type', async () => {
+    const seqApproved = await seedAuditEvent({ eventType: 'approved' });
+    const seqRejected = await seedAuditEvent({ eventType: 'rejected' });
+
+    const res = await request(makeApp()).get('/audit?event_type=approved').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const seqs = (res.body.events as Array<{ seq_no: number }>).map(e => e.seq_no);
+    expect(seqs).toContain(seqApproved);
+    expect(seqs).not.toContain(seqRejected);
+  });
+
+  it('returns events in ascending seq_no order', async () => {
+    const seq1 = await seedAuditEvent({ eventType: 'proposed' });
+    const seq2 = await seedAuditEvent({ eventType: 'proposed' });
+
+    const res = await request(makeApp()).get('/audit').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const seqs = (res.body.events as Array<{ seq_no: number }>).map(e => e.seq_no);
+    // The seqs we seeded should appear in ascending order
+    const idx1 = seqs.indexOf(seq1);
+    const idx2 = seqs.indexOf(seq2);
+    expect(idx1).toBeGreaterThanOrEqual(0);
+    expect(idx2).toBeGreaterThanOrEqual(0);
+    expect(idx1).toBeLessThan(idx2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /audit — pagination
+// ---------------------------------------------------------------------------
+
+describe('GET /audit — pagination', () => {
+  it('cursor advances to next page and pages do not overlap', async () => {
+    // Seed 4 events with a distinctive tool_name so we can filter them cleanly.
+    const distinctTool = `page-test-tool-${randomUUID().slice(0, 8)}`;
+    const seqs: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      seqs.push(await seedAuditEvent({ eventType: 'proposed', toolName: distinctTool }));
+    }
+
+    const page1 = await request(makeApp())
+      .get(`/audit?tool_name=${distinctTool}&limit=2`)
+      .set(approverHeaders());
+    expect(page1.status).toBe(200);
+    expect((page1.body.events as unknown[]).length).toBe(2);
+    expect(page1.body.next_cursor).not.toBeNull();
+
+    const page2 = await request(makeApp())
+      .get(`/audit?tool_name=${distinctTool}&limit=2&cursor=${page1.body.next_cursor as string}`)
+      .set(approverHeaders());
+    expect(page2.status).toBe(200);
+    expect((page2.body.events as unknown[]).length).toBe(2);
+
+    const page1Seqs = (page1.body.events as Array<{ seq_no: number }>).map(e => e.seq_no);
+    const page2Seqs = (page2.body.events as Array<{ seq_no: number }>).map(e => e.seq_no);
+    expect(page1Seqs.some(s => page2Seqs.includes(s))).toBe(false);
+    // All 4 seeded seqs appear across the two pages
+    for (const s of seqs) {
+      expect([...page1Seqs, ...page2Seqs]).toContain(s);
+    }
+
+    // Third page should be empty
+    const page3 = await request(makeApp())
+      .get(`/audit?tool_name=${distinctTool}&limit=2&cursor=${page2.body.next_cursor as string}`)
+      .set(approverHeaders());
+    // page2.next_cursor may be null if exactly 4 items spanned 2 full pages
+    if (page2.body.next_cursor !== null) {
+      expect(page3.status).toBe(200);
+      expect((page3.body.events as unknown[]).length).toBe(0);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /audit/chain-status — auth
+// ---------------------------------------------------------------------------
+
+describe('GET /audit/chain-status — auth', () => {
+  it('returns 401 with no token', async () => {
+    const res = await request(makeApp()).get('/audit/chain-status');
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 403 for agent token', async () => {
+    const res = await request(makeApp()).get('/audit/chain-status').set(agentHeaders());
+    expect(res.status).toBe(403);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /audit/chain-status — responses
+// ---------------------------------------------------------------------------
+
+describe('GET /audit/chain-status — responses', () => {
+  it('returns head_matches_events_table=true after seeding an event', async () => {
+    // Seed an event so seq_no > 0
+    await seedAuditEvent({ eventType: 'approved' });
+
+    const res = await request(makeApp()).get('/audit/chain-status').set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body.head_matches_events_table).toBe(true);
+    expect(typeof res.body.head_seq_no).toBe('number');
+    expect(res.body.head_seq_no).toBeGreaterThan(0);
+    expect(res.body.head_event_type).toBeDefined();
+    expect(res.body.checked_at).toBeDefined();
+    expect(res.body.note).toMatch(/verify-chain/);
+    expect(res.headers['cache-control']).toBe('no-store');
+  });
+
+  it('returns head_matches_events_table=false when chain_head is tampered', async () => {
+    // Point audit_chain_head to a seq_no that doesn't exist in audit_events.
+    const { rows } = await pool.query<{ seq_no: string }>(
+      'SELECT seq_no FROM audit_chain_head WHERE id = 1',
+    );
+    const fakeSeq = Number(rows[0]!.seq_no) + 9999;
+    await pool.query(
+      'UPDATE audit_chain_head SET seq_no = $1 WHERE id = 1',
+      [fakeSeq],
+    );
+
+    const res = await request(makeApp()).get('/audit/chain-status').set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body.head_matches_events_table).toBe(false);
+    expect(res.body.head_seq_no).toBe(fakeSeq);
+
+    // Restore a valid chain_head so subsequent tests are not broken.
+    // Re-read the actual last event's seq_no and event_hash.
+    const { rows: lastRows } = await pool.query<{ seq_no: string; event_hash: string }>(
+      'SELECT seq_no, event_hash FROM audit_events ORDER BY seq_no DESC LIMIT 1',
+    );
+    if (lastRows[0]) {
+      await pool.query(
+        'UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1',
+        [lastRows[0].seq_no, lastRows[0].event_hash],
+      );
+    }
+  });
+});

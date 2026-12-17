@@ -249,6 +249,11 @@ export class ToolCatalog {
     this.entries.clear();
   }
 
+  /** Returns all registered tools with their public definition. */
+  listAll(): Array<{ name: string; def: ToolDef }> {
+    return [...this.entries.entries()].map(([name, { def }]) => ({ name, def }));
+  }
+
   /**
    * Logs a structured warning for every registered tool that declares
    * resourceField or resourceKey but has a missing or empty resourceAllowlist.

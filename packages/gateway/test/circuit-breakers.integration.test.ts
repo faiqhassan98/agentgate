@@ -1,0 +1,127 @@
+import { Pool } from 'pg';
+import { join } from 'node:path';
+import request from 'supertest';
+import { resetAndMigrate } from './helpers/migrate';
+import { createApp } from '../src/app';
+import { loadConfig, GatewayConfig } from '../src/config';
+import { loadCatalog } from '../src/tools/catalog';
+import { ToolCatalog } from '../src/tools/registry';
+
+const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
+const DB_URL           = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+
+const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
+const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';
+const AGENT_ID       = 'agent-cb-001';
+const APPROVER_ID    = 'approver-cb-001';
+const ENC_KEY_HEX    = 'd'.repeat(64);
+const AUDIT_KEY      = 'cb-audit-key-that-is-32-chars!!!';
+
+let pool: Pool;
+let config: GatewayConfig;
+let catalog: ToolCatalog;
+
+function agentHeaders()    { return { Authorization: `Bearer ${AGENT_TOKEN}` }; }
+function approverHeaders() { return { Authorization: `Bearer ${APPROVER_TOKEN}` }; }
+
+function makeApp() { return createApp(config, pool, catalog); }
+
+beforeAll(async () => {
+  process.env['DATABASE_URL']             = DB_URL;
+  process.env['AGENT_ID']                 = AGENT_ID;
+  process.env['AGENT_TOKEN']              = AGENT_TOKEN;
+  process.env['APPROVER_ID']              = APPROVER_ID;
+  process.env['APPROVER_TOKEN']           = APPROVER_TOKEN;
+  process.env['AUDIT_HMAC_KEYS']          = `k1:${AUDIT_KEY}`;
+  process.env['AUDIT_HMAC_ACTIVE_KEY_ID'] = 'k1';
+  process.env['PAYLOAD_KEYS']             = `k1:${ENC_KEY_HEX}`;
+  process.env['PAYLOAD_ACTIVE_KEY_ID']    = 'k1';
+  process.env['REDACTION_HMAC_KEY']       = 'cb-redaction-key-that-is-32-chars';
+
+  config  = loadConfig();
+  pool    = new Pool({ connectionString: DB_URL });
+  await resetAndMigrate(pool);
+  catalog = loadCatalog(FIXTURES_CATALOG).catalog;
+});
+
+afterAll(async () => { await pool.end(); });
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+describe('GET /circuit-breakers — auth', () => {
+  it('returns 401 with no token', async () => {
+    const res = await request(makeApp()).get('/circuit-breakers');
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 403 for agent token', async () => {
+    const res = await request(makeApp()).get('/circuit-breakers').set(agentHeaders());
+    expect(res.status).toBe(403);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+describe('GET /circuit-breakers — results', () => {
+  it('returns empty array when table has no rows', async () => {
+    const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body.circuit_breakers).toEqual([]);
+  });
+
+  it('returns a non-tripped row correctly', async () => {
+    await pool.query(
+      `INSERT INTO circuit_breaker (tool_name, error_count, tripped)
+       VALUES ('tool_a', 2, false)`,
+    );
+
+    const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
+    expect(res.status).toBe(200);
+
+    const row = (res.body.circuit_breakers as Array<Record<string, unknown>>)
+      .find(r => r['tool_name'] === 'tool_a');
+    expect(row).toBeDefined();
+    expect(row!['error_count']).toBe(2);
+    expect(row!['tripped']).toBe(false);
+    expect(row!['tripped_at']).toBeNull();
+    expect(row!['reset_at']).toBeNull();
+    expect(row!['last_error_at']).toBeNull();
+  });
+
+  it('returns a tripped row with reset_at and tripped_at', async () => {
+    const trippedAt = new Date(Date.now() - 60_000).toISOString();
+    const resetAt   = new Date(Date.now() + 240_000).toISOString();
+
+    await pool.query(
+      `INSERT INTO circuit_breaker (tool_name, error_count, tripped, tripped_at, reset_at)
+       VALUES ('tool_b', 5, true, $1, $2)`,
+      [trippedAt, resetAt],
+    );
+
+    const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
+    expect(res.status).toBe(200);
+
+    const row = (res.body.circuit_breakers as Array<Record<string, unknown>>)
+      .find(r => r['tool_name'] === 'tool_b');
+    expect(row).toBeDefined();
+    expect(row!['tripped']).toBe(true);
+    expect(row!['tripped_at']).not.toBeNull();
+    expect(row!['reset_at']).not.toBeNull();
+  });
+
+  it('returns multiple rows sorted by tool_name', async () => {
+    await pool.query(`DELETE FROM circuit_breaker`);
+    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('zzz', 0, false)`);
+    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('aaa', 0, false)`);
+    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('mmm', 0, false)`);
+
+    const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const names = (res.body.circuit_breakers as Array<{ tool_name: string }>).map(r => r.tool_name);
+    expect(names).toEqual(['aaa', 'mmm', 'zzz']);
+  });
+});

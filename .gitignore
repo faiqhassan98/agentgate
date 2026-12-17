@@ -4,3 +4,6 @@ dist/
 
 .env.*
 !.env.example
+
+# Private roadmap — never commit
+docs/FUTURE_FEATURES.md

@@ -10,6 +10,9 @@ import type { IdentityProvider } from './auth/identity';
 import { isUnavailableError } from './db/pool';
 import { actionsRouter } from './routes/actions';
 import { approvalRouter } from './routes/approval';
+import { runsRouter } from './routes/runs';
+import { auditRouter, circuitBreakersRouter } from './routes/audit';
+import { catalogRouter } from './routes/catalog';
 import { createActionService } from './services/ActionService';
 import { createApprovalService } from './services/ApprovalService';
 import { createPolicyEngine } from './policy/engine';
@@ -116,8 +119,12 @@ export function createApp(
 
   app.use(express.json({ limit: '300kb' }));
 
-  app.use('/actions',  actionsRouter(actionService));
-  app.use('/approval', approvalRouter(approvalService));
+  app.use('/actions',           actionsRouter(actionService));
+  app.use('/approval',          approvalRouter(approvalService));
+  app.use('/runs',              runsRouter(pool));
+  app.use('/audit',             auditRouter(pool));
+  app.use('/circuit-breakers',  circuitBreakersRouter(pool));
+  app.use('/catalog',           catalogRouter(config.catalogVersion, catalog));
 
   // Catch-all: any authenticated request that did not match a router → 404 JSON.
   app.use((_req: Request, res: Response) => {
