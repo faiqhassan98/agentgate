@@ -15,7 +15,7 @@
     "build": "tsc --project tsconfig.build.json && tsc-alias -p tsconfig.build.json",
     "start": "node --env-file-if-exists .env dist/server.js",
     "test": "jest --testPathIgnorePatterns integration",
-    "test:integration": "jest integration --runInBand",
+    "test:integration": "jest integration --runInBand --forceExit",
     "migrate": "node --env-file-if-exists .env scripts/migrate.js",
     "verify-chain": "node dist/cli/verify-chain.js",
     "export-head": "node dist/cli/export-head.js",

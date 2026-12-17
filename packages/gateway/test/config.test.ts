@@ -28,7 +28,7 @@ function setEnv(overrides: NodeJS.ProcessEnv): void {
   // Clear everything relevant, then apply base + overrides
   for (const k of Object.keys(process.env)) {
     if (k in BASE_ENV || k.endsWith('_FILE') || k === 'NODE_ENV' || k === 'ALLOW_INSECURE_DB_TLS' ||
-        k === 'IDENTITY_TABLE_MODE' || k === 'TOKEN_HMAC_PEPPER') {
+        k === 'IDENTITY_TABLE_MODE' || k === 'TOKEN_HMAC_PEPPER' || k === 'EXECUTOR_ENABLED') {
       delete process.env[k];
     }
   }
@@ -147,6 +147,30 @@ describe('loadConfig — production boot guards', () => {
       DATABASE_URL: 'postgres://app:pw@localhost/db',
       ALLOW_INSECURE_DB_TLS: 'true',
     });
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('throws when EXECUTOR_ENABLED=true and no GITHUB_TOKEN in development', () => {
+    setEnv({ NODE_ENV: 'development', GITHUB_TOKEN: undefined });
+    process.env['EXECUTOR_ENABLED'] = 'true';
+    expect(() => loadConfig()).toThrow(/GITHUB_TOKEN.*GITHUB_TOKEN_FILE.*EXECUTOR_ENABLED/);
+  });
+
+  it('throws when EXECUTOR_ENABLED is unset (defaults true) and no GITHUB_TOKEN', () => {
+    setEnv({ GITHUB_TOKEN: undefined });
+    // EXECUTOR_ENABLED not set → defaults to true
+    expect(() => loadConfig()).toThrow(/GITHUB_TOKEN.*GITHUB_TOKEN_FILE.*EXECUTOR_ENABLED/);
+  });
+
+  it('passes when EXECUTOR_ENABLED=false and no GITHUB_TOKEN', () => {
+    setEnv({ GITHUB_TOKEN: undefined });
+    process.env['EXECUTOR_ENABLED'] = 'false';
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('passes in production with GITHUB_TOKEN set and EXECUTOR_ENABLED=true', () => {
+    setEnv({});
+    // BASE_ENV already includes GITHUB_TOKEN; EXECUTOR_ENABLED defaults to true
     expect(() => loadConfig()).not.toThrow();
   });
 });

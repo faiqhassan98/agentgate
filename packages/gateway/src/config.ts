@@ -450,8 +450,9 @@ export function loadConfig(): GatewayConfig {
 
   const executorEnabled = get('EXECUTOR_ENABLED').toLowerCase() !== 'false';
 
-  // Boot guard: executor enabled with no token in production → refuse to boot.
-  if (executorEnabled && !githubToken && process.env['NODE_ENV'] === 'production') {
+  // Boot guard: executor enabled with no token → refuse to boot regardless of NODE_ENV.
+  // A missing token means every approved run would get "Bearer undefined" sent to GitHub (401).
+  if (executorEnabled && !githubToken) {
     throw new Error(
       'GITHUB_TOKEN or GITHUB_TOKEN_FILE is required when EXECUTOR_ENABLED=true. ' +
       'Set EXECUTOR_ENABLED=false to disable the executor.',
