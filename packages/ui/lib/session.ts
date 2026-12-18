@@ -20,8 +20,6 @@ export function checkSessionConfig(): void {
   }
 }
 
-checkSessionConfig();
-
 export const sessionOptions: SessionOptions = {
   password: process.env.SESSION_PASSWORD ?? DEV_FALLBACK_PASSWORD,
   cookieName: 'agentgate_session',

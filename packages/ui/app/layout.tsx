@@ -12,7 +12,7 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: 'AgentGate',
-  description: 'MCP action approval gateway',
+  description: 'Agent action approval gateway',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
