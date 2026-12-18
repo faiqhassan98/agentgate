@@ -89,6 +89,12 @@ curl -s -X POST http://localhost:3000/actions \
 
 The run will appear in the pending queue in the UI within 5 seconds (SWR poll interval).
 
+> **Note:** `create_pull_request` and `close_issue` have an empty `resourceAllowlist` by default (deny-all until explicitly configured). Seeding an action with either of those tools returns `BLOCKED_RESOURCE_NOT_ALLOWED` immediately and the run never reaches `pending_approval` — the queue stays empty. To test the approval flow locally, either use `get_issue` (which has no allowlist — allow-all) or add an entry to `config/tools.json`:
+> ```json
+> "resourceAllowlist": ["your-org/your-repo"]
+> ```
+> The pending-queue page shows a banner naming any tools that are currently blocked this way.
+
 **Optional: set up the `verifier_dev` login for `verify-chain` CLI testing**
 
 Only needed if you want to run the `verify-chain` or `export-head` CLIs locally using the read-only verifier role. Run this *after* `npm run migrate`:

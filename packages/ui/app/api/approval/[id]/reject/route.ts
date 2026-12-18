@@ -1,14 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { gatewayFetch } from '@/lib/gateway';
-
-function checkOrigin(req: NextRequest): boolean {
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? '';
-  const origin = req.headers.get('origin');
-  if (origin) return origin === appUrl;
-  const referer = req.headers.get('referer');
-  if (referer) return referer.startsWith(appUrl);
-  return false;
-}
+import { checkOrigin } from '@/lib/checkOrigin';
 
 export async function POST(
   req: NextRequest,

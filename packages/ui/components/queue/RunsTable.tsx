@@ -5,6 +5,26 @@ import { useState, useRef } from 'react';
 import { RunRow } from './RunRow';
 import { ActionDetailPanel } from './ActionDetailPanel';
 
+interface CatalogTool {
+  name: string;
+  resourceAllowlist?: string[];
+}
+
+interface CatalogResponse {
+  tools: CatalogTool[];
+}
+
+function useBlockedTools(): string[] {
+  const { data } = useSWR<CatalogResponse>('/api/catalog', (url: string) =>
+    fetch(url).then(r => r.json() as Promise<CatalogResponse>),
+    { revalidateOnFocus: false },
+  );
+  if (!data) return [];
+  return data.tools
+    .filter(t => 'resourceAllowlist' in t && (t.resourceAllowlist ?? []).length === 0)
+    .map(t => t.name);
+}
+
 interface Run {
   id: string;
   correlation_id: string;
@@ -35,6 +55,7 @@ function buildFetcher(serverDateRef: React.MutableRefObject<string | null>) {
 }
 
 export function RunsTable() {
+  const blockedTools = useBlockedTools();
   const [selectedRun, setSelectedRun] = useState<Run | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const serverDateRef = useRef<string | null>(null);
@@ -80,6 +101,14 @@ export function RunsTable() {
 
   return (
     <div>
+      {blockedTools.length > 0 && (
+        <div className="mb-4 rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-sm text-[#92400e] dark:text-[#fbbf24]">
+          The following tools have no allowlisted resources and will block every write/destructive
+          action:{' '}
+          <span className="font-mono font-medium">{blockedTools.join(', ')}</span>.{' '}
+          Add entries to <code className="font-mono">config/tools.json</code> to allow specific resources.
+        </div>
+      )}
       <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden">
         <table className="w-full text-sm">
           <thead className="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">

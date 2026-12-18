@@ -13,6 +13,7 @@
     "lint": "eslint \"src/**/*.ts\" \"test/**/*.ts\"",
     "typecheck": "tsc --noEmit",
     "build": "tsc --project tsconfig.build.json && tsc-alias -p tsconfig.build.json",
+    "prestart": "node scripts/check-stale-dist.js",
     "start": "node --env-file-if-exists .env dist/server.js",
     "test": "jest --testPathIgnorePatterns integration",
     "test:integration": "jest integration --runInBand",
