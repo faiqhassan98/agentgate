@@ -13,6 +13,7 @@ export type AuditEventType =
   | 'idempotency_mismatch' | 'idempotency_mismatch_capped'
   | 'outcome_unknown' | 'approval_hash_mismatch'
   | 'detail_viewed'
+  | 'receipt_write_failed'
   | 'identity_created' | 'identity_rotated' | 'identity_committed' | 'identity_disabled';
 
 /** Sorted array for parity tests (DB constraint vs TypeScript union). */
@@ -34,6 +35,7 @@ export const AUDIT_EVENT_TYPES: readonly AuditEventType[] = [
   'identity_rotated',
   'outcome_unknown',
   'proposed',
+  'receipt_write_failed',
   'rejected',
 ];
 

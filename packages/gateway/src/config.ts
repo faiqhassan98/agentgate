@@ -1,5 +1,6 @@
-import { timingSafeEqual, createHash } from 'node:crypto';
+import { timingSafeEqual, createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import type { ReceiptKeyPair } from './receipt/signer';
 
 // ---- Key ring ---------------------------------------------------------------
 
@@ -33,7 +34,7 @@ const KEY_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const FILE_SUPPORTED_VARS = new Set([
   'AGENT_TOKEN', 'APPROVER_TOKEN', 'AUDIT_HMAC_KEYS', 'PAYLOAD_KEYS',
   'REDACTION_HMAC_KEY', 'TOKEN_HMAC_PEPPER', 'DATABASE_URL', 'DATABASE_URL_VERIFIER',
-  'GITHUB_TOKEN',
+  'GITHUB_TOKEN', 'RECEIPT_SIGNING_KEYS',
 ]);
 
 /**
@@ -135,6 +136,13 @@ export interface GatewayConfig {
   circuitBreakerResetSecs: number;
   /** Whether the executor is enabled (EXECUTOR_ENABLED, default true). */
   executorEnabled: boolean;
+  /**
+   * Ed25519 key ring for signing approval receipts (RECEIPT_SIGNING_KEYS / RECEIPT_SIGNING_ACTIVE_KEY_ID).
+   * Optional — when undefined, receipts are not generated. Never remove old keys during rotation:
+   * only change RECEIPT_SIGNING_ACTIVE_KEY_ID; old entries must stay in the ring so old receipts
+   * remain verifiable via GET /receipt-keys.
+   */
+  receiptSigningKeys?: KeyRing<ReceiptKeyPair>;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -183,6 +191,32 @@ function parsePayloadKeyRing(keysStr: string, activeId: string): KeyRing<Buffer>
   }
   if (!keys.has(activeId)) {
     throw new Error(`PAYLOAD_ACTIVE_KEY_ID '${activeId}' is not in PAYLOAD_KEYS`);
+  }
+  return { keys, activeKeyId: activeId };
+}
+
+function parseReceiptKeyRing(keysStr: string, activeId: string): KeyRing<ReceiptKeyPair> {
+  validateKeyId(activeId, 'RECEIPT_SIGNING_ACTIVE_KEY_ID');
+  const keys = new Map<string, ReceiptKeyPair>();
+  for (const entry of keysStr.split(',')) {
+    const colonIdx = entry.indexOf(':');
+    if (colonIdx === -1) throw new Error('RECEIPT_SIGNING_KEYS: malformed entry (expected id:base64url-pkcs8-private)');
+    const id = entry.slice(0, colonIdx).trim();
+    const raw = entry.slice(colonIdx + 1).trim();
+    validateKeyId(id, 'RECEIPT_SIGNING_KEYS');
+    let privateKeyBuf: Buffer;
+    let publicKeyBuf: Buffer;
+    try {
+      privateKeyBuf = Buffer.from(raw, 'base64url');
+      const privKey = createPrivateKey({ key: privateKeyBuf, format: 'der', type: 'pkcs8' });
+      publicKeyBuf = createPublicKey(privKey).export({ type: 'spki', format: 'der' }) as Buffer;
+    } catch (e) {
+      throw new Error(`RECEIPT_SIGNING_KEYS: key for ID '${id}' is not valid Ed25519 PKCS#8 DER: ${(e as Error).message}`);
+    }
+    keys.set(id, { privateKey: privateKeyBuf, publicKey: publicKeyBuf });
+  }
+  if (!keys.has(activeId)) {
+    throw new Error(`RECEIPT_SIGNING_ACTIVE_KEY_ID '${activeId}' is not in RECEIPT_SIGNING_KEYS`);
   }
   return { keys, activeKeyId: activeId };
 }
@@ -459,6 +493,15 @@ export function loadConfig(): GatewayConfig {
     );
   }
 
+  // Optional receipt signing key ring.
+  let receiptSigningKeys: KeyRing<ReceiptKeyPair> | undefined;
+  const receiptKeysRaw = resolveSecret('RECEIPT_SIGNING_KEYS');
+  if (receiptKeysRaw) {
+    const receiptActiveId = get('RECEIPT_SIGNING_ACTIVE_KEY_ID');
+    if (!receiptActiveId) throw new Error('RECEIPT_SIGNING_ACTIVE_KEY_ID must be set when RECEIPT_SIGNING_KEYS is set');
+    receiptSigningKeys = parseReceiptKeyRing(receiptKeysRaw, receiptActiveId);
+  }
+
   checkProductionGuards({
     agentToken: rawAgentToken,
     approverToken: rawApproverToken,
@@ -479,6 +522,7 @@ export function loadConfig(): GatewayConfig {
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,
     githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, executorEnabled,
+    receiptSigningKeys,
   };
 }
 

@@ -19,6 +19,7 @@
     "test:integration": "jest integration --runInBand",
     "migrate": "node --env-file-if-exists .env scripts/migrate.js",
     "verify-chain": "node dist/cli/verify-chain.js",
+    "verify-receipt": "node dist/cli/verify-receipt.js",
     "export-head": "node dist/cli/export-head.js",
     "manage-identity": "node dist/cli/manage-identity.js"
   },

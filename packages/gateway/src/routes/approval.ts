@@ -107,5 +107,20 @@ export function approvalRouter(service: ApprovalService): express.Router {
     } catch (err) { next(err); }
   });
 
+  router.get('/:id/receipt', async (req, res, next): Promise<void> => {
+    try {
+      const role = req.identity?.role;
+      if (role !== 'agent' && role !== 'approver') {
+        res.status(403).json({ error: 'Forbidden' }); return;
+      }
+      const result = await service.getReceipt(req.params['id'] as string);
+      if (result.kind === 'not_found') {
+        res.status(404).json({ error: 'NOT_FOUND' }); return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(result.stored);
+    } catch (err) { next(err); }
+  });
+
   return router;
 }

@@ -8,6 +8,9 @@ import { applyEvent, applyEventTx } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
 import { connectFromPool } from '../db/pool';
 import type { Clock } from '../clock';
+import { signReceipt } from '../receipt/signer';
+import type { ApprovalReceipt, StoredReceipt } from '../receipt/types';
+import { CURRENT_HASH_VERSION } from '../audit/chain';
 import type {
   ApproveInput, ApproveResult,
   GetDetailInput, GetDetailResult,
@@ -15,11 +18,16 @@ import type {
   RejectInput, RejectResult,
 } from './types';
 
+export type GetReceiptResult =
+  | { kind: 'found'; stored: StoredReceipt }
+  | { kind: 'not_found' };
+
 export interface ApprovalService {
   getStatus(input: GetStatusInput): Promise<GetStatusResult>;
   getDetail(input: GetDetailInput): Promise<GetDetailResult>;
   approve(input: ApproveInput): Promise<ApproveResult>;
   reject(input: RejectInput): Promise<RejectResult>;
+  getReceipt(correlationId: string): Promise<GetReceiptResult>;
 }
 
 export function createApprovalService(
@@ -32,6 +40,7 @@ export function createApprovalService(
     getDetail: (input) => getDetail(pool, config, input),
     approve:   (input) => approve(pool, config, clock, input),
     reject:    (input) => reject(pool, config, input),
+    getReceipt: (correlationId) => getReceipt(pool, correlationId),
   };
 }
 
@@ -221,8 +230,14 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
     return { kind: 'conflict', reason: result.reason };
   }
 
+  if (result.state === 'approved') {
+    // Non-blocking: write receipt after the approval is committed.
+    writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
+      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'writeReceipt: unexpected error');
+    });
+    return { kind: 'approved' };
+  }
   switch (result.state) {
-    case 'approved': return { kind: 'approved' };
     case 'expired':  return { kind: 'approval_expired' };
     // Defence in depth: machine-level hash check still runs.
     case 'rejected': return { kind: 'payload_hash_mismatch' };
@@ -326,11 +341,18 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
   }, config);
 
   if (!result.ok) return { kind: 'conflict', reason: result.reason };
+
+  if (result.state === 'rejected') {
+    writeReceipt(pool, config, run, 'rejected', 'rejected', input.approverId).catch((err: unknown) => {
+      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'writeReceipt: unexpected error');
+    });
+  }
   return { kind: 'rejected' };
 }
 
 interface RunRow {
   id: string;
+  correlation_id: string;
   actor_id: string;
   idempotency_key: string;
   tool_name: string;
@@ -345,11 +367,118 @@ interface RunRow {
 
 async function findRun(pool: Pool, correlationId: string): Promise<RunRow | null> {
   const { rows } = await pool.query<RunRow>(
-    `SELECT id, actor_id, idempotency_key, tool_name, catalog_version,
+    `SELECT id, correlation_id, actor_id, idempotency_key, tool_name, catalog_version,
             payload_hash, payload_encrypted, payload_key_id, current_state,
             ttl_expires_at, clock_timestamp() AS db_now
      FROM action_runs WHERE correlation_id = $1`,
     [correlationId],
   );
   return rows[0] ?? null;
+}
+
+async function getReceipt(pool: Pool, correlationId: string): Promise<GetReceiptResult> {
+  const { rows } = await pool.query<{
+    receipt_json: unknown; signature: string;
+  }>(
+    'SELECT receipt_json, signature FROM approval_receipts WHERE correlation_id = $1',
+    [correlationId],
+  );
+  if (!rows[0]) return { kind: 'not_found' };
+  return {
+    kind: 'found',
+    stored: {
+      receipt: rows[0].receipt_json as ApprovalReceipt,
+      signature: rows[0].signature,
+    },
+  };
+}
+
+async function writeReceipt(
+  pool: Pool,
+  config: GatewayConfig,
+  run: RunRow,
+  decision: 'approved' | 'rejected',
+  eventType: 'approved' | 'rejected',
+  approverId: string,
+): Promise<void> {
+  if (!config.receiptSigningKeys) return;
+
+  // Fetch the resulting audit event to get seqNo + eventHash.
+  const { rows: evRows } = await pool.query<{
+    seq_no: string; event_hash: string; created_at: Date;
+  }>(
+    `SELECT seq_no, event_hash, created_at FROM audit_events
+     WHERE action_run_id = $1 AND event_type = $2
+     ORDER BY seq_no DESC LIMIT 1`,
+    [run.id, eventType],
+  );
+  if (!evRows[0]) {
+    logger.error({ runId: run.id, eventType }, 'writeReceipt: could not find audit event after apply');
+    return;
+  }
+  const ev = evRows[0];
+
+  const receipt: ApprovalReceipt = {
+    v: 1,
+    correlation_id: run.correlation_id,
+    tool_name: run.tool_name,
+    catalog_version: run.catalog_version,
+    binding_hash: run.payload_hash,
+    decision,
+    approver_id: approverId,
+    decided_at: new Date(ev.created_at).toISOString(),
+    ttl_expires_at: run.ttl_expires_at ? run.ttl_expires_at.toISOString() : null,
+    audit_seq_no: Number(ev.seq_no),
+    audit_event_hash: ev.event_hash,
+    hash_version: CURRENT_HASH_VERSION,
+    key_id: config.receiptSigningKeys.activeKeyId,
+  };
+
+  let stored: StoredReceipt;
+  try {
+    stored = signReceipt(receipt, config.receiptSigningKeys);
+  } catch (err) {
+    logger.error({ runId: run.id, err: (err as Error).message }, 'writeReceipt: sign failed');
+    await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
+    return;
+  }
+
+  try {
+    await pool.query(
+      `INSERT INTO approval_receipts (correlation_id, decision, receipt_json, signature, key_id)
+       VALUES ($1, $2, $3::jsonb, $4, $5)
+       ON CONFLICT DO NOTHING`,
+      [run.correlation_id, decision, JSON.stringify(stored.receipt), stored.signature, receipt.key_id],
+    );
+  } catch (err) {
+    logger.error({ runId: run.id, err: (err as Error).message }, 'writeReceipt: DB insert failed');
+    await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
+  }
+}
+
+async function appendReceiptFailedEvent(
+  pool: Pool,
+  config: GatewayConfig,
+  run: RunRow,
+  approverId: string,
+  errorMessage: string,
+): Promise<void> {
+  const client: PoolClient = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await appendAuditEvent(client, {
+      actionRunId: run.id,
+      eventType: 'receipt_write_failed',
+      actorId: approverId,
+      toolName: run.tool_name,
+      payloadHash: run.payload_hash,
+      metadata: { error: errorMessage },
+    }, config.auditHmacKeys);
+    await client.query('COMMIT');
+  } catch (auditErr) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    logger.error({ runId: run.id, err: (auditErr as Error).message }, 'appendReceiptFailedEvent: audit write also failed');
+  } finally {
+    client.release();
+  }
 }

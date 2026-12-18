@@ -13,6 +13,7 @@ import { approvalRouter } from './routes/approval';
 import { runsRouter } from './routes/runs';
 import { auditRouter, circuitBreakersRouter } from './routes/audit';
 import { catalogRouter } from './routes/catalog';
+import { receiptKeysRouter } from './routes/receiptKeys';
 import { createActionService } from './services/ActionService';
 import { createApprovalService } from './services/ApprovalService';
 import { createPolicyEngine } from './policy/engine';
@@ -74,6 +75,9 @@ export function createApp(
 
   // /health is registered first so it is exempt from admission and auth.
   app.get('/health', (_req, res) => { res.json({ ok: true }); });
+
+  // /receipt-keys is public: serves public key material only, no secrets.
+  app.use('/receipt-keys', receiptKeysRouter(config.receiptSigningKeys));
 
   // /ready: readiness probe — checks DB connectivity and catalog. Use for K8s readinessProbe.
   // /health is for liveness (always 200 if the process is up);

@@ -4,7 +4,7 @@ Runtime execution control for tool-using AI agents: deterministic policy gates,
 human approval bound to the exact payload, idempotent execution, and a
 tamper-evident audit trail.
 
-> Status: **Weekend 4 of 4 complete**. HTTP API, policy engine, auth, encrypted payload storage, audit chain, executor, read endpoints, and Next.js approval UI are done.
+> Status: **Weekend 5 complete**. HTTP API, policy engine, auth, encrypted payload storage, audit chain, executor, read endpoints, Next.js approval UI, and verifiable approval receipts are done.
 
 ## Quick start
 
@@ -177,6 +177,60 @@ Full gateway access (`DATABASE_URL`) is not required for either operation.
 
 Tail truncation **without a head file** is not detectable — a prefix of the chain is itself valid.
 With an exported head, truncation is caught when the event at `exported.seq_no` is missing from DB.
+
+## Verifiable approval receipts
+
+Each approved or rejected run produces a signed receipt stored in `approval_receipts`. Receipts use Ed25519 asymmetric signatures so they can be verified by any third party holding only the public key — no DB access or shared secret is required.
+
+### Enabling receipt signing
+
+Generate a keypair:
+
+```bash
+node packages/gateway/scripts/generate-receipt-key.js
+```
+
+The script prints the private key (as `RECEIPT_SIGNING_KEYS`) and the public key PEM. Add to the gateway's environment:
+
+```bash
+RECEIPT_SIGNING_KEYS=k1:<base64url-encoded-pkcs8-der>
+RECEIPT_SIGNING_ACTIVE_KEY_ID=k1
+```
+
+When these vars are absent, receipts are silently skipped (the approval flow is unaffected).
+
+### Fetching a receipt
+
+```
+GET /approval/:correlationId/receipt     (agent or approver token)
+```
+
+Returns `{ receipt: { v, correlation_id, tool_name, decision, approver_id, ... }, signature }`.
+
+Public keys are also available without authentication at:
+
+```
+GET /receipt-keys
+```
+
+### Offline verification
+
+```bash
+# Build first: npm run build
+npm run verify-receipt -- --receipt /path/to/receipt.json --public-key /path/to/key.pem
+```
+
+**Exit codes**: 0 = valid, 1 = invalid/tampered, 2 = usage/file error.
+
+The verifier reads no database and needs no credentials — only the receipt JSON and the public key file (PEM or base64url DER).
+
+### Key rotation
+
+Never delete old entries from `RECEIPT_SIGNING_KEYS`. To rotate, generate a new keypair, append `newId:<private>` to `RECEIPT_SIGNING_KEYS`, and change `RECEIPT_SIGNING_ACTIVE_KEY_ID=newId`. Old receipts remain verifiable using the old public key served by `GET /receipt-keys`.
+
+### Receipt write failures
+
+If the DB insert or signing step fails after a successful approve/reject, the approval is **not** rolled back. The failure is logged and recorded as a `receipt_write_failed` audit event in the tamper-evident chain.
 
 ## Known limits (so far)
 

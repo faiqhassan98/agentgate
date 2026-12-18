@@ -25,6 +25,10 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // converting it to ISO 8601 is I/O parsing, not an app-clock call.
   'cli/verify-chain.ts:new Date(r.created_at)',
 
+  // Receipt writer — converting the DB-returned created_at timestamp to ISO 8601.
+  // This is I/O parsing (pg returns a Date from TIMESTAMPTZ), not an app-clock call.
+  'services/ApprovalService.ts:new Date(ev.created_at)',
+
 ];
 
 function srcRoot(): string {
