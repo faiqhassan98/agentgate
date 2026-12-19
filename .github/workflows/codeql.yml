@@ -24,4 +24,4 @@ jobs:
         run: npm ci && npm run build
         working-directory: packages/gateway
       - name: analyze
-        uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3.39.7
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
