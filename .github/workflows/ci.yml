@@ -23,13 +23,16 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm test -- --coverage --coverageReporters=text-summary
-      - run: npm run test:integration
+      - name: build
+        run: npm run build
+      - name: test:integration
+        run: npm run test:integration
+        env:
+          STRICT_STALE_DIST: "1"
       - name: migrate-twice
         run: npm run migrate
         env:
           DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
-      - name: build
-        run: npm run build
       - name: start-and-health-check
         run: |
           # Ensure the server process is killed and fully reaped on every exit path.

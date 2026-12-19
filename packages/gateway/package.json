@@ -16,7 +16,7 @@
     "prestart": "node scripts/check-stale-dist.js",
     "start": "node --env-file-if-exists .env dist/server.js",
     "test": "jest --testPathIgnorePatterns integration",
-    "pretest:integration": "node scripts/check-stale-dist.js",
+    "pretest:integration": "STRICT_STALE_DIST=1 node scripts/check-stale-dist.js",
     "test:integration": "jest integration --runInBand",
     "migrate": "node --env-file-if-exists .env scripts/migrate.js",
     "verify-chain": "node dist/cli/verify-chain.js",

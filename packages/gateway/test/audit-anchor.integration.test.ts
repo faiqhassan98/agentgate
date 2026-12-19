@@ -55,6 +55,15 @@ beforeAll(async () => {
       stdio: 'inherit',
     });
   }
+  // Fail the whole suite loudly if the CLI still doesn't exist after the build attempt.
+  // A silent return inside each test body is a false positive — Jest reports 0
+  // assertions as PASS, so a missing build silently produces a green suite.
+  if (!existsSync(DIST_CLI_EXP) || !existsSync(DIST_CLI_VER)) {
+    throw new Error(
+      'dist/cli/export-head.js or dist/cli/verify-chain.js not found — ' +
+      'run npm run build before running integration tests',
+    );
+  }
 }, 60_000);
 
 function runScript(args: string[], envOverrides: Record<string, string | undefined> = {}) {
@@ -90,11 +99,6 @@ describe('audit-anchor.sh', () => {
   });
 
   it('export-head then verify exits 0 on a clean chain', () => {
-    if (!existsSync(DIST_CLI_EXP) || !existsSync(DIST_CLI_VER)) {
-      console.warn('skipping: dist CLI not built');
-      return;
-    }
-
     const exportResult = runScript(['export-head', tmpDir]);
     expect(exportResult.status).toBe(0);
 
@@ -107,8 +111,6 @@ describe('audit-anchor.sh', () => {
   });
 
   it('verify exits 1 when the head file is tampered', () => {
-    if (!existsSync(DIST_CLI_EXP) || !existsSync(DIST_CLI_VER)) return;
-
     const exportResult = runScript(['export-head', tmpDir]);
     expect(exportResult.status).toBe(0);
 
@@ -132,8 +134,6 @@ describe('audit-anchor.sh', () => {
   });
 
   it('verify exits 2 when DATABASE_URL_VERIFIER points to an unreachable DB', () => {
-    if (!existsSync(DIST_CLI_EXP) || !existsSync(DIST_CLI_VER)) return;
-
     // First do a valid export so we have a head file to verify against.
     const exportResult = runScript(['export-head', tmpDir]);
     expect(exportResult.status).toBe(0);
@@ -150,8 +150,6 @@ describe('audit-anchor.sh', () => {
   });
 
   it('export-head exits 2 when AUDIT_HMAC_KEYS is not set', () => {
-    if (!existsSync(DIST_CLI_EXP)) return;
-
     const result = runScript(['export-head', tmpDir], {
       AUDIT_HMAC_KEYS: undefined,
       AUDIT_HMAC_ACTIVE_KEY_ID: undefined,
@@ -161,8 +159,6 @@ describe('audit-anchor.sh', () => {
   });
 
   it('export-head exits 2 when DATABASE_URL_VERIFIER points to an unreachable DB', () => {
-    if (!existsSync(DIST_CLI_EXP)) return;
-
     const result = runScript(['export-head', tmpDir], {
       DATABASE_URL_VERIFIER: 'postgres://nobody:nobody@127.0.0.1:19999/nonexistent',
     });
@@ -170,8 +166,6 @@ describe('audit-anchor.sh', () => {
   });
 
   it('export-head exits 2 when destination directory does not exist', () => {
-    if (!existsSync(DIST_CLI_EXP)) return;
-
     const result = runScript(['export-head', join(tmpDir, 'nonexistent-subdir')]);
     expect(result.status).toBe(2);
     expect(result.stderr).toContain('nonexistent-subdir');

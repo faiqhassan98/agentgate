@@ -930,17 +930,23 @@ describe('runVerify e2e (compiled CLI)', () => {
 
   beforeAll(() => {
     if (!existsSync(distCli)) {
-      // Build once; ts errors would already surface in typecheck step.
+      // Attempt a build if the CLI is missing (e.g. first local run without a build).
       spawnSync('npm', ['run', 'build'], {
         cwd: join(__dirname, '..'),
         stdio: 'inherit',
       });
     }
+    // Fail the whole describe loudly if the CLI still doesn't exist.
+    // A silent return inside each test body is a false positive — Jest reports 0
+    // assertions as PASS, so a missing build silently produces a green suite.
+    if (!existsSync(distCli)) {
+      throw new Error(
+        'dist/cli/verify-chain.js not found — run npm run build before running integration tests',
+      );
+    }
   });
 
   it('spawns CLI and exits 0 on a clean chain', () => {
-    if (!existsSync(distCli)) return; // skip if build failed
-
     const runId = randomUUID();
     // Can't do async in spawnSync — just run the CLI against an empty chain.
     const result = spawnSync('node', [distCli], {
@@ -964,8 +970,6 @@ describe('runVerify e2e (compiled CLI)', () => {
   });
 
   it('spawns CLI and exits 2 when DATABASE_URL_VERIFIER is unset', () => {
-    if (!existsSync(distCli)) return;
-
     const env = { ...process.env };
     delete env['DATABASE_URL_VERIFIER'];
     const result = spawnSync('node', [distCli], {
