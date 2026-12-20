@@ -122,6 +122,10 @@ function isEvidenceBundle(v: unknown): v is EvidenceBundle {
       if (!isBundleAuditEvent(ev)) return false;
     }
     if (r['receipt'] !== null && r['receipt'] !== undefined && !isStoredReceipt(r['receipt'])) return false;
+    if (!Array.isArray(r['run_seq_nos'])) return false;
+    for (const n of r['run_seq_nos'] as unknown[]) {
+      if (typeof n !== 'number') return false;
+    }
   }
   return true;
 }
@@ -220,31 +224,47 @@ function verifyRun(
   runIndex: number,
   resolvedKeys: Map<string, Buffer> | null,
 ): FailResult | null {
-  const events = run.audit_events;
+  const window = run.audit_events;
 
-  // CHAIN_GAP: seq_nos must be strictly contiguous (no gaps, no duplicates)
-  for (let i = 1; i < events.length; i++) {
-    const prev = events[i - 1]!;
-    const cur = events[i]!;
+  // CHAIN_GAP: global chain window must be strictly contiguous (concurrent runs' events included)
+  for (let i = 1; i < window.length; i++) {
+    const prev = window[i - 1]!;
+    const cur = window[i]!;
     if (cur.seq_no !== prev.seq_no + 1) {
       return {
         run_index: runIndex,
         reason: 'CHAIN_GAP',
-        detail: `seq_no gap between ${prev.seq_no} and ${cur.seq_no} (run ${run.correlation_id})`,
+        detail: `seq_no gap in chain window between ${prev.seq_no} and ${cur.seq_no} (run ${run.correlation_id})`,
       };
     }
   }
 
-  // CHAIN_BREAK: each event's event_hash must equal the next event's prev_event_hash
-  for (let i = 0; i < events.length - 1; i++) {
-    const cur = events[i]!;
-    const next = events[i + 1]!;
+  // CHAIN_BREAK: each event's hash must link to the next across the full window
+  for (let i = 0; i < window.length - 1; i++) {
+    const cur = window[i]!;
+    const next = window[i + 1]!;
     if (cur.event_hash !== next.prev_event_hash) {
       return {
         run_index: runIndex,
         reason: 'CHAIN_BREAK',
         detail: `event_hash at seq_no ${cur.seq_no} does not match prev_event_hash at seq_no ${next.seq_no} (run ${run.correlation_id})`,
       };
+    }
+  }
+
+  // OWN EVENTS: run's own seq_nos must appear as an ordered subsequence of the window
+  if (run.run_seq_nos && run.run_seq_nos.length > 0) {
+    let wIdx = 0;
+    for (const ownSeq of run.run_seq_nos) {
+      while (wIdx < window.length && window[wIdx]!.seq_no < ownSeq) wIdx++;
+      if (wIdx >= window.length || window[wIdx]!.seq_no !== ownSeq) {
+        return {
+          run_index: runIndex,
+          reason: 'CHAIN_GAP',
+          detail: `run event at seq_no ${ownSeq} missing from chain window (run ${run.correlation_id})`,
+        };
+      }
+      wIdx++;
     }
   }
 
@@ -290,6 +310,14 @@ function verifyRun(
         run_index: runIndex,
         reason: 'RECEIPT_MISMATCH_CATALOG_VERSION',
         detail: `receipt.catalog_version '${String(receipt.catalog_version)}' !== run.catalog_version '${String(run.catalog_version)}'`,
+      };
+    }
+
+    if (receipt.binding_hash !== run.payload_hash) {
+      return {
+        run_index: runIndex,
+        reason: 'RECEIPT_MISMATCH_PAYLOAD_HASH',
+        detail: `receipt.binding_hash does not match run.payload_hash (run ${run.correlation_id})`,
       };
     }
 

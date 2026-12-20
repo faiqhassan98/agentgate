@@ -73,6 +73,7 @@ const pubPem = createPublicKey({ key: testPair.publicKey, format: 'der', type: '
 
 let tmpDir: string;
 
+function agentHeaders()    { return { Authorization: `Bearer ${AGENT_TOKEN}` }; }
 function approverHeaders() { return { Authorization: `Bearer ${APPROVER_TOKEN}` }; }
 function uniqueKey()       { return `vevkey-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 
@@ -168,6 +169,7 @@ function makeValidBundle(opts: {
       execution_result: null,
       receipt:         storedReceipt,
       audit_events:    events,
+      run_seq_nos:     events.map(e => e.seq_no),
     }],
     embedded_keys: [{ key_id: 'rk1', spki_pem: spkiPem }],
     signature: null,    // unsigned
@@ -308,6 +310,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
       correlation_id: corr2,
       receipt: stored2,
       audit_events: events2,
+      run_seq_nos: events2.map(e => e.seq_no),
     });
     const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
     expect(result.exitCode).toBe(0);
@@ -539,6 +542,17 @@ describe('runVerifyEvidence — tamper matrix', () => {
     expect(result.exitCode).toBe(0);
     expect(result.warnings.some(w => w.includes('WARNING'))).toBe(true);
   });
+
+  it('28. unsigned bundle, run.payload_hash tampered to mismatch receipt.binding_hash → exit 1, RECEIPT_MISMATCH_PAYLOAD_HASH', () => {
+    // payload_hash and binding_hash both default to 'a'.repeat(64); tamper run.payload_hash only.
+    // The receipt remains validly signed, so SIG_INVALID is not reached; the cross-check fires first.
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.payload_hash = 'z'.repeat(64);
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('RECEIPT_MISMATCH_PAYLOAD_HASH');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -586,6 +600,129 @@ describe('runVerifyEvidence — real export from endpoint', () => {
     const result = runVerifyEvidence({ bundleFile, keyFile, trustEmbedded: false });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Interleaved concurrent runs: verifier must not false-fail with CHAIN_GAP
+// ---------------------------------------------------------------------------
+
+describe('runVerifyEvidence — concurrent interleaved runs', () => {
+  let keyFile: string;
+
+  beforeAll(() => {
+    keyFile = writePubKeyFile(pubPem);
+  });
+
+  it('run A events interleaved with run B → verify exits 0 (no false CHAIN_GAP)', async () => {
+    const hash = bindingHash(SEED_TOOL, null, SEED_PAYLOAD);
+
+    // Run A: creates proposed + escalated events (seq N, N+1)
+    const aRes = await request(makeApp())
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: SEED_TOOL, payload: SEED_PAYLOAD });
+    expect(aRes.status).toBe(202);
+    const corrA = aRes.body.correlation_id as string;
+
+    // Run B: creates proposed + escalated events (seq N+2, N+3) — interleaved with A
+    const bRes = await request(makeApp())
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: SEED_TOOL, payload: SEED_PAYLOAD });
+    expect(bRes.status).toBe(202);
+
+    // Approve run A, creating its second audit event (seq N+4, 'approved') — gaps exist
+    const approveRes = await request(makeApp())
+      .post(`/approval/${corrA}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(approveRes.status).toBe(200);
+
+    // Walk run A to executed (SQL update — no audit events written here)
+    await new Promise(r => setTimeout(r, 150));
+    await pool!.query(
+      `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
+      [corrA],
+    );
+    await pool!.query(
+      `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
+      [corrA],
+    );
+
+    // Export run A's evidence — it's now terminal
+    const evidRes = await request(makeApp())
+      .get(`/actions/${corrA}/evidence`)
+      .set(approverHeaders());
+    expect(evidRes.status).toBe(200);
+
+    const bundle = evidRes.body as EvidenceBundle;
+    const runA = bundle.runs[0]!;
+
+    // Window should contain run B's interleaved events (more events than run A's own)
+    expect(runA.audit_events.length).toBeGreaterThan(runA.run_seq_nos.length);
+    // run A owns 3 events (proposed, escalated, approved) with gaps in between
+    expect(runA.run_seq_nos.length).toBe(3);
+
+    // Verify should pass — no false CHAIN_GAP from B's interleaved events
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(0);
+    const out = JSON.parse(result.output) as { ok: boolean; runs: number };
+    expect(out.ok).toBe(true);
+    expect(out.runs).toBe(1);
+  });
+
+  it('tamper a foreign event in the window → exit 1, BUNDLE_SIG_INVALID', async () => {
+    // A signed bundle means any tamper in the window triggers BUNDLE_SIG_INVALID before CHAIN_BREAK
+    const hash = bindingHash(SEED_TOOL, null, SEED_PAYLOAD);
+
+    const aRes = await request(makeApp())
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: SEED_TOOL, payload: SEED_PAYLOAD });
+    expect(aRes.status).toBe(202);
+    const corrA2 = aRes.body.correlation_id as string;
+
+    await request(makeApp())
+      .post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: SEED_TOOL, payload: SEED_PAYLOAD });
+
+    const approveRes = await request(makeApp())
+      .post(`/approval/${corrA2}/approve`)
+      .set(approverHeaders())
+      .send({ binding_hash: hash });
+    expect(approveRes.status).toBe(200);
+
+    await new Promise(r => setTimeout(r, 150));
+    await pool!.query(
+      `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
+      [corrA2],
+    );
+    await pool!.query(
+      `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
+      [corrA2],
+    );
+
+    const evidRes = await request(makeApp())
+      .get(`/actions/${corrA2}/evidence`)
+      .set(approverHeaders());
+    expect(evidRes.status).toBe(200);
+
+    const bundle = evidRes.body as EvidenceBundle;
+    // Tamper a foreign event's event_hash in the window
+    const foreignIdx = bundle.runs[0]!.audit_events.findIndex(
+      e => !bundle.runs[0]!.run_seq_nos.includes(e.seq_no),
+    );
+    if (foreignIdx >= 0) {
+      bundle.runs[0]!.audit_events[foreignIdx]!.event_hash = 'F'.repeat(64);
+    }
+
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    // Signed bundle → bundle-level sig catches the tamper first
     expect(out.reason).toBe('BUNDLE_SIG_INVALID');
   });
 });

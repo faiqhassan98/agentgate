@@ -38,7 +38,12 @@ export interface EvidenceRun {
   approved_by: string | null;
   execution_result: unknown | null;
   receipt: StoredReceipt | null;
+  /** Full global chain window: all events in [max(1, first_own_seq−1) .. last_own_seq], including
+   *  events from other concurrent runs interleaved in the global sequence. */
   audit_events: BundleAuditEvent[];
+  /** seq_nos in audit_events that belong to THIS run (ordered ascending). Used by the verifier to
+   *  confirm the run's own events appear as a subsequence of the full chain window. */
+  run_seq_nos: number[];
 }
 
 export interface EmbeddedKey {
@@ -136,36 +141,107 @@ function buildEmbeddedKeys(config: GatewayConfig): EmbeddedKey[] {
   });
 }
 
+interface RunWindow {
+  window: BundleAuditEvent[];
+  ownSeqNos: number[];
+}
+
 async function fetchAuditEvents(
   pool: Pool,
   runIds: string[],
-): Promise<Map<string, BundleAuditEvent[]>> {
+): Promise<Map<string, RunWindow>> {
   if (runIds.length === 0) return new Map();
-  const placeholders = runIds.map((_, i) => `$${i + 1}`).join(',');
-  const { rows } = await pool.query<AuditEventDbRow>(
+  const ph = runIds.map((_, i) => `$${i + 1}`).join(',');
+
+  // Step 1: get own events to establish per-run seq_no ranges
+  const { rows: ownRows } = await pool.query<AuditEventDbRow>(
     `SELECT action_run_id, seq_no, event_type, actor_id, tool_name, payload_hash,
             metadata, prev_event_hash, event_hash, created_at, hash_version
      FROM audit_events
-     WHERE action_run_id = ANY(ARRAY[${placeholders}]::uuid[])
+     WHERE action_run_id = ANY(ARRAY[${ph}]::uuid[])
      ORDER BY seq_no ASC`,
     runIds,
   );
-  const result = new Map<string, BundleAuditEvent[]>();
-  for (const r of rows) {
-    const list = result.get(r.action_run_id) ?? [];
-    list.push({
-      seq_no: Number(r.seq_no),
-      event_type: r.event_type,
-      actor_id: r.actor_id,
-      tool_name: r.tool_name,
-      payload_hash: r.payload_hash,
-      meta: r.metadata ?? null,
-      prev_event_hash: r.prev_event_hash,
-      event_hash: r.event_hash,
-      created_at: new Date(r.created_at).toISOString(),
-      hash_version: r.hash_version,
+
+  const rangeByRun = new Map<string, { min: number; max: number; ownSeqNos: number[] }>();
+  for (const r of ownRows) {
+    const seqNo = Number(r.seq_no);
+    const ex = rangeByRun.get(r.action_run_id);
+    if (ex) {
+      ex.min = Math.min(ex.min, seqNo);
+      ex.max = Math.max(ex.max, seqNo);
+      ex.ownSeqNos.push(seqNo);
+    } else {
+      rangeByRun.set(r.action_run_id, { min: seqNo, max: seqNo, ownSeqNos: [seqNo] });
+    }
+  }
+
+  if (rangeByRun.size === 0) {
+    return new Map(runIds.map(id => [id, { window: [], ownSeqNos: [] }]));
+  }
+
+  // Step 2: build per-run window ranges [max(1, min−1) .. max] and merge overlapping ones
+  const ranges: Array<{ min: number; max: number }> = [];
+  for (const { min, max } of rangeByRun.values()) {
+    ranges.push({ min: Math.max(1, min - 1), max });
+  }
+  ranges.sort((a, b) => a.min - b.min);
+  const merged: Array<{ min: number; max: number }> = [];
+  for (const r of ranges) {
+    const last = merged[merged.length - 1];
+    if (last && r.min <= last.max + 1) {
+      last.max = Math.max(last.max, r.max);
+    } else {
+      merged.push({ ...r });
+    }
+  }
+
+  // Step 3: fetch all window events in one query using OR-based ranges
+  const params: number[] = [];
+  const conditions: string[] = [];
+  for (const r of merged) {
+    params.push(r.min, r.max);
+    conditions.push(`(seq_no BETWEEN $${params.length - 1} AND $${params.length})`);
+  }
+
+  const { rows: windowRows } = await pool.query<AuditEventDbRow>(
+    `SELECT action_run_id, seq_no, event_type, actor_id, tool_name, payload_hash,
+            metadata, prev_event_hash, event_hash, created_at, hash_version
+     FROM audit_events
+     WHERE ${conditions.join(' OR ')}
+     ORDER BY seq_no ASC`,
+    params,
+  );
+
+  const toEvent = (r: AuditEventDbRow): BundleAuditEvent => ({
+    seq_no: Number(r.seq_no),
+    event_type: r.event_type,
+    actor_id: r.actor_id,
+    tool_name: r.tool_name,
+    payload_hash: r.payload_hash,
+    meta: r.metadata ?? null,
+    prev_event_hash: r.prev_event_hash,
+    event_hash: r.event_hash,
+    created_at: new Date(r.created_at).toISOString(),
+    hash_version: r.hash_version,
+  });
+
+  const allWindowEvents = windowRows.map(toEvent);
+
+  // Step 4: slice the global window rows into per-run windows
+  const result = new Map<string, RunWindow>();
+  for (const runId of runIds) {
+    const rangeInfo = rangeByRun.get(runId);
+    if (!rangeInfo) {
+      result.set(runId, { window: [], ownSeqNos: [] });
+      continue;
+    }
+    const windowMin = Math.max(1, rangeInfo.min - 1);
+    const windowMax = rangeInfo.max;
+    result.set(runId, {
+      window: allWindowEvents.filter(e => e.seq_no >= windowMin && e.seq_no <= windowMax),
+      ownSeqNos: rangeInfo.ownSeqNos,
     });
-    result.set(r.action_run_id, list);
   }
   return result;
 }
@@ -191,7 +267,8 @@ async function fetchReceipts(
 
 function buildEvidenceRun(
   run: RunDbRow,
-  auditEvents: BundleAuditEvent[],
+  auditWindow: BundleAuditEvent[],
+  ownSeqNos: number[],
   receipt: StoredReceipt | null,
 ): EvidenceRun {
   return {
@@ -207,7 +284,8 @@ function buildEvidenceRun(
     approved_by: run.approved_by,
     execution_result: run.execution_result ?? null,
     receipt,
-    audit_events: auditEvents,
+    audit_events: auditWindow,
+    run_seq_nos: ownSeqNos,
   };
 }
 
@@ -269,12 +347,13 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         fetchReceipts(pool, [run.correlation_id]),
       ]);
 
+      const auditResult = auditMap.get(run.id) ?? { window: [], ownSeqNos: [] };
       const bundle: EvidenceBundle = {
         v: 1,
         bundle_kind: 'single_run',
         exported_at: new Date().toISOString(),
         key_id: null,
-        runs: [buildEvidenceRun(run, auditMap.get(run.id) ?? [], receiptMap.get(run.correlation_id) ?? null)],
+        runs: [buildEvidenceRun(run, auditResult.window, auditResult.ownSeqNos, receiptMap.get(run.correlation_id) ?? null)],
         embedded_keys: embeddedKeys,
         signature: null,
       };
@@ -322,11 +401,10 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         bundle_kind: 'agent_range',
         exported_at: new Date().toISOString(),
         key_id: null,
-        runs: rows.map(run => buildEvidenceRun(
-          run,
-          auditMap.get(run.id) ?? [],
-          receiptMap.get(run.correlation_id) ?? null,
-        )),
+        runs: rows.map(run => {
+          const ar = auditMap.get(run.id) ?? { window: [], ownSeqNos: [] };
+          return buildEvidenceRun(run, ar.window, ar.ownSeqNos, receiptMap.get(run.correlation_id) ?? null);
+        }),
         embedded_keys: embeddedKeys,
         signature: null,
       };

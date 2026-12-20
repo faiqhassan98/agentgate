@@ -259,7 +259,7 @@ Verification runs in two layers:
 1. **Bundle-level Ed25519 signature** (checked first, when `bundle.signature` is present) — covers every field in every run including `action_class`, `actor_id`, `risk_tier`, `current_state`, `execution_result`, `approved_by`, the run-level `payload_hash`, and the full `audit_events` array. Any field rewritten after export is caught here with reason `BUNDLE_SIG_INVALID`.
 2. **Per-run checks** — audit-chain link consistency (`CHAIN_GAP`, `CHAIN_BREAK`) and, when a receipt is present, its Ed25519 signature and field cross-checks (`SIG_INVALID`, `RECEIPT_MISMATCH_*`).
 
-**Reason codes**: `BUNDLE_SIG_INVALID`, `BUNDLE_VERSION`, `BUNDLE_SCHEMA`, `NO_TRUSTED_KEY`, `SIG_KEY_NOT_FOUND`, `CHAIN_GAP`, `CHAIN_BREAK`, `SIG_INVALID`, `RECEIPT_MISMATCH_CORRELATION_ID`, `RECEIPT_MISMATCH_TOOL_NAME`, `RECEIPT_MISMATCH_CATALOG_VERSION`.
+**Reason codes**: `BUNDLE_SIG_INVALID`, `BUNDLE_VERSION`, `BUNDLE_SCHEMA`, `NO_TRUSTED_KEY`, `SIG_KEY_NOT_FOUND`, `CHAIN_GAP`, `CHAIN_BREAK`, `SIG_INVALID`, `RECEIPT_MISMATCH_CORRELATION_ID`, `RECEIPT_MISMATCH_TOOL_NAME`, `RECEIPT_MISMATCH_CATALOG_VERSION`, `RECEIPT_MISMATCH_PAYLOAD_HASH`.
 
 ### Key flags
 
@@ -271,6 +271,12 @@ Verification runs in two layers:
 Without either flag, any signed bundle fails with `NO_TRUSTED_KEY` — including `blocked` runs that carry no per-run receipt.
 
 > **Important — unsigned deployments have no tamper protection.** When `RECEIPT_SIGNING_KEYS` is not configured, `bundle.key_id` and `bundle.signature` are `null` on every exported bundle and the bundle-level signature check is skipped entirely. Only the internal chain-link self-consistency check runs, which an attacker who controls the exported file can trivially satisfy without the HMAC key. Treat unsigned bundles as informational only, never as compliance or dispute evidence.
+
+> **Confidentiality:** Evidence bundles contain the full `execution_result` and audit event `meta` for every run, with no redaction. These fields can include raw API responses, tool outputs, and policy metadata. Treat exported bundles as confidential internal records and restrict access accordingly.
+
+> **Non-terminal runs in agent-range exports:** The `GET /agents/:agentId/evidence` endpoint includes every run created by the agent in the requested time window, including runs that have not yet reached a terminal state. Non-terminal runs are point-in-time snapshots and do not constitute a final record — re-export after the run completes to get the full chain.
+
+> **Timestamps:** `bundle.exported_at` reflects the server wall-clock when the HTTP response was produced. It is intentionally not anchored to a database event. The per-event `created_at` timestamps in `audit_events` are authoritative DB timestamps.
 
 ## Known limits (so far)
 
