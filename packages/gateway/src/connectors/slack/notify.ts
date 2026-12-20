@@ -75,6 +75,37 @@ export async function postPendingRun(
 }
 
 /**
+ * Updates the original approval card to show quorum progress (vote recorded, not yet reached).
+ * Fire-and-forget: callers should .catch(logger.warn) the returned promise.
+ */
+export async function updateMessageProgress(
+  cfg: SlackNotifyConfig,
+  messageTs: string,
+  correlationId: string,
+  approverId: string,
+  votesSoFar: number,
+  quorumThreshold: number,
+): Promise<void> {
+  const text = `:ballot_box_with_check: Vote recorded by \`${approverId}\` (${votesSoFar}/${quorumThreshold}) — correlation \`${correlationId}\``;
+  try {
+    const res = await fetch('https://slack.com/api/chat.update', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        Authorization: `Bearer ${cfg.botToken}`,
+      },
+      body: JSON.stringify({ channel: cfg.channelId, ts: messageTs, text, blocks: [] }),
+    });
+    const json = await res.json() as { ok: boolean; error?: string };
+    if (!json.ok) {
+      logger.warn({ slackError: json.error, correlationId }, 'slack: updateMessageProgress failed');
+    }
+  } catch (err) {
+    logger.warn({ err: (err as Error).message, correlationId }, 'slack: updateMessageProgress: fetch failed');
+  }
+}
+
+/**
  * Updates the original approval card after a decision is made.
  * Fire-and-forget: callers should .catch(logger.warn) the returned promise.
  */

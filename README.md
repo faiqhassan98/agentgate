@@ -278,6 +278,29 @@ Without either flag, any signed bundle fails with `NO_TRUSTED_KEY` — including
 
 > **Timestamps:** `bundle.exported_at` reflects the server wall-clock when the HTTP response was produced. It is intentionally not anchored to a database event. The per-event `created_at` timestamps in `audit_events` are authoritative DB timestamps.
 
+## Multi-approver quorum for tier-3 actions
+
+Set `TIER3_APPROVAL_QUORUM` to require multiple distinct approvers before a tier-3 action is approved.
+
+```bash
+TIER3_APPROVAL_QUORUM=2  # require 2 distinct approvers (default: 1)
+```
+
+**Behaviour:**
+
+- Each POST `/approval/:id/approve` from a new approver records a vote and returns HTTP 202 with `{ status: "vote_recorded", votes_so_far: N, quorum_threshold: T }` until the threshold is met.
+- The final vote that reaches the threshold returns HTTP 200 `{ status: "approved" }`.
+- A single rejection immediately vetoes the run regardless of votes already cast.
+- Duplicate votes from the same approver return HTTP 409 `DUPLICATE_VOTE`.
+- Self-approval is still forbidden: an approver cannot vote on their own run.
+- `TIER3_APPROVAL_QUORUM=1` (the default) leaves the existing single-approver path unchanged.
+
+**Evidence and receipts:**
+
+Approved quorum runs include `approver_ids` (all voters) and `quorum_threshold` in the receipt, and a `quorum_votes` array in each evidence run. `verify-evidence` checks that `approver_ids.length >= quorum_threshold` for approved receipts.
+
+**GET `/approval/:id`** includes `quorum_threshold` and `votes_so_far` for agents polling their run status.
+
 ## Known limits (so far)
 
 - A DB superuser can still drop the triggers. The HMAC key makes that rewrite *detectable*;

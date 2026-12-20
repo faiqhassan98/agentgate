@@ -32,6 +32,10 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // EvidenceService — parsing DB-returned audit event created_at to ISO 8601 (I/O parsing).
   'services/EvidenceService.ts:new Date(r.created_at)',
 
+  // EvidenceService — parsing quorum_votes.voted_at (a DB timestamp string) to ISO 8601.
+  // This is I/O parsing, not an app-clock call.
+  'services/EvidenceService.ts:new Date(v.voted_at)',
+
   // EvidenceService — exported_at records when the evidence bundle HTTP response was produced.
   // This timestamp is not stored in the DB and has no DB-side anchor; JS wall-clock is correct here.
   'services/EvidenceService.ts:new Date().toISOString()',

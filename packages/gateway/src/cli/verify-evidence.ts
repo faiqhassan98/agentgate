@@ -330,6 +330,26 @@ function verifyRun(
         detail: `Ed25519 signature invalid for run ${run.correlation_id} (key_id: ${keyId})`,
       };
     }
+
+    // Quorum receipt checks: for approved decisions with quorum_threshold > 1,
+    // approver_ids must be present and meet the threshold.
+    // Rejected decisions may have fewer votes (single reject = immediate veto) so no minimum.
+    if (receipt.quorum_threshold !== undefined && receipt.quorum_threshold > 1 && receipt.decision === 'approved') {
+      if (!Array.isArray(receipt.approver_ids) || receipt.approver_ids.length < receipt.quorum_threshold) {
+        return {
+          run_index: runIndex,
+          reason: 'QUORUM_INSUFFICIENT_VOTES',
+          detail: `receipt.approver_ids has ${receipt.approver_ids?.length ?? 0} entries but quorum_threshold is ${receipt.quorum_threshold} (run ${run.correlation_id})`,
+        };
+      }
+      if (!receipt.approver_ids.includes(receipt.approver_id)) {
+        return {
+          run_index: runIndex,
+          reason: 'QUORUM_APPROVER_NOT_IN_LIST',
+          detail: `receipt.approver_id '${receipt.approver_id}' is not in receipt.approver_ids (run ${run.correlation_id})`,
+        };
+      }
+    }
   }
 
   return null;

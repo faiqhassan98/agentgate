@@ -84,19 +84,20 @@ async function propose(
   try {
     await client.query('BEGIN');
 
+    const quorumThreshold = toolDef.riskTier === 3 ? config.tier3ApprovalQuorum : 1;
     const { rows: inserted } = await client.query<{
       id: string; correlation_id: string; current_state: string;
       ttl_expires_at: Date; payload_hash: string;
     }>(
       `INSERT INTO action_runs
          (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
+          payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9,
-               ${coalesceNow('$10')} + ${intervalSecs('$11')}, $12)
+               ${coalesceNow('$10')} + ${intervalSecs('$11')}, $12, $13)
        ON CONFLICT (actor_id, idempotency_key) DO NOTHING
        RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
       [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
-       hash, encrypted, payloadKeyId, toolDef.riskTier, clockOverride, config.defaultTtlSeconds, catalogVersion],
+       hash, encrypted, payloadKeyId, toolDef.riskTier, clockOverride, config.defaultTtlSeconds, catalogVersion, quorumThreshold],
     );
 
     if (inserted.length === 0) {

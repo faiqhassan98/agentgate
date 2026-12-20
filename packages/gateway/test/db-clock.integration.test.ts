@@ -100,6 +100,7 @@ const svcConfig: GatewayConfig = {
   executorBatchSize: 5,
   circuitBreakerResetSecs: 300,
   executorEnabled: false,
+  tier3ApprovalQuorum: 1,
 };
 
 const svcPolicy = createPolicyEngine(svcConfig, svcCatalog);

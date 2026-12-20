@@ -46,21 +46,33 @@ export function createApprovalService(
 
 async function getStatus(pool: Pool, input: GetStatusInput): Promise<GetStatusResult> {
   const { rows } = await pool.query<{
-    correlation_id: string; current_state: string;
+    id: string; correlation_id: string; current_state: string;
     ttl_expires_at: Date | null; approved_by: string | null;
+    quorum_threshold: number;
   }>(
-    `SELECT correlation_id, current_state, ttl_expires_at, approved_by
+    `SELECT id, correlation_id, current_state, ttl_expires_at, approved_by, quorum_threshold
      FROM action_runs WHERE correlation_id = $1 AND actor_id = $2`,
     [input.correlationId, input.actorId],
   );
   if (!rows[0]) return { kind: 'not_found' };
   const r = rows[0];
+
+  let votesSoFar: number | undefined;
+  if (r.quorum_threshold > 1) {
+    const { rows: voteRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
+      [r.id],
+    );
+    votesSoFar = Number(voteRows[0]!.cnt);
+  }
+
   return {
     kind: 'found',
     status: r.current_state,
     correlationId: r.correlation_id,
     ttlExpiresAt: r.ttl_expires_at,
     approved: r.approved_by !== null,
+    ...(r.quorum_threshold > 1 ? { quorumThreshold: r.quorum_threshold, votesSoFar } : {}),
   };
 }
 
@@ -218,6 +230,11 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
     }
   }
 
+  // For quorum runs (threshold > 1), record a vote instead of immediately approving.
+  if (run.quorum_threshold > 1) {
+    return castQuorumVote(pool, config, clock, run, input);
+  }
+
   // Hash matched (or run is not pending_approval) — apply the approve event.
   const result = await applyEvent(pool, run.id, {
     type: 'approve',
@@ -363,13 +380,14 @@ interface RunRow {
   current_state: string;
   ttl_expires_at: Date | null;
   db_now: Date;
+  quorum_threshold: number;
 }
 
 async function findRun(pool: Pool, correlationId: string): Promise<RunRow | null> {
   const { rows } = await pool.query<RunRow>(
     `SELECT id, correlation_id, actor_id, idempotency_key, tool_name, catalog_version,
             payload_hash, payload_encrypted, payload_key_id, current_state,
-            ttl_expires_at, clock_timestamp() AS db_now
+            ttl_expires_at, quorum_threshold, clock_timestamp() AS db_now
      FROM action_runs WHERE correlation_id = $1`,
     [correlationId],
   );
@@ -418,6 +436,15 @@ async function writeReceipt(
   }
   const ev = evRows[0];
 
+  let approverIds: string[] | undefined;
+  if (run.quorum_threshold > 1) {
+    const { rows: voteRows } = await pool.query<{ approver_id: string }>(
+      `SELECT approver_id FROM quorum_votes WHERE action_run_id = $1 ORDER BY voted_at ASC`,
+      [run.id],
+    );
+    approverIds = voteRows.map(r => r.approver_id);
+  }
+
   const receipt: ApprovalReceipt = {
     v: 1,
     correlation_id: run.correlation_id,
@@ -432,6 +459,7 @@ async function writeReceipt(
     audit_event_hash: ev.event_hash,
     hash_version: CURRENT_HASH_VERSION,
     key_id: config.receiptSigningKeys.activeKeyId,
+    ...(run.quorum_threshold > 1 ? { approver_ids: approverIds, quorum_threshold: run.quorum_threshold } : {}),
   };
 
   let stored: StoredReceipt;
@@ -453,6 +481,114 @@ async function writeReceipt(
   } catch (err) {
     logger.error({ runId: run.id, err: (err as Error).message }, 'writeReceipt: DB insert failed');
     await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
+  }
+}
+
+async function castQuorumVote(
+  pool: Pool,
+  config: GatewayConfig,
+  clock: Clock | undefined,
+  run: RunRow,
+  input: ApproveInput,
+): Promise<ApproveResult> {
+  const client: PoolClient = await connectFromPool(pool);
+  try {
+    await client.query('BEGIN');
+
+    // Lock the run row to serialise concurrent votes and prevent TOCTOU on state/TTL.
+    const { rows: lockRows } = await client.query<{
+      current_state: string; ttl_expires_at: Date | null; db_now: Date;
+    }>(
+      `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
+       FROM action_runs WHERE id = $1 FOR UPDATE`,
+      [run.id],
+    );
+    if (!lockRows[0]) {
+      await client.query('ROLLBACK');
+      return { kind: 'not_found' };
+    }
+    const locked = lockRows[0];
+
+    if (locked.current_state !== 'pending_approval') {
+      await client.query('ROLLBACK');
+      if (locked.current_state === 'expired') return { kind: 'approval_expired' };
+      return { kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION };
+    }
+    if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
+      await client.query('ROLLBACK');
+      await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
+      return { kind: 'approval_expired' };
+    }
+
+    // Self-approval check (service-layer fast-fail before touching quorum_votes).
+    if (run.actor_id === input.approverId) {
+      await client.query('ROLLBACK');
+      return { kind: 'self_approval_forbidden' };
+    }
+
+    // Insert vote; ON CONFLICT DO NOTHING detects duplicate votes.
+    const insertResult = await client.query(
+      `INSERT INTO quorum_votes (action_run_id, approver_id, via, payload_hash)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (action_run_id, approver_id) DO NOTHING`,
+      [run.id, input.approverId, input.via ?? null, input.bindingHash],
+    );
+    if (insertResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return { kind: 'duplicate_vote' };
+    }
+
+    // Append quorum_vote audit event inside the same transaction.
+    await appendAuditEvent(client, {
+      actionRunId: run.id,
+      eventType: 'quorum_vote',
+      actorId: input.approverId,
+      toolName: run.tool_name,
+      payloadHash: run.payload_hash,
+      metadata: { approver_id: input.approverId, ...(input.via ? { via: input.via } : {}) },
+    }, config.auditHmacKeys, clock);
+
+    // Count votes so far (includes the one just inserted).
+    const { rows: countRows } = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
+      [run.id],
+    );
+    const votesSoFar = Number(countRows[0]!.cnt);
+
+    if (votesSoFar >= run.quorum_threshold) {
+      // Threshold met: apply the approve event in the same transaction.
+      // applyEventTx does its own SELECT; re-locking the same row in the same
+      // transaction is safe in PostgreSQL (idempotent row lock).
+      const applyResult = await applyEventTx(
+        client, run.id,
+        { type: 'approve', approverId: input.approverId, payloadHash: input.bindingHash },
+        config,
+        {},
+        undefined,
+        clock,
+      );
+      if (!applyResult.ok) {
+        if (applyResult.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) {
+          await client.query('ROLLBACK');
+          return { kind: 'self_approval_forbidden' };
+        }
+        await client.query('ROLLBACK');
+        return { kind: 'conflict', reason: applyResult.reason };
+      }
+      await client.query('COMMIT');
+      writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
+        logger.error({ correlationId: run.correlation_id, err: (err as Error).message }, 'writeReceipt: unexpected error');
+      });
+      return { kind: 'approved' };
+    }
+
+    await client.query('COMMIT');
+    return { kind: 'vote_recorded', votesSoFar, quorumThreshold: run.quorum_threshold };
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    client.release();
   }
 }
 

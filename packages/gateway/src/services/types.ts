@@ -32,7 +32,7 @@ export interface GetStatusInput {
 }
 
 export type GetStatusResult =
-  | { kind: 'found'; status: string; correlationId: string; ttlExpiresAt: Date | null; approved: boolean }
+  | { kind: 'found'; status: string; correlationId: string; ttlExpiresAt: Date | null; approved: boolean; quorumThreshold?: number; votesSoFar?: number }
   | { kind: 'not_found' };
 
 export interface GetDetailInput {
@@ -56,6 +56,8 @@ export interface ApproveInput {
 
 export type ApproveResult =
   | { kind: 'approved' }
+  | { kind: 'vote_recorded'; votesSoFar: number; quorumThreshold: number }
+  | { kind: 'duplicate_vote' }
   | { kind: 'self_approval_forbidden' }
   | { kind: 'approval_expired' }
   | { kind: 'payload_hash_mismatch' }

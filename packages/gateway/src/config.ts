@@ -161,6 +161,14 @@ export interface GatewayConfig {
    * When undefined, the connector is disabled and the /slack route is not registered.
    */
   slack?: SlackConfig;
+  /**
+   * Minimum number of distinct approvers required for tier-3 runs (TIER3_APPROVAL_QUORUM).
+   * Unset defaults to 1 (single-approver — today's exact behavior for every existing tool).
+   * Set to 2 (or higher) to require a quorum of that many distinct approvers.
+   * Recorded immutably on action_runs.quorum_threshold at propose time, so config changes
+   * only affect future proposals.
+   */
+  tier3ApprovalQuorum: number;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -559,6 +567,19 @@ export function loadConfig(): GatewayConfig {
     };
   }
 
+  // Quorum threshold for tier-3 runs. Unset = 1 (preserves all current behavior).
+  const tier3QuorumRaw = get('TIER3_APPROVAL_QUORUM');
+  let tier3ApprovalQuorum = 1;
+  if (tier3QuorumRaw !== '') {
+    const parsed = Number(tier3QuorumRaw);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new Error(
+        `TIER3_APPROVAL_QUORUM has invalid value '${tier3QuorumRaw}'. Accepted: integer >= 1`,
+      );
+    }
+    tier3ApprovalQuorum = parsed;
+  }
+
   checkProductionGuards({
     agentToken: rawAgentToken,
     approverToken: rawApproverToken,
@@ -579,7 +600,7 @@ export function loadConfig(): GatewayConfig {
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,
     githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, executorEnabled,
-    receiptSigningKeys, slack,
+    receiptSigningKeys, slack, tier3ApprovalQuorum,
   };
 }
 

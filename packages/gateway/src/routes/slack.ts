@@ -3,7 +3,7 @@ import type { Pool } from 'pg';
 import { logger } from '../logger';
 import { verifySlackRequest } from '../connectors/slack/verify';
 import { resolveApprover } from '../connectors/slack/mapping';
-import { updateMessage } from '../connectors/slack/notify';
+import { updateMessage, updateMessageProgress } from '../connectors/slack/notify';
 import type { GatewayConfig, SlackConfig } from '../config';
 import type { ApprovalService } from '../services/ApprovalService';
 
@@ -103,6 +103,9 @@ export function slackRouter(
       }
       const bindingHash = rows[0].payload_hash;
 
+      const messageTs = extractMessageTs(payload);
+      const notifyCfg = { botToken: slackCfg.botToken, channelId: slackCfg.notificationChannelId };
+
       let decision: 'approved' | 'rejected';
       if (actionId === 'approve') {
         const result = await approvalService.approve({
@@ -115,6 +118,18 @@ export function slackRouter(
           case 'approved':
             decision = 'approved';
             break;
+          case 'vote_recorded':
+            // Quorum not yet met — update card to show progress and ack.
+            if (messageTs) {
+              updateMessageProgress(notifyCfg, messageTs, correlationId, identityId, result.votesSoFar, result.quorumThreshold).catch((err: unknown) => {
+                logger.warn({ err: (err as Error).message, correlationId }, 'slack: updateMessageProgress failed');
+              });
+            }
+            res.status(200).json({ text: `Vote recorded (${result.votesSoFar}/${result.quorumThreshold}).` });
+            return;
+          case 'duplicate_vote':
+            res.status(200).json({ text: 'You have already voted on this action.' });
+            return;
           case 'self_approval_forbidden':
             res.status(200).json({ text: 'Self-approval is not permitted.' });
             return;
@@ -148,9 +163,7 @@ export function slackRouter(
       }
 
       // Fire-and-forget: update the original Slack card to show the decision.
-      const messageTs = extractMessageTs(payload);
       if (messageTs) {
-        const notifyCfg = { botToken: slackCfg.botToken, channelId: slackCfg.notificationChannelId };
         updateMessage(notifyCfg, messageTs, correlationId, decision, identityId).catch((err: unknown) => {
           logger.warn({ err: (err as Error).message, correlationId }, 'slack: updateMessage failed');
         });

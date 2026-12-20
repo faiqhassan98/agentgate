@@ -44,6 +44,17 @@ export interface EvidenceRun {
   /** seq_nos in audit_events that belong to THIS run (ordered ascending). Used by the verifier to
    *  confirm the run's own events appear as a subsequence of the full chain window. */
   run_seq_nos: number[];
+  /**
+   * Quorum runs only (quorum_threshold > 1): all individual votes cast during quorum accumulation,
+   * in vote order. Each entry corresponds to a quorum_vote audit event in audit_events.
+   * Absent for single-approver runs.
+   */
+  quorum_votes?: Array<{
+    approver_id: string;
+    voted_at: string;
+    via: 'ui' | 'slack' | null;
+    seq_no: number;
+  }>;
 }
 
 export interface EmbeddedKey {
@@ -97,6 +108,15 @@ interface RunDbRow {
   ttl_expires_at: Date | null;
   approved_by: string | null;
   execution_result: unknown | null;
+  quorum_threshold: number;
+}
+
+interface QuorumVoteDbRow {
+  action_run_id: string;
+  approver_id: string;
+  via: 'ui' | 'slack' | null;
+  voted_at: Date;
+  seq_no: string | null;
 }
 
 interface AuditEventDbRow {
@@ -246,6 +266,37 @@ async function fetchAuditEvents(
   return result;
 }
 
+async function fetchQuorumVotes(
+  pool: Pool,
+  runIds: string[],
+): Promise<Map<string, QuorumVoteDbRow[]>> {
+  if (runIds.length === 0) return new Map();
+  const ph = runIds.map((_, i) => `$${i + 1}`).join(',');
+  // LEFT JOIN quorum_votes with the audit_events quorum_vote entry for the seq_no.
+  // We match on (action_run_id, approver_id) and event_type='quorum_vote'.
+  const { rows } = await pool.query<QuorumVoteDbRow>(
+    `SELECT qv.action_run_id, qv.approver_id, qv.via, qv.voted_at,
+            ae.seq_no
+     FROM quorum_votes qv
+     LEFT JOIN audit_events ae ON ae.action_run_id = qv.action_run_id
+                               AND ae.event_type = 'quorum_vote'
+                               AND ae.metadata->>'approver_id' = qv.approver_id
+     WHERE qv.action_run_id = ANY(ARRAY[${ph}]::uuid[])
+     ORDER BY qv.voted_at ASC`,
+    runIds,
+  );
+  const result = new Map<string, QuorumVoteDbRow[]>();
+  for (const r of rows) {
+    const existing = result.get(r.action_run_id);
+    if (existing) {
+      existing.push(r);
+    } else {
+      result.set(r.action_run_id, [r]);
+    }
+  }
+  return result;
+}
+
 async function fetchReceipts(
   pool: Pool,
   correlationIds: string[],
@@ -270,8 +321,9 @@ function buildEvidenceRun(
   auditWindow: BundleAuditEvent[],
   ownSeqNos: number[],
   receipt: StoredReceipt | null,
+  quorumVoteRows?: QuorumVoteDbRow[],
 ): EvidenceRun {
-  return {
+  const base: EvidenceRun = {
     correlation_id: run.correlation_id,
     tool_name: run.tool_name,
     action_class: run.action_class,
@@ -287,6 +339,15 @@ function buildEvidenceRun(
     audit_events: auditWindow,
     run_seq_nos: ownSeqNos,
   };
+  if (run.quorum_threshold > 1 && quorumVoteRows && quorumVoteRows.length > 0) {
+    base.quorum_votes = quorumVoteRows.map(v => ({
+      approver_id: v.approver_id,
+      voted_at: new Date(v.voted_at).toISOString(),
+      via: v.via,
+      seq_no: v.seq_no !== null ? Number(v.seq_no) : 0,
+    }));
+  }
+  return base;
 }
 
 async function appendEvidenceExportedEvents(
@@ -333,7 +394,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       const { rows } = await pool.query<RunDbRow>(
         `SELECT id, correlation_id, tool_name, action_class, actor_id, catalog_version,
                 risk_tier, current_state, payload_hash, ttl_expires_at, approved_by,
-                execution_result
+                execution_result, quorum_threshold
          FROM action_runs
          WHERE correlation_id = $1`,
         [correlationId],
@@ -342,9 +403,10 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       if (!run) return null;
       if (!(TERMINAL_STATES as ReadonlySet<string>).has(run.current_state)) return 'not_terminal';
 
-      const [auditMap, receiptMap] = await Promise.all([
+      const [auditMap, receiptMap, quorumVotesMap] = await Promise.all([
         fetchAuditEvents(pool, [run.id]),
         fetchReceipts(pool, [run.correlation_id]),
+        run.quorum_threshold > 1 ? fetchQuorumVotes(pool, [run.id]) : Promise.resolve(new Map<string, QuorumVoteDbRow[]>()),
       ]);
 
       const auditResult = auditMap.get(run.id) ?? { window: [], ownSeqNos: [] };
@@ -353,7 +415,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         bundle_kind: 'single_run',
         exported_at: new Date().toISOString(),
         key_id: null,
-        runs: [buildEvidenceRun(run, auditResult.window, auditResult.ownSeqNos, receiptMap.get(run.correlation_id) ?? null)],
+        runs: [buildEvidenceRun(run, auditResult.window, auditResult.ownSeqNos, receiptMap.get(run.correlation_id) ?? null, quorumVotesMap.get(run.id))],
         embedded_keys: embeddedKeys,
         signature: null,
       };
@@ -378,7 +440,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       const { rows } = await pool.query<RunDbRow>(
         `SELECT id, correlation_id, tool_name, action_class, actor_id, catalog_version,
                 risk_tier, current_state, payload_hash, ttl_expires_at, approved_by,
-                execution_result
+                execution_result, quorum_threshold
          FROM action_runs
          WHERE actor_id = $1
            AND created_at >= $2
@@ -391,9 +453,11 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       if (rows.length === 0) return 'no_runs';
       if (rows.length > MAX_RUNS) return 'too_many_runs';
 
-      const [auditMap, receiptMap] = await Promise.all([
+      const quorumRunIds = rows.filter(r => r.quorum_threshold > 1).map(r => r.id);
+      const [auditMap, receiptMap, quorumVotesMap] = await Promise.all([
         fetchAuditEvents(pool, rows.map(r => r.id)),
         fetchReceipts(pool, rows.map(r => r.correlation_id)),
+        quorumRunIds.length > 0 ? fetchQuorumVotes(pool, quorumRunIds) : Promise.resolve(new Map<string, QuorumVoteDbRow[]>()),
       ]);
 
       const bundle: EvidenceBundle = {
@@ -403,7 +467,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         key_id: null,
         runs: rows.map(run => {
           const ar = auditMap.get(run.id) ?? { window: [], ownSeqNos: [] };
-          return buildEvidenceRun(run, ar.window, ar.ownSeqNos, receiptMap.get(run.correlation_id) ?? null);
+          return buildEvidenceRun(run, ar.window, ar.ownSeqNos, receiptMap.get(run.correlation_id) ?? null, quorumVotesMap.get(run.id));
         }),
         embedded_keys: embeddedKeys,
         signature: null,

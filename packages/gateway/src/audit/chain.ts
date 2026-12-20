@@ -15,7 +15,8 @@ export type AuditEventType =
   | 'detail_viewed'
   | 'evidence_exported'
   | 'receipt_write_failed'
-  | 'identity_created' | 'identity_rotated' | 'identity_committed' | 'identity_disabled';
+  | 'identity_created' | 'identity_rotated' | 'identity_committed' | 'identity_disabled'
+  | 'quorum_vote';
 
 /** Sorted array for parity tests (DB constraint vs TypeScript union). */
 export const AUDIT_EVENT_TYPES: readonly AuditEventType[] = [
@@ -37,6 +38,7 @@ export const AUDIT_EVENT_TYPES: readonly AuditEventType[] = [
   'identity_rotated',
   'outcome_unknown',
   'proposed',
+  'quorum_vote',
   'receipt_write_failed',
   'rejected',
 ];

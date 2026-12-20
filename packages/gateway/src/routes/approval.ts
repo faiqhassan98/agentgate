@@ -28,6 +28,7 @@ export function approvalRouter(service: ApprovalService): express.Router {
         correlation_id: result.correlationId,
         ttl_expires_at: result.ttlExpiresAt,
         approved: result.approved,
+        ...(result.quorumThreshold !== undefined ? { quorum_threshold: result.quorumThreshold, votes_so_far: result.votesSoFar } : {}),
       });
     } catch (err) { next(err); }
   });
@@ -88,6 +89,8 @@ export function approvalRouter(service: ApprovalService): express.Router {
         case 'catalog_changed':        res.status(409).json({ error: ReasonCode.CATALOG_CHANGED }); return;
         case 'outcome_unknown':        res.status(409).json({ error: ReasonCode.OUTCOME_UNKNOWN }); return;
         case 'conflict':               res.status(409).json({ error: result.reason }); return;
+        case 'duplicate_vote':         res.status(409).json({ error: ReasonCode.DUPLICATE_VOTE }); return;
+        case 'vote_recorded':          res.status(202).json({ status: 'vote_recorded', votes_so_far: result.votesSoFar, quorum_threshold: result.quorumThreshold }); return;
         case 'approved':               res.status(200).json({ status: 'approved' }); return;
       }
     } catch (err) { next(err); }

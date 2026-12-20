@@ -28,6 +28,7 @@ interface ClaimedRun {
   actorId: string;
   idempotencyKey: string;
   catalogVersion: string | null;
+  quorumThreshold: number;
 }
 
 const BREAKER_ALLOW = `
@@ -47,11 +48,13 @@ async function findOne(
     payload_encrypted: Buffer; payload_key_id: string;
     payload_hash: string; actor_id: string;
     idempotency_key: string; catalog_version: string | null;
+    quorum_threshold: number;
   }>(
     `SELECT ar.id, ar.tool_name, ar.current_state,
             ar.payload_encrypted, ar.payload_key_id,
             ar.payload_hash, ar.actor_id,
-            ar.idempotency_key, ar.catalog_version
+            ar.idempotency_key, ar.catalog_version,
+            ar.quorum_threshold
      FROM action_runs ar
      LEFT JOIN circuit_breaker cb ON cb.tool_name = ar.tool_name
      WHERE ar.current_state = $1
@@ -74,6 +77,7 @@ async function findOne(
     actorId: row.actor_id,
     idempotencyKey: row.idempotency_key,
     catalogVersion: row.catalog_version,
+    quorumThreshold: Number(row.quorum_threshold),
   };
 }
 
@@ -170,6 +174,27 @@ export async function claimAndRun(
 
     // For approved runs: start_execution event (state machine verifies payloadHash).
     if (run.currentState === 'approved') {
+      // Defense in depth: re-validate quorum is still met before execution begins.
+      if (run.quorumThreshold > 1) {
+        const { rows: voteRows } = await client.query<{ cnt: string }>(
+          `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
+          [run.id],
+        );
+        const voteCount = Number(voteRows[0]!.cnt);
+        if (voteCount < run.quorumThreshold) {
+          await applyEventTx(
+            client, run.id,
+            { type: 'execution_failed', error: 'quorum not met at execution time' },
+            config,
+            { source: 'executor', reason: ReasonCode.QUORUM_NOT_MET },
+            undefined, undefined,
+            ReasonCode.QUORUM_NOT_MET,
+          );
+          await client.query('COMMIT');
+          return true;
+        }
+      }
+
       const startRes = await applyEventTx(
         client, run.id,
         { type: 'start_execution', payloadHash: rehashed },
