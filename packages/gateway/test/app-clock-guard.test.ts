@@ -42,6 +42,11 @@ const ALLOWLIST: ReadonlyArray<string> = [
   'routes/agents.ts:new Date(fromStr)',
   'routes/agents.ts:new Date(toStr)',
 
+  // Slack HMAC signature verifier — verifies that the Slack-provided timestamp is within
+  // 300 seconds of wall-clock time (replay guard). The timestamp comes FROM Slack, so this
+  // must use JS wall-clock; there is no DB-side anchor for a request timestamp check.
+  'connectors/slack/verify.ts:Math.floor(Date.now() / 1000)',
+
 ];
 
 function srcRoot(): string {

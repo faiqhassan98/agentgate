@@ -1,6 +1,7 @@
 import { timingSafeEqual, createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { ReceiptKeyPair } from './receipt/signer';
+import { parseApproverMap } from './connectors/slack/mapping';
 
 // ---- Key ring ---------------------------------------------------------------
 
@@ -35,6 +36,7 @@ const FILE_SUPPORTED_VARS = new Set([
   'AGENT_TOKEN', 'APPROVER_TOKEN', 'AUDIT_HMAC_KEYS', 'PAYLOAD_KEYS',
   'REDACTION_HMAC_KEY', 'TOKEN_HMAC_PEPPER', 'DATABASE_URL', 'DATABASE_URL_VERIFIER',
   'GITHUB_TOKEN', 'RECEIPT_SIGNING_KEYS',
+  'SLACK_SIGNING_SECRET', 'SLACK_SIGNING_SECRET_PREV', 'SLACK_BOT_TOKEN',
 ]);
 
 /**
@@ -60,6 +62,17 @@ export function resolveSecret(name: string): string | undefined {
     }
   }
   return direct !== undefined ? direct.trim() || undefined : undefined;
+}
+
+// ---- SlackConfig ------------------------------------------------------------
+
+export interface SlackConfig {
+  signingSecret: string;
+  signingSecretPrev?: string;
+  botToken: string;
+  notificationChannelId: string;
+  /** Maps Slack user IDs to gateway identity IDs. Parsed from SLACK_APPROVER_MAP. */
+  approverMap: Map<string, string>;
 }
 
 // ---- GatewayConfig ----------------------------------------------------------
@@ -143,6 +156,11 @@ export interface GatewayConfig {
    * remain verifiable via GET /receipt-keys.
    */
   receiptSigningKeys?: KeyRing<ReceiptKeyPair>;
+  /**
+   * Slack approval connector config (SLACK_CONNECTOR_ENABLED=true + required vars).
+   * When undefined, the connector is disabled and the /slack route is not registered.
+   */
+  slack?: SlackConfig;
 }
 
 // ---- loadConfig -------------------------------------------------------------
@@ -513,6 +531,34 @@ export function loadConfig(): GatewayConfig {
     receiptSigningKeys = parseReceiptKeyRing(receiptKeysRaw, receiptActiveId);
   }
 
+  // Slack approval connector (optional, default disabled).
+  let slack: SlackConfig | undefined;
+  const slackEnabledRaw = get('SLACK_CONNECTOR_ENABLED').toLowerCase();
+  if (slackEnabledRaw !== '' && slackEnabledRaw !== 'true' && slackEnabledRaw !== 'false') {
+    throw new Error(
+      `SLACK_CONNECTOR_ENABLED has invalid value '${get('SLACK_CONNECTOR_ENABLED')}'. Accepted: true | false`,
+    );
+  }
+  if (slackEnabledRaw === 'true') {
+    const slackSigningSecret = resolveSecret('SLACK_SIGNING_SECRET');
+    const slackBotToken = resolveSecret('SLACK_BOT_TOKEN');
+    const slackChannelId = get('SLACK_NOTIFICATION_CHANNEL_ID');
+    const slackApproverMapRaw = get('SLACK_APPROVER_MAP');
+    if (!slackSigningSecret) throw new Error('SLACK_SIGNING_SECRET is required when SLACK_CONNECTOR_ENABLED=true');
+    if (!slackBotToken) throw new Error('SLACK_BOT_TOKEN is required when SLACK_CONNECTOR_ENABLED=true');
+    if (!slackChannelId) throw new Error('SLACK_NOTIFICATION_CHANNEL_ID is required when SLACK_CONNECTOR_ENABLED=true');
+    if (!slackApproverMapRaw) throw new Error('SLACK_APPROVER_MAP is required when SLACK_CONNECTOR_ENABLED=true');
+    const slackSigningSecretPrev = resolveSecret('SLACK_SIGNING_SECRET_PREV');
+    const approverMap = parseApproverMap(slackApproverMapRaw);
+    slack = {
+      signingSecret: slackSigningSecret,
+      signingSecretPrev: slackSigningSecretPrev,
+      botToken: slackBotToken,
+      notificationChannelId: slackChannelId,
+      approverMap,
+    };
+  }
+
   checkProductionGuards({
     agentToken: rawAgentToken,
     approverToken: rawApproverToken,
@@ -533,7 +579,7 @@ export function loadConfig(): GatewayConfig {
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,
     githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, executorEnabled,
-    receiptSigningKeys,
+    receiptSigningKeys, slack,
   };
 }
 

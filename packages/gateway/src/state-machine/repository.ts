@@ -122,15 +122,17 @@ export async function applyEventTx(
 /**
  * High-level wrapper: opens its own transaction, calls applyEventTx, then
  * commits on success or rolls back on failure / error.
+ * extraMetadata is merged into the audit event's metadata (e.g. via: 'slack').
  */
 export async function applyEvent(
   pool: Pool, runId: string, ev: RepositoryEvent, repoConfig: RepoConfig,
   clock?: Clock,
+  extraMetadata?: Record<string, unknown>,
 ): Promise<ApplyResult> {
   const client = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
-    const result = await applyEventTx(client, runId, ev, repoConfig, undefined, undefined, clock);
+    const result = await applyEventTx(client, runId, ev, repoConfig, extraMetadata, undefined, clock);
     if (result.ok) {
       await client.query('COMMIT');
     } else {

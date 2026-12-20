@@ -18,6 +18,7 @@ import type { Clock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
 import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } from '../policy/limits';
 import { coalesceNow, intervalSecs } from '../db/time';
+import { postPendingRun } from '../connectors/slack/notify';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -153,6 +154,17 @@ async function propose(
     await client.query('COMMIT');
 
     if (result.state === 'pending_approval') {
+      if (config.slack) {
+        const slackNotifyCfg = { botToken: config.slack.botToken, channelId: config.slack.notificationChannelId };
+        postPendingRun(slackNotifyCfg, {
+          correlationId: run.correlation_id,
+          toolName,
+          actorId,
+          ttlExpiresAt: run.ttl_expires_at,
+        }).catch((err: unknown) => {
+          logger.error({ err: (err as Error).message, correlationId: run.correlation_id }, 'slack: postPendingRun unexpected error');
+        });
+      }
       return { kind: 'pending_approval', correlationId: run.correlation_id, ttlExpiresAt: run.ttl_expires_at };
     }
     if (result.state === 'blocked') {

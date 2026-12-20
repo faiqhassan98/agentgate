@@ -15,6 +15,7 @@ import { auditRouter, circuitBreakersRouter } from './routes/audit';
 import { catalogRouter } from './routes/catalog';
 import { receiptKeysRouter } from './routes/receiptKeys';
 import { agentsRouter } from './routes/agents';
+import { slackRouter } from './routes/slack';
 import { createActionService } from './services/ActionService';
 import { createApprovalService } from './services/ApprovalService';
 import { createEvidenceService } from './services/EvidenceService';
@@ -81,6 +82,12 @@ export function createApp(
 
   // /receipt-keys is public: serves public key material only, no secrets.
   app.use('/receipt-keys', receiptKeysRouter(config.receiptSigningKeys));
+
+  // /slack: Slack interactive-components webhook (pre-auth, uses HMAC-based auth).
+  // Registered before preAuthAdmission so the URL-encoded body is not rejected as non-JSON.
+  if (config.slack) {
+    app.use('/slack', slackRouter(pool, config, config.slack, approvalService));
+  }
 
   // /ready: readiness probe — checks DB connectivity and catalog. Use for K8s readinessProbe.
   // /health is for liveness (always 200 if the process is up);

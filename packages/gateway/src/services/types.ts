@@ -51,6 +51,7 @@ export interface ApproveInput {
   approverId: string;
   correlationId: string;
   bindingHash: string;
+  via?: 'ui' | 'slack';
 }
 
 export type ApproveResult =
@@ -67,6 +68,7 @@ export type ApproveResult =
 export interface RejectInput {
   approverId: string;
   correlationId: string;
+  via?: 'ui' | 'slack';
 }
 
 export type RejectResult =

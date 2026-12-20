@@ -223,7 +223,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
     type: 'approve',
     approverId: input.approverId,
     payloadHash: input.bindingHash,
-  }, config, clock);
+  }, config, clock, input.via ? { via: input.via } : undefined);
 
   if (!result.ok) {
     if (result.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return { kind: 'self_approval_forbidden' };
@@ -338,7 +338,7 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
   const result = await applyEvent(pool, run.id, {
     type: 'reject',
     approverId: input.approverId,
-  }, config);
+  }, config, undefined, input.via ? { via: input.via } : undefined);
 
   if (!result.ok) return { kind: 'conflict', reason: result.reason };
 
