@@ -298,6 +298,11 @@ export function loadConfig(): GatewayConfig {
   const get = (k: string): string => (resolveSecret(k) ?? '');
 
   const identityModeRaw = get('IDENTITY_TABLE_MODE');
+  if (identityModeRaw !== '' && identityModeRaw !== 'env' && identityModeRaw !== 'db') {
+    throw new Error(
+      `IDENTITY_TABLE_MODE has invalid value '${identityModeRaw}'. Accepted: env | db`,
+    );
+  }
   const identityMode: 'env' | 'db' = identityModeRaw === 'db' ? 'db' : 'env';
 
   if (identityMode === 'db') {
@@ -482,7 +487,13 @@ export function loadConfig(): GatewayConfig {
     throw new Error('CIRCUIT_BREAKER_RESET_SECONDS must be a positive integer');
   }
 
-  const executorEnabled = get('EXECUTOR_ENABLED').toLowerCase() !== 'false';
+  const executorEnabledRaw = get('EXECUTOR_ENABLED').toLowerCase();
+  if (executorEnabledRaw !== '' && executorEnabledRaw !== 'true' && executorEnabledRaw !== 'false') {
+    throw new Error(
+      `EXECUTOR_ENABLED has invalid value '${get('EXECUTOR_ENABLED')}'. Accepted: true | false`,
+    );
+  }
+  const executorEnabled = executorEnabledRaw !== 'false';
 
   // Boot guard: executor enabled with no token → refuse to boot regardless of NODE_ENV.
   // A missing token means every approved run would get "Bearer undefined" sent to GitHub (401).

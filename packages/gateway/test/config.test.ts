@@ -173,6 +173,63 @@ describe('loadConfig — production boot guards', () => {
     // BASE_ENV already includes GITHUB_TOKEN; EXECUTOR_ENABLED defaults to true
     expect(() => loadConfig()).not.toThrow();
   });
+
+  // ---------------------------------------------------------------------------
+  // IDENTITY_TABLE_MODE enum validation
+  // ---------------------------------------------------------------------------
+
+  it('throws when IDENTITY_TABLE_MODE is a typo (databse)', () => {
+    setEnv({});
+    process.env['IDENTITY_TABLE_MODE'] = 'databse';
+    expect(() => loadConfig()).toThrow(/IDENTITY_TABLE_MODE.*databse.*env.*db/i);
+  });
+
+  it('throws when IDENTITY_TABLE_MODE is wrong case (DB)', () => {
+    // Validation is case-sensitive: 'DB' is not a recognised value.
+    setEnv({});
+    process.env['IDENTITY_TABLE_MODE'] = 'DB';
+    expect(() => loadConfig()).toThrow(/IDENTITY_TABLE_MODE.*DB.*env.*db/i);
+  });
+
+  it('defaults to env when IDENTITY_TABLE_MODE is unset — no throw', () => {
+    setEnv({});
+    // IDENTITY_TABLE_MODE absent → silent default to 'env'
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('loads cleanly when IDENTITY_TABLE_MODE=db with no conflicting env vars', () => {
+    setEnv({
+      IDENTITY_TABLE_MODE: 'db',
+      AGENT_TOKEN: undefined,
+      APPROVER_TOKEN: undefined,
+      AGENT_ID: undefined,
+      APPROVER_ID: undefined,
+      TOKEN_HMAC_PEPPER: 'prod-token-hmac-pepper-at-least-32ch',
+    });
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  // ---------------------------------------------------------------------------
+  // EXECUTOR_ENABLED enum validation
+  // ---------------------------------------------------------------------------
+
+  it('throws when EXECUTOR_ENABLED=off', () => {
+    setEnv({});
+    process.env['EXECUTOR_ENABLED'] = 'off';
+    expect(() => loadConfig()).toThrow(/EXECUTOR_ENABLED.*off.*true.*false/i);
+  });
+
+  it('disables executor when EXECUTOR_ENABLED=false — no throw even without GITHUB_TOKEN', () => {
+    setEnv({ GITHUB_TOKEN: undefined });
+    process.env['EXECUTOR_ENABLED'] = 'false';
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('defaults executor to enabled when EXECUTOR_ENABLED is unset (requires GITHUB_TOKEN)', () => {
+    setEnv({ GITHUB_TOKEN: undefined });
+    // EXECUTOR_ENABLED absent → defaults to true → boot guard fires
+    expect(() => loadConfig()).toThrow(/GITHUB_TOKEN.*GITHUB_TOKEN_FILE.*EXECUTOR_ENABLED/);
+  });
 });
 
 describe('resolveSecret — _FILE support', () => {
