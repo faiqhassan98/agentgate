@@ -21,8 +21,9 @@
  */
 
 import { readFileSync, existsSync } from 'node:fs';
-import { createPublicKey } from 'node:crypto';
+import { createPublicKey, verify } from 'node:crypto';
 import { verifyReceiptSig } from '../receipt/signer';
+import { canonicalize } from '../audit/canonical';
 import type { ApprovalReceipt, StoredReceipt } from '../receipt/types';
 import type { EvidenceBundle, BundleAuditEvent, EmbeddedKey } from '../services/EvidenceService';
 
@@ -106,6 +107,11 @@ function isEvidenceBundle(v: unknown): v is EvidenceBundle {
   if (typeof b['exported_at'] !== 'string') return false;
   if (!Array.isArray(b['runs'])) return false;
   if (!Array.isArray(b['embedded_keys'])) return false;
+  // signature and key_id are optional (absent in unsigned bundles) or nullable
+  const sig = b['signature'];
+  if (sig !== undefined && sig !== null && typeof sig !== 'string') return false;
+  const kid = b['key_id'];
+  if (kid !== undefined && kid !== null && typeof kid !== 'string') return false;
   for (const run of b['runs'] as unknown[]) {
     if (typeof run !== 'object' || run === null) return false;
     const r = run as Record<string, unknown>;
@@ -185,9 +191,28 @@ export interface RunVerifyEvidenceResult {
 }
 
 interface FailResult {
-  run_index: number;
+  run_index?: number;
   reason: string;
   detail: string;
+}
+
+function verifyBundleSig(bundle: EvidenceBundle, publicKeyDer: Buffer): boolean {
+  const sig = bundle.signature;
+  if (!sig) return false;
+  try {
+    const pubKey = createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
+    const bundleBody: Omit<EvidenceBundle, 'signature'> = {
+      v: bundle.v,
+      bundle_kind: bundle.bundle_kind,
+      exported_at: bundle.exported_at,
+      key_id: bundle.key_id,
+      runs: bundle.runs,
+      embedded_keys: bundle.embedded_keys,
+    };
+    return verify(null, Buffer.from(canonicalize(bundleBody)), pubKey, Buffer.from(sig, 'base64url'));
+  } catch {
+    return false;
+  }
 }
 
 function verifyRun(
@@ -336,7 +361,44 @@ export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenc
     }
   }
   // If neither --key-file nor --trust-embedded-keys: resolvedKeys stays null.
-  // Runs with receipts will fail with NO_TRUSTED_KEY.
+
+  // Bundle-level signature check — unconditional for signed bundles, before any per-run logic.
+  if (bundle.signature != null) {
+    if (resolvedKeys === null) {
+      return {
+        exitCode: 1,
+        output: JSON.stringify({
+          ok: false,
+          reason: 'NO_TRUSTED_KEY',
+          detail: 'bundle has a signature but no trusted public key was provided; use --key-file or --trust-embedded-keys',
+        }),
+        warnings,
+      };
+    }
+    const bundleKeyId = bundle.key_id;
+    if (!bundleKeyId || !resolvedKeys.has(bundleKeyId)) {
+      return {
+        exitCode: 1,
+        output: JSON.stringify({
+          ok: false,
+          reason: 'SIG_KEY_NOT_FOUND',
+          detail: `bundle.key_id '${String(bundleKeyId)}' not found in provided keys`,
+        }),
+        warnings,
+      };
+    }
+    if (!verifyBundleSig(bundle, resolvedKeys.get(bundleKeyId)!)) {
+      return {
+        exitCode: 1,
+        output: JSON.stringify({
+          ok: false,
+          reason: 'BUNDLE_SIG_INVALID',
+          detail: 'bundle-level Ed25519 signature is invalid — bundle content may have been tampered',
+        }),
+        warnings,
+      };
+    }
+  }
 
   // Verify each run in order
   for (let i = 0; i < bundle.runs.length; i++) {

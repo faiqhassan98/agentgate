@@ -1,10 +1,12 @@
 import type { Pool, PoolClient } from 'pg';
-import { createPublicKey } from 'node:crypto';
+import { createPublicKey, createPrivateKey, sign } from 'node:crypto';
 import { logger } from '../logger';
-import type { GatewayConfig } from '../config';
+import type { GatewayConfig, KeyRing } from '../config';
 import type { StoredReceipt, ApprovalReceipt } from '../receipt/types';
+import type { ReceiptKeyPair } from '../receipt/signer';
 import { batchFlush } from '../audit/writer';
 import { TERMINAL_STATES } from '../state-machine/machine';
+import { canonicalize } from '../audit/canonical';
 
 // ---------------------------------------------------------------------------
 // Bundle types (exported for CLI and route use)
@@ -48,8 +50,29 @@ export interface EvidenceBundle {
   v: 1;
   bundle_kind: 'single_run' | 'agent_range';
   exported_at: string;
+  /** key_id of the Ed25519 key used to sign the bundle; null when signing not configured. */
+  key_id: string | null;
   runs: EvidenceRun[];
   embedded_keys: EmbeddedKey[];
+  /** Ed25519 signature over canonicalize({v,bundle_kind,exported_at,key_id,runs,embedded_keys}). */
+  signature: string | null;
+}
+
+/**
+ * Signs the bundle body (everything except the `signature` field itself) using
+ * the active key in `keyRing`. Returns the base64url signature string.
+ * Exported so tests can produce signed bundles without going through the HTTP layer.
+ */
+export function signBundle(
+  body: Omit<EvidenceBundle, 'signature'>,
+  keyRing: KeyRing<ReceiptKeyPair>,
+): string {
+  const keyId = keyRing.activeKeyId;
+  const pair = keyRing.keys.get(keyId);
+  if (!pair) throw new Error(`bundle signer: key '${keyId}' not in key ring`);
+  const privKey = createPrivateKey({ key: pair.privateKey, format: 'der', type: 'pkcs8' });
+  const sigBuf = sign(null, Buffer.from(canonicalize(body)), privKey);
+  return sigBuf.toString('base64url');
 }
 
 // ---------------------------------------------------------------------------
@@ -250,9 +273,19 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         v: 1,
         bundle_kind: 'single_run',
         exported_at: new Date().toISOString(),
+        key_id: null,
         runs: [buildEvidenceRun(run, auditMap.get(run.id) ?? [], receiptMap.get(run.correlation_id) ?? null)],
         embedded_keys: embeddedKeys,
+        signature: null,
       };
+      if (config.receiptSigningKeys) {
+        bundle.key_id = config.receiptSigningKeys.activeKeyId;
+        bundle.signature = signBundle(
+          { v: bundle.v, bundle_kind: bundle.bundle_kind, exported_at: bundle.exported_at,
+            key_id: bundle.key_id, runs: bundle.runs, embedded_keys: bundle.embedded_keys },
+          config.receiptSigningKeys,
+        );
+      }
 
       appendEvidenceExportedEvents(pool, config, [run], 'single_run', exporterId).catch((err: unknown) => {
         logger.error({ correlationId, err: (err as Error).message }, 'evidence export audit: unexpected error');
@@ -288,13 +321,23 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         v: 1,
         bundle_kind: 'agent_range',
         exported_at: new Date().toISOString(),
+        key_id: null,
         runs: rows.map(run => buildEvidenceRun(
           run,
           auditMap.get(run.id) ?? [],
           receiptMap.get(run.correlation_id) ?? null,
         )),
         embedded_keys: embeddedKeys,
+        signature: null,
       };
+      if (config.receiptSigningKeys) {
+        bundle.key_id = config.receiptSigningKeys.activeKeyId;
+        bundle.signature = signBundle(
+          { v: bundle.v, bundle_kind: bundle.bundle_kind, exported_at: bundle.exported_at,
+            key_id: bundle.key_id, runs: bundle.runs, embedded_keys: bundle.embedded_keys },
+          config.receiptSigningKeys,
+        );
+      }
 
       appendEvidenceExportedEvents(pool, config, rows, 'agent_range', exporterId).catch((err: unknown) => {
         logger.error({ actorId, err: (err as Error).message }, 'evidence export audit: unexpected error');

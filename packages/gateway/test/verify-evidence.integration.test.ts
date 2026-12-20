@@ -25,6 +25,7 @@ import { signReceipt } from '../src/receipt/signer';
 import type { ReceiptKeyPair } from '../src/receipt/signer';
 import type { ApprovalReceipt } from '../src/receipt/types';
 import { runVerifyEvidence } from '../src/cli/verify-evidence';
+import { signBundle } from '../src/services/EvidenceService';
 import type { EvidenceBundle } from '../src/services/EvidenceService';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -133,6 +134,7 @@ function makeValidBundle(opts: {
   withReceipt?: boolean;
   auditEventCount?: number;
   bundleKind?: 'single_run' | 'agent_range';
+  currentState?: string;
 }): EvidenceBundle {
   const correlationId = opts.correlationId ?? 'test-corr-id';
   const toolName      = opts.toolName      ?? SEED_TOOL;
@@ -151,6 +153,7 @@ function makeValidBundle(opts: {
     v: 1,
     bundle_kind: opts.bundleKind ?? 'single_run',
     exported_at: '2026-01-01T00:00:00.000Z',
+    key_id: null,       // unsigned — bundle sig check is skipped for null
     runs: [{
       correlation_id:  correlationId,
       tool_name:       toolName,
@@ -158,7 +161,7 @@ function makeValidBundle(opts: {
       actor_id:        AGENT_ID,
       catalog_version: null,
       risk_tier:       2,
-      current_state:   'approved',
+      current_state:   opts.currentState ?? 'executed',
       payload_hash:    'a'.repeat(64),
       ttl_expires_at:  null,
       approved_by:     APPROVER_ID,
@@ -167,7 +170,20 @@ function makeValidBundle(opts: {
       audit_events:    events,
     }],
     embedded_keys: [{ key_id: 'rk1', spki_pem: spkiPem }],
+    signature: null,    // unsigned
   };
+}
+
+/** Produces a bundle signed with testKeyRing — bundle sig check will run for these. */
+function makeSignedBundle(opts: Parameters<typeof makeValidBundle>[0]): EvidenceBundle {
+  const bundle = makeValidBundle(opts);
+  bundle.key_id = testKeyRing.activeKeyId;
+  bundle.signature = signBundle(
+    { v: bundle.v, bundle_kind: bundle.bundle_kind, exported_at: bundle.exported_at,
+      key_id: bundle.key_id, runs: bundle.runs, embedded_keys: bundle.embedded_keys },
+    testKeyRing,
+  );
+  return bundle;
 }
 
 function writeBundleFile(bundle: unknown): string {
@@ -428,6 +444,101 @@ describe('runVerifyEvidence — tamper matrix', () => {
     const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true });
     expect(result.exitCode).toBe(0);
   });
+
+  // ---------------------------------------------------------------------------
+  // Bundle-level signature tests (new: previously-unprotected fields)
+  // These use makeSignedBundle() — bundle.signature is non-null, so the
+  // bundle-level check runs before any per-run checks.
+  // ---------------------------------------------------------------------------
+
+  it('18. signed bundle, tamper action_class → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({});
+    bundle.runs[0]!.action_class = 'read'; // was 'write'
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('19. signed bundle, tamper actor_id → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({});
+    bundle.runs[0]!.actor_id = 'different-actor';
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('20. signed bundle, tamper risk_tier → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({});
+    bundle.runs[0]!.risk_tier = 1; // was 2
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('21. signed bundle, tamper current_state → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({});
+    bundle.runs[0]!.current_state = 'approved'; // was 'executed'
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('22. signed bundle, tamper execution_result → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({});
+    bundle.runs[0]!.execution_result = { injected: true };
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('23. signed bundle, tamper approved_by → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({});
+    bundle.runs[0]!.approved_by = 'different-approver';
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('24. signed bundle, tamper run-level payload_hash → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({});
+    bundle.runs[0]!.payload_hash = 'b'.repeat(64); // was 'a'.repeat(64)
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('25. signed blocked run (receipt: null), tamper current_state → exit 1, BUNDLE_SIG_INVALID', () => {
+    const bundle = makeSignedBundle({ withReceipt: false, currentState: 'blocked' });
+    expect(bundle.runs[0]!.receipt).toBeNull();
+    bundle.runs[0]!.current_state = 'executed'; // tamper the terminal state
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
+  });
+
+  it('26. signed bundle, no --key-file, no --trust-embedded-keys → exit 1, NO_TRUSTED_KEY (fires at bundle level)', () => {
+    // receipt: null — no per-run receipt check, but bundle sig check still fires
+    const bundle = makeSignedBundle({ withReceipt: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { reason: string };
+    expect(out.reason).toBe('NO_TRUSTED_KEY');
+  });
+
+  it('27. signed bundle + --trust-embedded-keys → exit 0, warning on stderr', () => {
+    const bundle = makeSignedBundle({});
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true });
+    expect(result.exitCode).toBe(0);
+    expect(result.warnings.some(w => w.includes('WARNING'))).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -457,7 +568,7 @@ describe('runVerifyEvidence — real export from endpoint', () => {
     expect(out.runs).toBe(1);
   });
 
-  it('tamper receipt signature in real bundle → exit 1, SIG_INVALID', async () => {
+  it('tamper any field in real signed bundle → exit 1, BUNDLE_SIG_INVALID', async () => {
     const { correlationId } = await createApprovedRun();
 
     const exportRes = await request(makeApp())
@@ -466,6 +577,7 @@ describe('runVerifyEvidence — real export from endpoint', () => {
     expect(exportRes.status).toBe(200);
 
     const bundle = exportRes.body as EvidenceBundle;
+    // Tamper the per-run receipt signature — the bundle-level sig catches it first
     if (bundle.runs[0]?.receipt) {
       bundle.runs[0].receipt.signature = 'A'.repeat(88);
     }
@@ -474,7 +586,7 @@ describe('runVerifyEvidence — real export from endpoint', () => {
     const result = runVerifyEvidence({ bundleFile, keyFile, trustEmbedded: false });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
-    expect(out.reason).toBe('SIG_INVALID');
+    expect(out.reason).toBe('BUNDLE_SIG_INVALID');
   });
 });
 
