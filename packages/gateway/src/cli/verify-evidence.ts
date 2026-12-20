@@ -425,8 +425,25 @@ function main(): void {
   if (!opts) {
     process.stderr.write(
       'Usage: verify-evidence <bundle.json> [--key-file <path>] [--trust-embedded-keys]\n\n' +
-      "WARNING: --trust-embedded-keys trusts the bundle's own embedded public key.\n" +
-      'Use --key-file with an independently obtained key for verified results.\n',
+      'Verification layers (in order):\n' +
+      '  1. Bundle-level Ed25519 signature (when bundle.signature is present) — checked\n' +
+      '     unconditionally before any per-run logic. Covers every field: action_class,\n' +
+      '     actor_id, risk_tier, current_state, execution_result, approved_by,\n' +
+      '     payload_hash, audit_events, and receipt fields. Reason: BUNDLE_SIG_INVALID.\n' +
+      '  2. Per-run audit-chain link consistency — seq_no contiguity and\n' +
+      '     event_hash/prev_event_hash chain linkage. Reasons: CHAIN_GAP, CHAIN_BREAK.\n' +
+      '  3. Per-run receipt Ed25519 signature (when receipt is present) — plus\n' +
+      '     correlation_id/tool_name/catalog_version cross-checks.\n' +
+      '     Reasons: SIG_INVALID, SIG_KEY_NOT_FOUND, RECEIPT_MISMATCH_*.\n\n' +
+      'Key resolution (--key-file takes precedence over --trust-embedded-keys):\n' +
+      '  --key-file <path>        PEM file with one or more trusted public keys.\n' +
+      '                           Each key may be preceded by "# key_id: <id>".\n' +
+      '  --trust-embedded-keys    Use keys from bundle.embedded_keys.\n' +
+      '                           Without a flag: signed bundles fail with NO_TRUSTED_KEY.\n\n' +
+      'Exit codes: 0 = all checks pass, 1 = verification failed, 2 = usage/parse error.\n\n' +
+      "WARNING: --trust-embedded-keys trusts the bundle's own claim about its signing key\n" +
+      'without independent verification. Use only for local inspection, never as proof\n' +
+      'for compliance or dispute resolution.\n',
     );
     process.exit(2);
   }

@@ -232,6 +232,46 @@ Never delete old entries from `RECEIPT_SIGNING_KEYS`. To rotate, generate a new 
 
 If the DB insert or signing step fails after a successful approve/reject, the approval is **not** rolled back. The failure is logged and recorded as a `receipt_write_failed` audit event in the tamper-evident chain.
 
+## Auditor Button — evidence packs
+
+An evidence pack bundles everything needed for offline verification of a completed run: the run record, its full audit-event chain slice, and the per-run approval receipt (if one exists). It is exported as a single JSON file and verified entirely offline — no database, no credentials.
+
+### Exporting evidence
+
+```
+GET /actions/:correlationId/evidence     (approver token required)
+GET /agents/:agentId/evidence?from=&to=  (approver token; ISO-8601 timestamps; max 30 days / 500 runs)
+```
+
+Returns an `EvidenceBundle` JSON object. Save it to disk for archival or offline verification.
+
+### Offline verification
+
+```bash
+# Build first: npm run build
+npm run verify-evidence -- bundle.json --key-file /path/to/pubkeys.pem
+```
+
+**Exit codes**: 0 = all checks passed, 1 = verification failed (JSON on stdout with reason code), 2 = usage/parse error.
+
+Verification runs in two layers:
+
+1. **Bundle-level Ed25519 signature** (checked first, when `bundle.signature` is present) — covers every field in every run including `action_class`, `actor_id`, `risk_tier`, `current_state`, `execution_result`, `approved_by`, the run-level `payload_hash`, and the full `audit_events` array. Any field rewritten after export is caught here with reason `BUNDLE_SIG_INVALID`.
+2. **Per-run checks** — audit-chain link consistency (`CHAIN_GAP`, `CHAIN_BREAK`) and, when a receipt is present, its Ed25519 signature and field cross-checks (`SIG_INVALID`, `RECEIPT_MISMATCH_*`).
+
+**Reason codes**: `BUNDLE_SIG_INVALID`, `BUNDLE_VERSION`, `BUNDLE_SCHEMA`, `NO_TRUSTED_KEY`, `SIG_KEY_NOT_FOUND`, `CHAIN_GAP`, `CHAIN_BREAK`, `SIG_INVALID`, `RECEIPT_MISMATCH_CORRELATION_ID`, `RECEIPT_MISMATCH_TOOL_NAME`, `RECEIPT_MISMATCH_CATALOG_VERSION`.
+
+### Key flags
+
+| Flag | Behaviour |
+|------|-----------|
+| `--key-file <path>` | PEM file of independently obtained trusted public keys. Each key may be preceded by `# key_id: <id>`. Takes precedence over embedded keys. |
+| `--trust-embedded-keys` | Use `bundle.embedded_keys` from the bundle itself. Prints a mandatory warning. Use only for quick local inspection, never as compliance or dispute proof. |
+
+Without either flag, any signed bundle fails with `NO_TRUSTED_KEY` — including `blocked` runs that carry no per-run receipt.
+
+> **Important — unsigned deployments have no tamper protection.** When `RECEIPT_SIGNING_KEYS` is not configured, `bundle.key_id` and `bundle.signature` are `null` on every exported bundle and the bundle-level signature check is skipped entirely. Only the internal chain-link self-consistency check runs, which an attacker who controls the exported file can trivially satisfy without the HMAC key. Treat unsigned bundles as informational only, never as compliance or dispute evidence.
+
 ## Known limits (so far)
 
 - A DB superuser can still drop the triggers. The HMAC key makes that rewrite *detectable*;
