@@ -3,7 +3,9 @@
  * Tests run against the real Postgres container (via resetAndMigrate).
  * @group integration
  */
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
+import { writeFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { Pool } from 'pg';
 import { join } from 'node:path';
 import request from 'supertest';
@@ -18,6 +20,7 @@ import { ReasonCode } from '../src/errors/codes';
 import { encryptPayload, makeAad } from '../src/crypto/payload';
 import { bindingHash } from '../src/audit/canonical';
 import { adminSeed } from './helpers/adminSeed';
+import { runVerifyEvidence } from '../src/cli/verify-evidence';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -36,6 +39,7 @@ const SLACK_USER_ID = 'U12345';
 let pool: Pool;
 let config: GatewayConfig;
 let catalog: ToolCatalog;
+let tmpDir: string;
 
 const escalatePolicy: PolicyFn = async () => ({
   event: { type: 'policy_escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION },
@@ -93,6 +97,12 @@ function slackHeaders(body: string, nowSecs = Math.floor(Date.now() / 1000), sec
 function makeApp() {
   return createApp(config, pool, catalog, escalatePolicy);
 }
+function approverHeaders() { return { Authorization: `Bearer ${APPROVER_TOKEN}` }; }
+function writeBundleFile(bundle: unknown): string {
+  const f = join(tmpDir, `bundle-${randomUUID()}.json`);
+  writeFileSync(f, JSON.stringify(bundle));
+  return f;
+}
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -114,6 +124,13 @@ beforeAll(async () => {
   process.env.SLACK_BOT_TOKEN           = 'xoxb-test-placeholder';
   process.env.SLACK_NOTIFICATION_CHANNEL_ID = SLACK_CHANNEL;
   process.env.SLACK_APPROVER_MAP        = `${SLACK_USER_ID}:${APPROVER_ID}`;
+
+  tmpDir = mkdtempSync(join(tmpdir(), 'slack-int-test-'));
+  const { privateKey } = generateKeyPairSync('ed25519', {
+    privateKeyEncoding: { type: 'pkcs8', format: 'der' },
+  });
+  process.env.RECEIPT_SIGNING_KEYS          = `rk1:${Buffer.from(privateKey as unknown as ArrayBuffer).toString('base64url')}`;
+  process.env.RECEIPT_SIGNING_ACTIVE_KEY_ID = 'rk1';
 
   config  = loadConfig();
   pool    = new Pool({ connectionString: DB_URL });
@@ -272,6 +289,156 @@ it('POST /slack/interactive when mapped identity ≠ config.approverId → 200 n
     [correlationId],
   );
   expect(rows[0]?.current_state).toBe('pending_approval');
+});
+
+// ---------------------------------------------------------------------------
+// Test 9: full happy-path — reject via Slack → evidence exports → runVerifyEvidence exits 0
+// (via:slack visible in audit trail inside the bundle)
+// ---------------------------------------------------------------------------
+it('POST /slack/interactive reject → evidence bundle exports and runVerifyEvidence exits 0, via:slack in audit trail', async () => {
+  const { correlationId } = await seedPendingRun();
+  const body = makeSlackBody(correlationId, 'reject');
+  const res = await request(makeApp())
+    .post('/slack/interactive')
+    .set(slackHeaders(body))
+    .send(body);
+  expect(res.status).toBe(200);
+  expect(res.body.text).toContain('rejected');
+
+  // Wait for the async receipt write to complete.
+  await new Promise(r => setTimeout(r, 150));
+
+  // rejected is a terminal state — evidence endpoint is now accessible.
+  const exportRes = await request(makeApp())
+    .get(`/actions/${correlationId}/evidence`)
+    .set(approverHeaders());
+  expect(exportRes.status).toBe(200);
+
+  // audit_events is the full chain window; filter to own events via run_seq_nos.
+  type AuditEvent = { seq_no: number; event_type: string; meta: Record<string, unknown> | null };
+  type BundleRun = { audit_events: AuditEvent[]; run_seq_nos: number[] };
+  const bundle = exportRes.body as { runs: BundleRun[] };
+  const run0 = bundle.runs[0]!;
+  const ownEvents = run0.audit_events.filter(e => run0.run_seq_nos.includes(e.seq_no));
+  const rejectedEvent = ownEvents.find(e => e.event_type === 'rejected');
+  expect(rejectedEvent).toBeDefined();
+  expect(rejectedEvent?.meta?.via).toBe('slack');
+
+  // Bundle is signed with embedded keys; trustEmbedded lets the verifier use them.
+  const bundleFile = writeBundleFile(exportRes.body);
+  const result = runVerifyEvidence({ bundleFile, keyFile: null, trustEmbedded: true });
+  expect(result.exitCode).toBe(0);
+  const out = JSON.parse(result.output) as { ok: boolean; runs: number };
+  expect(out.ok).toBe(true);
+  expect(out.runs).toBe(1);
+});
+
+// ---------------------------------------------------------------------------
+// Test 10: replay — second Slack button click on an already-resolved run → 200
+// ---------------------------------------------------------------------------
+it('POST /slack/interactive twice on same run → second click returns 200 (run already resolved)', async () => {
+  const { correlationId } = await seedPendingRun();
+  const body = makeSlackBody(correlationId, 'approve');
+
+  const res1 = await request(makeApp())
+    .post('/slack/interactive')
+    .set(slackHeaders(body))
+    .send(body);
+  expect(res1.status).toBe(200);
+  expect(res1.body.text).toContain('approved');
+
+  // Replay the identical payload — the machine rejects the second transition.
+  // Slack always receives 200; the text should indicate something went wrong.
+  const res2 = await request(makeApp())
+    .post('/slack/interactive')
+    .set(slackHeaders(body))
+    .send(body);
+  expect(res2.status).toBe(200);
+  expect(typeof res2.body.text).toBe('string');
+  // Run must remain in approved state — the second click had no effect.
+  const { rows } = await pool.query<{ current_state: string }>(
+    'SELECT current_state FROM action_runs WHERE correlation_id = $1',
+    [correlationId],
+  );
+  expect(rows[0]?.current_state).toBe('approved');
+});
+
+// ---------------------------------------------------------------------------
+// Test 11: parity — UI-approved and Slack-approved runs produce identical receipt
+// schema; they differ only in the approved audit event's metadata.via field
+// ---------------------------------------------------------------------------
+it('UI-approved and Slack-approved runs produce identical receipt schema; differ only in metadata.via', async () => {
+  // Run A: approve via the standard UI endpoint.
+  const { correlationId: corrA, hash: hashA } = await seedPendingRun();
+  const approveRes = await request(makeApp())
+    .post(`/approval/${corrA}/approve`)
+    .set(approverHeaders())
+    .send({ binding_hash: hashA });
+  expect(approveRes.status).toBe(200);
+  await new Promise(r => setTimeout(r, 150));
+  // Walk to executed (terminal) so the evidence endpoint is accessible.
+  await pool.query(
+    `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
+    [corrA],
+  );
+  await pool.query(
+    `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
+    [corrA],
+  );
+
+  // Run B: approve via Slack.
+  const { correlationId: corrB } = await seedPendingRun();
+  const bodyB = makeSlackBody(corrB, 'approve');
+  const slackRes = await request(makeApp())
+    .post('/slack/interactive')
+    .set(slackHeaders(bodyB))
+    .send(bodyB);
+  expect(slackRes.status).toBe(200);
+  expect(slackRes.body.text).toContain('approved');
+  await new Promise(r => setTimeout(r, 150));
+  await pool.query(
+    `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
+    [corrB],
+  );
+  await pool.query(
+    `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
+    [corrB],
+  );
+
+  // Export both bundles.
+  const expA = await request(makeApp()).get(`/actions/${corrA}/evidence`).set(approverHeaders());
+  const expB = await request(makeApp()).get(`/actions/${corrB}/evidence`).set(approverHeaders());
+  expect(expA.status).toBe(200);
+  expect(expB.status).toBe(200);
+
+  type AuditEvent = { seq_no: number; event_type: string; meta: Record<string, unknown> | null };
+  type Run = { audit_events: AuditEvent[]; run_seq_nos: number[]; receipt: { receipt: Record<string, unknown> } | null };
+  const runA = expA.body.runs[0] as Run;
+  const runB = expB.body.runs[0] as Run;
+
+  // audit_events is the full chain window (may include events from concurrent runs);
+  // filter to this run's own events using run_seq_nos before searching by event_type.
+  const ownEvtsA = runA.audit_events.filter(e => runA.run_seq_nos.includes(e.seq_no));
+  const ownEvtsB = runB.audit_events.filter(e => runB.run_seq_nos.includes(e.seq_no));
+
+  // Both runs have an 'approved' audit event.
+  const evtA = ownEvtsA.find(e => e.event_type === 'approved');
+  const evtB = ownEvtsB.find(e => e.event_type === 'approved');
+  expect(evtA).toBeDefined();
+  expect(evtB).toBeDefined();
+
+  // The only metadata difference is via: UI route omits via; Slack route sets it.
+  expect(evtA?.meta?.via).toBeUndefined();
+  expect(evtB?.meta?.via).toBe('slack');
+
+  // Both receipts are present, have the same schema (same field names), and decision=approved.
+  expect(runA.receipt).not.toBeNull();
+  expect(runB.receipt).not.toBeNull();
+  const keysA = Object.keys(runA.receipt!.receipt).sort();
+  const keysB = Object.keys(runB.receipt!.receipt).sort();
+  expect(keysA).toEqual(keysB);
+  expect(runA.receipt!.receipt['decision']).toBe('approved');
+  expect(runB.receipt!.receipt['decision']).toBe('approved');
 });
 
 // ---------------------------------------------------------------------------
