@@ -14,8 +14,10 @@ import { runsRouter } from './routes/runs';
 import { auditRouter, circuitBreakersRouter } from './routes/audit';
 import { catalogRouter } from './routes/catalog';
 import { receiptKeysRouter } from './routes/receiptKeys';
+import { agentsRouter } from './routes/agents';
 import { createActionService } from './services/ActionService';
 import { createApprovalService } from './services/ApprovalService';
+import { createEvidenceService } from './services/EvidenceService';
 import { createPolicyEngine } from './policy/engine';
 import type { ToolCatalog } from './tools/registry';
 import type { PolicyFn } from './policy/types';
@@ -59,6 +61,7 @@ export function createApp(
   const resolvedPolicy = policy ?? createPolicyEngine(config, catalog);
   const actionService  = createActionService(pool, config, resolvedPolicy, catalog, clock);
   const approvalService = createApprovalService(pool, config, clock);
+  const evidenceService = createEvidenceService(pool, config);
 
   const ipBucket = createIpAuthBucket({
     burst: config.authFailBurst,
@@ -123,12 +126,13 @@ export function createApp(
 
   app.use(express.json({ limit: '300kb' }));
 
-  app.use('/actions',           actionsRouter(actionService));
+  app.use('/actions',           actionsRouter(actionService, evidenceService));
   app.use('/approval',          approvalRouter(approvalService));
   app.use('/runs',              runsRouter(pool));
   app.use('/audit',             auditRouter(pool));
   app.use('/circuit-breakers',  circuitBreakersRouter(pool));
   app.use('/catalog',           catalogRouter(config.catalogVersion, catalog));
+  app.use('/agents',            agentsRouter(evidenceService));
 
   // Catch-all: any authenticated request that did not match a router → 404 JSON.
   app.use((_req: Request, res: Response) => {

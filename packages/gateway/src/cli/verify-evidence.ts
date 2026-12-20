@@ -1,0 +1,389 @@
+/**
+ * verify-evidence: offline Ed25519 evidence bundle verifier.
+ *
+ * No database connection. No network access. Verifies an evidence bundle
+ * exported from agentgate using only the bundle file and an independently
+ * obtained public key.
+ *
+ * Exit codes:
+ *   0 — all checks passed
+ *   1 — one or more verification checks failed
+ *   2 — usage / file read / parse error
+ *
+ * Flags:
+ *   <bundle.json>              Path to the evidence bundle file (required)
+ *   --key-file <path>          PEM file of trusted public keys (one or more)
+ *   --trust-embedded-keys      Use keys from bundle.embedded_keys (see warning)
+ *
+ * WARNING: --trust-embedded-keys means the bundle's claim about its own signing
+ * key is trusted without independent verification. Use only for local
+ * inspection, never as proof for compliance or dispute resolution.
+ */
+
+import { readFileSync, existsSync } from 'node:fs';
+import { createPublicKey } from 'node:crypto';
+import { verifyReceiptSig } from '../receipt/signer';
+import type { ApprovalReceipt, StoredReceipt } from '../receipt/types';
+import type { EvidenceBundle, BundleAuditEvent, EmbeddedKey } from '../services/EvidenceService';
+
+// ---------------------------------------------------------------------------
+// Arg parsing
+// ---------------------------------------------------------------------------
+
+interface ParsedArgs {
+  bundleFile: string;
+  keyFile: string | null;
+  trustEmbedded: boolean;
+}
+
+function parseArgs(argv: string[]): ParsedArgs | null {
+  const args = argv.slice(2);
+  let bundleFile: string | null = null;
+  let keyFile: string | null = null;
+  let trustEmbedded = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--key-file' && i + 1 < args.length) {
+      keyFile = args[++i] ?? null;
+    } else if (arg === '--trust-embedded-keys') {
+      trustEmbedded = true;
+    } else if (!arg.startsWith('-')) {
+      if (bundleFile !== null) return null;
+      bundleFile = arg;
+    } else {
+      return null;
+    }
+  }
+
+  if (!bundleFile) return null;
+  return { bundleFile, keyFile, trustEmbedded };
+}
+
+// ---------------------------------------------------------------------------
+// Schema validation
+// ---------------------------------------------------------------------------
+
+function isBundleAuditEvent(v: unknown): v is BundleAuditEvent {
+  if (typeof v !== 'object' || v === null) return false;
+  const e = v as Record<string, unknown>;
+  return (
+    typeof e['seq_no'] === 'number' &&
+    typeof e['event_type'] === 'string' &&
+    typeof e['prev_event_hash'] === 'string' &&
+    typeof e['event_hash'] === 'string' &&
+    typeof e['created_at'] === 'string'
+  );
+}
+
+function isStoredReceipt(v: unknown): v is StoredReceipt {
+  if (typeof v !== 'object' || v === null) return false;
+  const s = v as Record<string, unknown>;
+  if (typeof s['signature'] !== 'string') return false;
+  const r = s['receipt'];
+  if (typeof r !== 'object' || r === null) return false;
+  const rr = r as Record<string, unknown>;
+  return (
+    rr['v'] === 1 &&
+    typeof rr['correlation_id'] === 'string' &&
+    typeof rr['tool_name'] === 'string' &&
+    typeof rr['binding_hash'] === 'string' &&
+    (rr['decision'] === 'approved' || rr['decision'] === 'rejected') &&
+    typeof rr['approver_id'] === 'string' &&
+    typeof rr['decided_at'] === 'string' &&
+    typeof rr['audit_seq_no'] === 'number' &&
+    typeof rr['audit_event_hash'] === 'string' &&
+    typeof rr['hash_version'] === 'number' &&
+    typeof rr['key_id'] === 'string'
+  );
+}
+
+function isEvidenceBundle(v: unknown): v is EvidenceBundle {
+  if (typeof v !== 'object' || v === null) return false;
+  const b = v as Record<string, unknown>;
+  if (b['v'] !== 1) return false;
+  if (b['bundle_kind'] !== 'single_run' && b['bundle_kind'] !== 'agent_range') return false;
+  if (typeof b['exported_at'] !== 'string') return false;
+  if (!Array.isArray(b['runs'])) return false;
+  if (!Array.isArray(b['embedded_keys'])) return false;
+  for (const run of b['runs'] as unknown[]) {
+    if (typeof run !== 'object' || run === null) return false;
+    const r = run as Record<string, unknown>;
+    if (typeof r['correlation_id'] !== 'string') return false;
+    if (typeof r['tool_name'] !== 'string') return false;
+    if (!Array.isArray(r['audit_events'])) return false;
+    for (const ev of r['audit_events'] as unknown[]) {
+      if (!isBundleAuditEvent(ev)) return false;
+    }
+    if (r['receipt'] !== null && r['receipt'] !== undefined && !isStoredReceipt(r['receipt'])) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Key loading
+// ---------------------------------------------------------------------------
+
+function loadKeysFromPemFile(filePath: string): Map<string, Buffer> | { error: string } {
+  if (!existsSync(filePath)) return { error: `key file not found: ${filePath}` };
+  let content: string;
+  try {
+    content = readFileSync(filePath, 'utf8');
+  } catch (e) {
+    return { error: `cannot read key file: ${(e as Error).message}` };
+  }
+  const result = new Map<string, Buffer>();
+  // Extract all PEM public key blocks; look for optional "# key_id: <id>" comment before each block.
+  const pemBlockRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
+  const keyIdRe = /#\s*key[_\s]id:\s*(\S+)\s*\n/;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+  while ((match = pemBlockRe.exec(content)) !== null) {
+    const pem = match[0];
+    const before = content.slice(Math.max(0, match.index - 100), match.index);
+    const idMatch = keyIdRe.exec(before);
+    const keyId = idMatch ? idMatch[1]! : `key-${idx}`;
+    try {
+      const pubKey = createPublicKey(pem);
+      result.set(keyId, pubKey.export({ type: 'spki', format: 'der' }) as Buffer);
+    } catch (e) {
+      return { error: `cannot parse public key '${keyId}': ${(e as Error).message}` };
+    }
+    idx++;
+  }
+  if (result.size === 0) return { error: 'no valid PEM public key blocks found in key file' };
+  return result;
+}
+
+function loadKeysFromEmbedded(embedded: EmbeddedKey[]): Map<string, Buffer> | { error: string } {
+  const result = new Map<string, Buffer>();
+  for (const ek of embedded) {
+    try {
+      const pubKey = createPublicKey(ek.spki_pem);
+      result.set(ek.key_id, pubKey.export({ type: 'spki', format: 'der' }) as Buffer);
+    } catch (e) {
+      return { error: `cannot parse embedded key '${ek.key_id}': ${(e as Error).message}` };
+    }
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Verification core
+// ---------------------------------------------------------------------------
+
+export interface RunVerifyEvidenceOpts {
+  bundleFile: string;
+  keyFile: string | null;
+  trustEmbedded: boolean;
+}
+
+export interface RunVerifyEvidenceResult {
+  exitCode: 0 | 1 | 2;
+  output: string;
+  warnings: string[];
+}
+
+interface FailResult {
+  run_index: number;
+  reason: string;
+  detail: string;
+}
+
+function verifyRun(
+  run: EvidenceBundle['runs'][number],
+  runIndex: number,
+  resolvedKeys: Map<string, Buffer> | null,
+): FailResult | null {
+  const events = run.audit_events;
+
+  // CHAIN_GAP: seq_nos must be strictly contiguous (no gaps, no duplicates)
+  for (let i = 1; i < events.length; i++) {
+    const prev = events[i - 1]!;
+    const cur = events[i]!;
+    if (cur.seq_no !== prev.seq_no + 1) {
+      return {
+        run_index: runIndex,
+        reason: 'CHAIN_GAP',
+        detail: `seq_no gap between ${prev.seq_no} and ${cur.seq_no} (run ${run.correlation_id})`,
+      };
+    }
+  }
+
+  // CHAIN_BREAK: each event's event_hash must equal the next event's prev_event_hash
+  for (let i = 0; i < events.length - 1; i++) {
+    const cur = events[i]!;
+    const next = events[i + 1]!;
+    if (cur.event_hash !== next.prev_event_hash) {
+      return {
+        run_index: runIndex,
+        reason: 'CHAIN_BREAK',
+        detail: `event_hash at seq_no ${cur.seq_no} does not match prev_event_hash at seq_no ${next.seq_no} (run ${run.correlation_id})`,
+      };
+    }
+  }
+
+  // Receipt checks (only if receipt is present)
+  if (run.receipt !== null && run.receipt !== undefined) {
+    if (resolvedKeys === null) {
+      return {
+        run_index: runIndex,
+        reason: 'NO_TRUSTED_KEY',
+        detail: 'run has a receipt but no trusted public key was provided; use --key-file or --trust-embedded-keys',
+      };
+    }
+
+    const receipt = run.receipt.receipt as ApprovalReceipt;
+    const keyId = receipt.key_id;
+
+    if (!resolvedKeys.has(keyId)) {
+      return {
+        run_index: runIndex,
+        reason: 'SIG_KEY_NOT_FOUND',
+        detail: `key_id '${keyId}' not found in provided keys (run ${run.correlation_id})`,
+      };
+    }
+
+    if (receipt.correlation_id !== run.correlation_id) {
+      return {
+        run_index: runIndex,
+        reason: 'RECEIPT_MISMATCH_CORRELATION_ID',
+        detail: `receipt.correlation_id '${receipt.correlation_id}' !== run.correlation_id '${run.correlation_id}'`,
+      };
+    }
+
+    if (receipt.tool_name !== run.tool_name) {
+      return {
+        run_index: runIndex,
+        reason: 'RECEIPT_MISMATCH_TOOL_NAME',
+        detail: `receipt.tool_name '${receipt.tool_name}' !== run.tool_name '${run.tool_name}'`,
+      };
+    }
+
+    if (receipt.catalog_version !== run.catalog_version) {
+      return {
+        run_index: runIndex,
+        reason: 'RECEIPT_MISMATCH_CATALOG_VERSION',
+        detail: `receipt.catalog_version '${String(receipt.catalog_version)}' !== run.catalog_version '${String(run.catalog_version)}'`,
+      };
+    }
+
+    const publicKeyDer = resolvedKeys.get(keyId)!;
+    const valid = verifyReceiptSig(receipt, run.receipt.signature, publicKeyDer);
+    if (!valid) {
+      return {
+        run_index: runIndex,
+        reason: 'SIG_INVALID',
+        detail: `Ed25519 signature invalid for run ${run.correlation_id} (key_id: ${keyId})`,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenceResult {
+  const { bundleFile, keyFile, trustEmbedded } = opts;
+  const warnings: string[] = [];
+
+  if (!existsSync(bundleFile)) {
+    return { exitCode: 2, output: `bundle file not found: ${bundleFile}`, warnings };
+  }
+  let content: string;
+  try {
+    content = readFileSync(bundleFile, 'utf8');
+  } catch (e) {
+    return { exitCode: 2, output: `cannot read bundle file: ${(e as Error).message}`, warnings };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return { exitCode: 2, output: 'bundle file: invalid JSON', warnings };
+  }
+
+  // BUNDLE_VERSION check first
+  if (typeof parsed !== 'object' || parsed === null || (parsed as Record<string, unknown>)['v'] !== 1) {
+    return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'BUNDLE_VERSION', detail: 'bundle.v must be 1' }), warnings };
+  }
+  // BUNDLE_SCHEMA check
+  if (!isEvidenceBundle(parsed)) {
+    return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'BUNDLE_SCHEMA', detail: 'bundle fails schema validation' }), warnings };
+  }
+  const bundle = parsed;
+
+  // Resolve public keys
+  let resolvedKeys: Map<string, Buffer> | null = null;
+
+  if (keyFile !== null) {
+    const result = loadKeysFromPemFile(keyFile);
+    if ('error' in result) {
+      return { exitCode: 2, output: result.error, warnings };
+    }
+    resolvedKeys = result;
+  } else if (trustEmbedded) {
+    warnings.push(
+      "WARNING: --trust-embedded-keys is set. The bundle's own claim about its signing key " +
+      'is trusted without independent verification. Use only for local inspection, ' +
+      'never as proof for compliance or dispute resolution.',
+    );
+    if (bundle.embedded_keys.length > 0) {
+      const result = loadKeysFromEmbedded(bundle.embedded_keys);
+      if ('error' in result) {
+        return { exitCode: 2, output: result.error, warnings };
+      }
+      resolvedKeys = result;
+    }
+  }
+  // If neither --key-file nor --trust-embedded-keys: resolvedKeys stays null.
+  // Runs with receipts will fail with NO_TRUSTED_KEY.
+
+  // Verify each run in order
+  for (let i = 0; i < bundle.runs.length; i++) {
+    const run = bundle.runs[i]!;
+    const fail = verifyRun(run, i, resolvedKeys);
+    if (fail) {
+      return { exitCode: 1, output: JSON.stringify({ ok: false, ...fail }), warnings };
+    }
+  }
+
+  return {
+    exitCode: 0,
+    output: JSON.stringify({ ok: true, runs: bundle.runs.length, bundle_kind: bundle.bundle_kind }),
+    warnings,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+function main(): void {
+  const opts = parseArgs(process.argv);
+  if (!opts) {
+    process.stderr.write(
+      'Usage: verify-evidence <bundle.json> [--key-file <path>] [--trust-embedded-keys]\n\n' +
+      "WARNING: --trust-embedded-keys trusts the bundle's own embedded public key.\n" +
+      'Use --key-file with an independently obtained key for verified results.\n',
+    );
+    process.exit(2);
+  }
+
+  const result = runVerifyEvidence(opts);
+
+  for (const w of result.warnings) {
+    process.stderr.write(w + '\n');
+  }
+
+  if (result.exitCode === 2) {
+    process.stderr.write(result.output + '\n');
+  } else {
+    process.stdout.write(result.output + '\n');
+  }
+
+  process.exit(result.exitCode);
+}
+
+if (require.main === module) {
+  main();
+}

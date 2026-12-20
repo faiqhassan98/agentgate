@@ -2,11 +2,12 @@ import express from 'express';
 import { requireRole } from '../auth/middleware';
 import { ReasonCode } from '../errors/codes';
 import type { ActionService } from '../services/ActionService';
+import type { EvidenceService } from '../services/EvidenceService';
 
 // Re-export so existing test imports keep working.
 export type { PolicyFn } from '../policy/types';
 
-export function actionsRouter(service: ActionService): express.Router {
+export function actionsRouter(service: ActionService, evidenceService?: EvidenceService): express.Router {
   const router = express.Router();
 
   router.post('/', requireRole('agent'), async (req, res, next): Promise<void> => {
@@ -89,6 +90,29 @@ export function actionsRouter(service: ActionService): express.Router {
         case 'conflict':
           res.status(409).json({ error: result.reason }); return;
       }
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:correlation_id/evidence', requireRole('approver'), async (req, res, next): Promise<void> => {
+    if (!evidenceService) {
+      res.status(503).json({ error: 'EVIDENCE_SERVICE_UNAVAILABLE' });
+      return;
+    }
+    try {
+      const correlationId = req.params['correlation_id'] as string;
+      const exporterId = req.identity.actorId;
+      const result = await evidenceService.getRunEvidence(correlationId, exporterId);
+      if (result === null) {
+        res.status(404).json({ error: 'NOT_FOUND' });
+        return;
+      }
+      if (result === 'not_terminal') {
+        res.status(409).json({ error: 'RUN_NOT_TERMINAL' });
+        return;
+      }
+      res.json(result);
     } catch (err) {
       next(err);
     }

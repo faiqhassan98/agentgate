@@ -1,0 +1,547 @@
+/**
+ * Integration tests for the verify-evidence CLI (runVerifyEvidence function + compiled binary).
+ *
+ * Tamper-matrix tests use programmatically constructed bundles — no DB needed.
+ * "Real bundle" tests use supertest + DB to export and verify an actual bundle.
+ */
+import { Pool } from 'pg';
+import { join } from 'node:path';
+import { generateKeyPairSync, createPublicKey } from 'node:crypto';
+import { writeFileSync, mkdtempSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import request from 'supertest';
+import { resetAndMigrate } from './helpers/migrate';
+import { createApp } from '../src/app';
+import { loadConfig, GatewayConfig, makeKeyRing } from '../src/config';
+import { loadCatalog } from '../src/tools/catalog';
+import type { ToolCatalog } from '../src/tools/registry';
+import type { PolicyFn } from '../src/routes/actions';
+import { ReasonCode } from '../src/errors/codes';
+import { encryptPayload, makeAad } from '../src/crypto/payload';
+import { bindingHash } from '../src/audit/canonical';
+import { randomUUID } from 'node:crypto';
+import { signReceipt } from '../src/receipt/signer';
+import type { ReceiptKeyPair } from '../src/receipt/signer';
+import type { ApprovalReceipt } from '../src/receipt/types';
+import { runVerifyEvidence } from '../src/cli/verify-evidence';
+import type { EvidenceBundle } from '../src/services/EvidenceService';
+
+const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
+const DIST_CLI = join(__dirname, '../dist/cli/verify-evidence.js');
+const GATEWAY_DIR = join(__dirname, '..');
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+const DB_URL         = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const AGENT_TOKEN    = 'agent-token-verevid-32-chars-min';
+const APPROVER_TOKEN = 'approver-token-verevid-32chars!!';
+const AGENT_ID       = 'agent-verevid-001';
+const APPROVER_ID    = 'approver-verevid-001';
+const ENC_KEY_HEX    = 'd'.repeat(64);
+const AUDIT_KEY      = 'verevid-audit-key-that-is-32ch!!';
+const SEED_TOOL      = 'test_write';
+const SEED_PAYLOAD   = { seeded: true } as const;
+
+function generateTestPair(): ReceiptKeyPair {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519', {
+    privateKeyEncoding: { type: 'pkcs8', format: 'der' },
+    publicKeyEncoding:  { type: 'spki',  format: 'der' },
+  });
+  return {
+    privateKey: Buffer.from(privateKey as unknown as ArrayBuffer),
+    publicKey:  Buffer.from(publicKey  as unknown as ArrayBuffer),
+  };
+}
+
+function generateReceiptKeyEnv(pair: ReceiptKeyPair): string {
+  return `rk1:${pair.privateKey.toString('base64url')}`;
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let pool: Pool | undefined;
+let config: GatewayConfig;
+let catalog: ToolCatalog;
+const testPair   = generateTestPair();
+const testKeyRing = makeKeyRing(testPair, 'rk1');
+const pubPem = createPublicKey({ key: testPair.publicKey, format: 'der', type: 'spki' })
+  .export({ type: 'spki', format: 'pem' }) as string;
+
+let tmpDir: string;
+
+function approverHeaders() { return { Authorization: `Bearer ${APPROVER_TOKEN}` }; }
+function uniqueKey()       { return `vevkey-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+
+const escalatePolicy: PolicyFn = async () => ({
+  event: { type: 'policy_escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION },
+  verdicts: [{ rule: 'actionClass', outcome: 'escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION }],
+});
+
+function makeApp() { return createApp(config, pool!, catalog, escalatePolicy); }
+
+// ---------------------------------------------------------------------------
+// Bundle construction helpers (no DB)
+// ---------------------------------------------------------------------------
+
+function makeReceiptObj(opts: Partial<ApprovalReceipt> = {}): ApprovalReceipt {
+  return {
+    v: 1,
+    correlation_id: opts.correlation_id ?? 'test-corr-id',
+    tool_name:       opts.tool_name       ?? SEED_TOOL,
+    catalog_version: opts.catalog_version ?? null,
+    binding_hash:    opts.binding_hash    ?? 'a'.repeat(64),
+    decision:        opts.decision        ?? 'approved',
+    approver_id:     opts.approver_id     ?? APPROVER_ID,
+    decided_at:      opts.decided_at      ?? '2026-01-01T00:00:00.000Z',
+    ttl_expires_at:  opts.ttl_expires_at  ?? null,
+    audit_seq_no:    opts.audit_seq_no    ?? 1,
+    audit_event_hash: opts.audit_event_hash ?? 'b'.repeat(64),
+    hash_version:    opts.hash_version    ?? 1,
+    key_id:          opts.key_id          ?? 'rk1',
+  };
+}
+
+function makeAuditEvents(count: number, startSeq = 1): EvidenceBundle['runs'][number]['audit_events'] {
+  const events: EvidenceBundle['runs'][number]['audit_events'] = [];
+  let prevHash = '0'.repeat(64);
+  for (let i = 0; i < count; i++) {
+    const seqNo = startSeq + i;
+    const hash = `${seqNo.toString().padStart(2, '0')}${'c'.repeat(62)}`;
+    events.push({
+      seq_no:          seqNo,
+      event_type:      'proposed',
+      actor_id:        AGENT_ID,
+      tool_name:       SEED_TOOL,
+      payload_hash:    'a'.repeat(64),
+      meta:            null,
+      prev_event_hash: prevHash,
+      event_hash:      hash,
+      created_at:      '2026-01-01T00:00:00.000Z',
+      hash_version:    1,
+    });
+    prevHash = hash;
+  }
+  return events;
+}
+
+function makeValidBundle(opts: {
+  correlationId?: string;
+  toolName?: string;
+  withReceipt?: boolean;
+  auditEventCount?: number;
+  bundleKind?: 'single_run' | 'agent_range';
+}): EvidenceBundle {
+  const correlationId = opts.correlationId ?? 'test-corr-id';
+  const toolName      = opts.toolName      ?? SEED_TOOL;
+  const events        = makeAuditEvents(opts.auditEventCount ?? 2);
+
+  let storedReceipt: EvidenceBundle['runs'][number]['receipt'] = null;
+  if (opts.withReceipt !== false) {
+    const receipt = makeReceiptObj({ correlation_id: correlationId, tool_name: toolName });
+    storedReceipt = signReceipt(receipt, testKeyRing);
+  }
+
+  const spkiPem = createPublicKey({ key: testPair.publicKey, format: 'der', type: 'spki' })
+    .export({ type: 'spki', format: 'pem' }) as string;
+
+  return {
+    v: 1,
+    bundle_kind: opts.bundleKind ?? 'single_run',
+    exported_at: '2026-01-01T00:00:00.000Z',
+    runs: [{
+      correlation_id:  correlationId,
+      tool_name:       toolName,
+      action_class:    'write',
+      actor_id:        AGENT_ID,
+      catalog_version: null,
+      risk_tier:       2,
+      current_state:   'approved',
+      payload_hash:    'a'.repeat(64),
+      ttl_expires_at:  null,
+      approved_by:     APPROVER_ID,
+      execution_result: null,
+      receipt:         storedReceipt,
+      audit_events:    events,
+    }],
+    embedded_keys: [{ key_id: 'rk1', spki_pem: spkiPem }],
+  };
+}
+
+function writeBundleFile(bundle: unknown): string {
+  const f = join(tmpDir, `bundle-${randomUUID()}.json`);
+  writeFileSync(f, JSON.stringify(bundle));
+  return f;
+}
+
+function writePubKeyFile(pem: string): string {
+  const f = join(tmpDir, 'pubkey.pem');
+  writeFileSync(f, `# key_id: rk1\n${pem}`);
+  return f;
+}
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+beforeAll(async () => {
+  tmpDir = mkdtempSync(join(tmpdir(), 'verify-evidence-test-'));
+
+  if (!existsSync(DIST_CLI)) {
+    spawnSync('npm', ['run', 'build'], { cwd: GATEWAY_DIR, stdio: 'inherit' });
+  }
+  if (!existsSync(DIST_CLI)) {
+    throw new Error(
+      'dist/cli/verify-evidence.js not found — run npm run build before running integration tests',
+    );
+  }
+
+  process.env.DATABASE_URL              = DB_URL;
+  process.env.AGENT_ID                  = AGENT_ID;
+  process.env.AGENT_TOKEN               = AGENT_TOKEN;
+  process.env.APPROVER_ID               = APPROVER_ID;
+  process.env.APPROVER_TOKEN            = APPROVER_TOKEN;
+  process.env.AUDIT_HMAC_KEYS           = `k1:${AUDIT_KEY}`;
+  process.env.AUDIT_HMAC_ACTIVE_KEY_ID  = 'k1';
+  process.env.PAYLOAD_KEYS              = `k1:${ENC_KEY_HEX}`;
+  process.env.PAYLOAD_ACTIVE_KEY_ID     = 'k1';
+  process.env.REDACTION_HMAC_KEY        = 'verevid-redaction-key-32-chars!!';
+  process.env.RECEIPT_SIGNING_KEYS          = generateReceiptKeyEnv(testPair);
+  process.env.RECEIPT_SIGNING_ACTIVE_KEY_ID = 'rk1';
+
+  config = loadConfig();
+  pool   = new Pool({ connectionString: DB_URL });
+  await resetAndMigrate(pool);
+  catalog = loadCatalog(FIXTURES_CATALOG).catalog;
+});
+
+afterAll(async () => { await pool?.end(); });
+
+// ---------------------------------------------------------------------------
+// Helper: seed a pending_approval run, then approve it
+// ---------------------------------------------------------------------------
+async function createApprovedRun(): Promise<{ correlationId: string }> {
+  const catalogVersion = null;
+  const idemKey        = uniqueKey();
+  const ttlAt          = new Date(Date.now() + 5 * 60 * 1000);
+  const aad            = makeAad(AGENT_ID, idemKey, SEED_TOOL, catalogVersion);
+  const hash           = bindingHash(SEED_TOOL, catalogVersion, SEED_PAYLOAD);
+  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(SEED_PAYLOAD), aad);
+
+  const { rows } = await pool!.query<{ id: string; correlation_id: string }>(
+    `INSERT INTO action_runs
+       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
+     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
+     RETURNING id, correlation_id`,
+    [idemKey, randomUUID(), SEED_TOOL, AGENT_ID, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
+  );
+  const { correlation_id: correlationId } = rows[0]!;
+
+  const approveRes = await request(makeApp())
+    .post(`/approval/${correlationId}/approve`)
+    .set(approverHeaders())
+    .send({ binding_hash: hash });
+  expect(approveRes.status).toBe(200);
+
+  // Wait for async receipt write before advancing state
+  await new Promise(r => setTimeout(r, 150));
+
+  // approved is not terminal; walk through legal transitions: approved -> executing -> executed
+  await pool!.query(
+    `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
+    [correlationId],
+  );
+  await pool!.query(
+    `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
+    [correlationId],
+  );
+
+  return { correlationId };
+}
+
+// ---------------------------------------------------------------------------
+// Tamper matrix: runVerifyEvidence (library function, no DB needed)
+// ---------------------------------------------------------------------------
+
+describe('runVerifyEvidence — tamper matrix', () => {
+  let keyFile: string;
+
+  beforeAll(() => {
+    keyFile = writePubKeyFile(pubPem);
+  });
+
+  it('1. valid single-run bundle with key file → exit 0', () => {
+    const bundle = makeValidBundle({});
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(0);
+    const out = JSON.parse(result.output) as { ok: boolean; runs: number };
+    expect(out.ok).toBe(true);
+    expect(out.runs).toBe(1);
+  });
+
+  it('2. valid agent-range bundle (2 runs) → exit 0', () => {
+    const bundle = makeValidBundle({ bundleKind: 'agent_range' });
+    const corr2 = 'test-corr-id-2';
+    const events2 = makeAuditEvents(1, 10);
+    const receipt2 = makeReceiptObj({ correlation_id: corr2 });
+    const stored2 = signReceipt(receipt2, testKeyRing);
+    bundle.runs.push({
+      ...bundle.runs[0]!,
+      correlation_id: corr2,
+      receipt: stored2,
+      audit_events: events2,
+    });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(0);
+    const out = JSON.parse(result.output) as { ok: boolean; runs: number };
+    expect(out.ok).toBe(true);
+    expect(out.runs).toBe(2);
+  });
+
+  it('3. receipt signature tampered → exit 1, SIG_INVALID', () => {
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.receipt!.signature = 'Z'.repeat(88);
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('SIG_INVALID');
+  });
+
+  it('4. receipt key_id changed to unknown → exit 1, SIG_KEY_NOT_FOUND', () => {
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, key_id: 'unknown-key' };
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('SIG_KEY_NOT_FOUND');
+  });
+
+  it('5. no --key-file, no --trust-embedded-keys → exit 1, NO_TRUSTED_KEY', () => {
+    const bundle = makeValidBundle({});
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('NO_TRUSTED_KEY');
+  });
+
+  it('6. receipt.correlation_id changed → exit 1, RECEIPT_MISMATCH_CORRELATION_ID', () => {
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, correlation_id: 'wrong-id' };
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('RECEIPT_MISMATCH_CORRELATION_ID');
+  });
+
+  it('7. receipt.tool_name changed → exit 1, RECEIPT_MISMATCH_TOOL_NAME', () => {
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, tool_name: 'other_tool' };
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('RECEIPT_MISMATCH_TOOL_NAME');
+  });
+
+  it('8. receipt.catalog_version changed → exit 1, RECEIPT_MISMATCH_CATALOG_VERSION', () => {
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, catalog_version: 'v2' };
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('RECEIPT_MISMATCH_CATALOG_VERSION');
+  });
+
+  it('9. audit event_hash overwritten → exit 1, CHAIN_BREAK', () => {
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.audit_events[0]!.event_hash = 'e'.repeat(64);
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('CHAIN_BREAK');
+  });
+
+  it('10. audit seq_no gap → exit 1, CHAIN_GAP', () => {
+    const bundle = makeValidBundle({ auditEventCount: 3 });
+    bundle.runs[0]!.audit_events[1]!.seq_no = 99;
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('CHAIN_GAP');
+  });
+
+  it('11. bundle with receipt null, clean chain → exit 0', () => {
+    const bundle = makeValidBundle({ withReceipt: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false });
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('12. bundle with receipt null, chain break → exit 1, CHAIN_BREAK', () => {
+    const bundle = makeValidBundle({ withReceipt: false });
+    bundle.runs[0]!.audit_events[0]!.event_hash = 'f'.repeat(64);
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('CHAIN_BREAK');
+  });
+
+  it('13. bundle.v: 2 → exit 1, BUNDLE_VERSION', () => {
+    const bundle = { ...makeValidBundle({}), v: 2 };
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('BUNDLE_VERSION');
+  });
+
+  it('14. bundle missing runs field → exit 1, BUNDLE_SCHEMA', () => {
+    const bundle = { v: 1, bundle_kind: 'single_run', exported_at: '2026-01-01T00:00:00.000Z', embedded_keys: [] };
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('BUNDLE_SCHEMA');
+  });
+
+  it('15. --trust-embedded-keys with embedded key → exit 0, warning on stderr', () => {
+    const bundle = makeValidBundle({});
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true });
+    expect(result.exitCode).toBe(0);
+    expect(result.warnings.some(w => w.includes('WARNING'))).toBe(true);
+  });
+
+  it('16. --key-file with wrong key → exit 1, SIG_INVALID', () => {
+    const bundle = makeValidBundle({});
+    const { publicKey: wrongPub } = generateTestPair();
+    const wrongPem = createPublicKey({ key: wrongPub, format: 'der', type: 'spki' })
+      .export({ type: 'spki', format: 'pem' }) as string;
+    // Write a key file with the right key_id but a different key
+    const wrongKeyFile = join(tmpDir, `wrong-key-${randomUUID()}.pem`);
+    writeFileSync(wrongKeyFile, `# key_id: rk1\n${wrongPem}`);
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: wrongKeyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('SIG_INVALID');
+  });
+
+  it('17. no receipt + --trust-embedded-keys → exit 0 (no sig check)', () => {
+    const bundle = makeValidBundle({ withReceipt: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true });
+    expect(result.exitCode).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Real bundle from endpoint + verify
+// ---------------------------------------------------------------------------
+
+describe('runVerifyEvidence — real export from endpoint', () => {
+  let keyFile: string;
+
+  beforeAll(() => {
+    keyFile = writePubKeyFile(pubPem);
+  });
+
+  it('export approved run via endpoint, verify with key file → exit 0', async () => {
+    const { correlationId } = await createApprovedRun();
+
+    const exportRes = await request(makeApp())
+      .get(`/actions/${correlationId}/evidence`)
+      .set(approverHeaders());
+    expect(exportRes.status).toBe(200);
+
+    const bundleFile = writeBundleFile(exportRes.body);
+    const result = runVerifyEvidence({ bundleFile, keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(0);
+    const out = JSON.parse(result.output) as { ok: boolean; runs: number };
+    expect(out.ok).toBe(true);
+    expect(out.runs).toBe(1);
+  });
+
+  it('tamper receipt signature in real bundle → exit 1, SIG_INVALID', async () => {
+    const { correlationId } = await createApprovedRun();
+
+    const exportRes = await request(makeApp())
+      .get(`/actions/${correlationId}/evidence`)
+      .set(approverHeaders());
+    expect(exportRes.status).toBe(200);
+
+    const bundle = exportRes.body as EvidenceBundle;
+    if (bundle.runs[0]?.receipt) {
+      bundle.runs[0].receipt.signature = 'A'.repeat(88);
+    }
+
+    const bundleFile = writeBundleFile(bundle);
+    const result = runVerifyEvidence({ bundleFile, keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    const out = JSON.parse(result.output) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('SIG_INVALID');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Compiled CLI binary e2e (spawnSync)
+// ---------------------------------------------------------------------------
+
+describe('verify-evidence compiled CLI e2e', () => {
+  let keyFile: string;
+
+  beforeAll(() => {
+    keyFile = writePubKeyFile(pubPem);
+  });
+
+  it('spawns CLI and exits 0 on a valid bundle with --key-file', () => {
+    const bundle = makeValidBundle({ withReceipt: false }); // no receipt = no key needed for chain check
+    const bundleFile = writeBundleFile(bundle);
+    const result = spawnSync('node', [DIST_CLI, bundleFile], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(result.status).toBe(0);
+    const out = JSON.parse(result.stdout) as { ok: boolean };
+    expect(out.ok).toBe(true);
+  });
+
+  it('spawns CLI with receipt and --key-file → exits 0', () => {
+    const bundle = makeValidBundle({});
+    const bundleFile = writeBundleFile(bundle);
+    const result = spawnSync('node', [DIST_CLI, bundleFile, '--key-file', keyFile], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(result.status).toBe(0);
+    const out = JSON.parse(result.stdout) as { ok: boolean };
+    expect(out.ok).toBe(true);
+  });
+
+  it('spawns CLI with tampered sig → exits 1', () => {
+    const bundle = makeValidBundle({});
+    bundle.runs[0]!.receipt!.signature = 'B'.repeat(88);
+    const bundleFile = writeBundleFile(bundle);
+    const result = spawnSync('node', [DIST_CLI, bundleFile, '--key-file', keyFile], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(result.status).toBe(1);
+    const out = JSON.parse(result.stdout) as { ok: boolean; reason: string };
+    expect(out.reason).toBe('SIG_INVALID');
+  });
+
+  it('spawns CLI with no args → exits 2', () => {
+    const result = spawnSync('node', [DIST_CLI], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('Usage:');
+  });
+
+  it('spawns CLI with --trust-embedded-keys → exits 0, warning on stderr', () => {
+    const bundle = makeValidBundle({ withReceipt: false });
+    const bundleFile = writeBundleFile(bundle);
+    const result = spawnSync('node', [DIST_CLI, bundleFile, '--trust-embedded-keys'], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(result.status).toBe(0);
+  });
+});

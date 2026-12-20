@@ -13,6 +13,7 @@ export type AuditEventType =
   | 'idempotency_mismatch' | 'idempotency_mismatch_capped'
   | 'outcome_unknown' | 'approval_hash_mismatch'
   | 'detail_viewed'
+  | 'evidence_exported'
   | 'receipt_write_failed'
   | 'identity_created' | 'identity_rotated' | 'identity_committed' | 'identity_disabled';
 
@@ -23,6 +24,7 @@ export const AUDIT_EVENT_TYPES: readonly AuditEventType[] = [
   'blocked',
   'detail_viewed',
   'escalated',
+  'evidence_exported',
   'executed',
   'executing',
   'expired',

@@ -29,6 +29,19 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // This is I/O parsing (pg returns a Date from TIMESTAMPTZ), not an app-clock call.
   'services/ApprovalService.ts:new Date(ev.created_at)',
 
+  // EvidenceService — parsing DB-returned audit event created_at to ISO 8601 (I/O parsing).
+  'services/EvidenceService.ts:new Date(r.created_at)',
+
+  // EvidenceService — exported_at records when the evidence bundle HTTP response was produced.
+  // This timestamp is not stored in the DB and has no DB-side anchor; JS wall-clock is correct here.
+  'services/EvidenceService.ts:new Date().toISOString()',
+
+  // agents route — parsing caller-supplied ISO-8601 query param strings into Date objects
+  // so they can be passed to the DB query as TIMESTAMPTZ parameters. This is input parsing,
+  // not an app-clock call; the guard's concern about wall-clock skew does not apply here.
+  'routes/agents.ts:new Date(fromStr)',
+  'routes/agents.ts:new Date(toStr)',
+
 ];
 
 function srcRoot(): string {
