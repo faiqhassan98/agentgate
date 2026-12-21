@@ -230,6 +230,38 @@ describe('loadConfig — production boot guards', () => {
     // EXECUTOR_ENABLED absent → defaults to true → boot guard fires
     expect(() => loadConfig()).toThrow(/GITHUB_TOKEN.*GITHUB_TOKEN_FILE.*EXECUTOR_ENABLED/);
   });
+
+  // ---------------------------------------------------------------------------
+  // TIER3_APPROVAL_QUORUM + IDENTITY_TABLE_MODE cross-check
+  // ---------------------------------------------------------------------------
+
+  it('throws when IDENTITY_TABLE_MODE=env and TIER3_APPROVAL_QUORUM=2', () => {
+    setEnv({});
+    process.env['TIER3_APPROVAL_QUORUM'] = '2';
+    expect(() => loadConfig()).toThrow(/TIER3_APPROVAL_QUORUM.*IDENTITY_TABLE_MODE.*db.*TIER3_APPROVAL_QUORUM=1/i);
+  });
+
+  it('does not throw when IDENTITY_TABLE_MODE=env and TIER3_APPROVAL_QUORUM=1 (or unset)', () => {
+    setEnv({});
+    // Unset — default of 1
+    expect(() => loadConfig()).not.toThrow();
+
+    process.env['TIER3_APPROVAL_QUORUM'] = '1';
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('does not throw when IDENTITY_TABLE_MODE=db and TIER3_APPROVAL_QUORUM=2', () => {
+    setEnv({
+      IDENTITY_TABLE_MODE: 'db',
+      AGENT_TOKEN: undefined,
+      APPROVER_TOKEN: undefined,
+      AGENT_ID: undefined,
+      APPROVER_ID: undefined,
+      TOKEN_HMAC_PEPPER: 'prod-token-hmac-pepper-at-least-32ch',
+    });
+    process.env['TIER3_APPROVAL_QUORUM'] = '2';
+    expect(() => loadConfig()).not.toThrow();
+  });
 });
 
 describe('resolveSecret — _FILE support', () => {

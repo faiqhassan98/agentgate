@@ -17,7 +17,7 @@
 import { Pool } from 'pg';
 import { join } from 'node:path';
 import request from 'supertest';
-import { randomUUID, generateKeyPairSync } from 'node:crypto';
+import { randomUUID, generateKeyPairSync, createHmac } from 'node:crypto';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
@@ -30,6 +30,8 @@ import { bindingHash } from '../src/audit/canonical';
 import { runVerifyEvidence } from '../src/cli/verify-evidence';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { adminSeed } from './helpers/adminSeed';
+import { DbTokenIdentityProvider } from '../src/auth/dbIdentity';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
@@ -38,12 +40,13 @@ const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0
 // Credentials (two distinct approvers for quorum tests)
 // ---------------------------------------------------------------------------
 
-const AGENT_ID       = 'quorum-agent-001';
-const AGENT_TOKEN    = 'quorum-agent-token-32-chars-min!!';
-const APPROVER_ID_A  = 'quorum-approver-001';
+const AGENT_ID         = 'quorum-agent-001';
+const AGENT_TOKEN      = 'quorum-agent-token-32-chars-min!!';
+const APPROVER_ID_A    = 'quorum-approver-001';
 const APPROVER_TOKEN_A = 'quorum-approver-a-token-32-chars!';
-const APPROVER_ID_B  = 'quorum-approver-002';
+const APPROVER_ID_B    = 'quorum-approver-002';
 const APPROVER_TOKEN_B = 'quorum-approver-b-token-32-chars!';
+const TOKEN_PEPPER     = 'quorum-int-token-pepper-32-chars!!';
 const ENC_KEY_HEX    = 'e'.repeat(64);
 const AUDIT_KEY      = 'quorum-audit-key-that-is-32chars!';
 
@@ -54,8 +57,8 @@ let tmpDir: string;
 
 function agentHeaders()      { return { Authorization: `Bearer ${AGENT_TOKEN}` }; }
 function approverAHeaders()  { return { Authorization: `Bearer ${APPROVER_TOKEN_A}` }; }
-// approverBHeaders not used in HTTP tests: approver B votes directly via service (env mode only knows APPROVER_ID_A)
-void APPROVER_TOKEN_B;
+// Approver B votes directly via the approval service (no HTTP auth needed for service-layer calls).
+// APPROVER_TOKEN_B is seeded into the identities table but not used in HTTP headers.
 
 function uniqueKey()  { return `q-key-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 
@@ -69,7 +72,11 @@ const escalatePolicy: PolicyFn = async () => ({
 });
 
 function makeApp() {
-  return createApp(config, pool, catalog, escalatePolicy);
+  // Use DbTokenIdentityProvider so HTTP Bearer tokens are authenticated against
+  // the identities table (db mode requires this — EnvTokenIdentityProvider would
+  // fail because env-mode identity env vars are not set in this test suite).
+  const idp = new DbTokenIdentityProvider(pool, config.tokenHmacPepper!);
+  return createApp(config, pool, catalog, escalatePolicy, undefined, idp);
 }
 
 // ---------------------------------------------------------------------------
@@ -114,29 +121,50 @@ beforeAll(async () => {
   process.env.RECEIPT_SIGNING_KEYS          = `rk1:${Buffer.from(privateKey as unknown as ArrayBuffer).toString('base64url')}`;
   process.env.RECEIPT_SIGNING_ACTIVE_KEY_ID = 'rk1';
 
+  // db mode is required for TIER3_APPROVAL_QUORUM > 1 (env mode has exactly one approver identity).
   process.env.DATABASE_URL              = DB_URL;
-  process.env.AGENT_ID                  = AGENT_ID;
-  process.env.AGENT_TOKEN               = AGENT_TOKEN;
-  process.env.APPROVER_ID               = APPROVER_ID_A;
-  process.env.APPROVER_TOKEN            = APPROVER_TOKEN_A;
+  process.env.IDENTITY_TABLE_MODE       = 'db';
+  process.env.TOKEN_HMAC_PEPPER         = TOKEN_PEPPER;
   process.env.AUDIT_HMAC_KEYS           = `k1:${AUDIT_KEY}`;
   process.env.AUDIT_HMAC_ACTIVE_KEY_ID  = 'k1';
   process.env.PAYLOAD_KEYS              = `k1:${ENC_KEY_HEX}`;
   process.env.PAYLOAD_ACTIVE_KEY_ID     = 'k1';
   process.env.REDACTION_HMAC_KEY        = 'quorum-redact-key-that-is-32ch!!';
   process.env.TIER3_APPROVAL_QUORUM     = '2';
+  // Remove env-mode identity vars so loadConfig doesn't try to parse them.
+  delete process.env.AGENT_ID;
+  delete process.env.AGENT_TOKEN;
+  delete process.env.APPROVER_ID;
+  delete process.env.APPROVER_TOKEN;
 
   config  = loadConfig();
   pool    = new Pool({ connectionString: DB_URL });
   await resetAndMigrate(pool);
   catalog = loadCatalog(FIXTURES_CATALOG).catalog;
 
-  // Seed second approver credentials (db mode not in use here — env mode uses APPROVER_ID_A).
-  // For quorum, we directly drive the approval service so both approver IDs are used directly
-  // as approverId in the service calls without routing through HTTP auth (HTTP tests use APPROVER_ID_A).
+  // Seed identities with HMAC-peppered token hashes (db-mode auth requirement).
+  function hmacToken(token: string): Buffer {
+    return createHmac('sha256', TOKEN_PEPPER).update(token).digest();
+  }
+  await adminSeed(pool,
+    `INSERT INTO identities (id, role, token_hash, display_name)
+     VALUES
+       ($1, 'agent',    $4, 'Quorum Agent'),
+       ($2, 'approver', $5, 'Quorum Approver A'),
+       ($3, 'approver', $6, 'Quorum Approver B')
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      AGENT_ID, APPROVER_ID_A, APPROVER_ID_B,
+      hmacToken(AGENT_TOKEN), hmacToken(APPROVER_TOKEN_A), hmacToken(APPROVER_TOKEN_B),
+    ],
+  );
 });
 
-afterAll(async () => { await pool.end(); });
+afterAll(async () => {
+  await pool.end();
+  delete process.env.IDENTITY_TABLE_MODE;
+  delete process.env.TOKEN_HMAC_PEPPER;
+});
 
 // ---------------------------------------------------------------------------
 // Test 1: Happy path — 2-of-2 quorum via HTTP

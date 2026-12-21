@@ -294,6 +294,7 @@ TIER3_APPROVAL_QUORUM=2  # require 2 distinct approvers (default: 1)
 - Duplicate votes from the same approver return HTTP 409 `DUPLICATE_VOTE`.
 - Self-approval is still forbidden: an approver cannot vote on their own run.
 - `TIER3_APPROVAL_QUORUM=1` (the default) leaves the existing single-approver path unchanged.
+- **Env mode has exactly one approver identity**, so `TIER3_APPROVAL_QUORUM > 1` is incompatible with `IDENTITY_TABLE_MODE=env` and throws at boot. Set `IDENTITY_TABLE_MODE=db` to use quorum with multiple approver identities.
 
 **Evidence and receipts:**
 

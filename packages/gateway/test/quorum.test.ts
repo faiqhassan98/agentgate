@@ -71,8 +71,20 @@ describe('TIER3_APPROVAL_QUORUM config parsing', () => {
     expect(cfg.tier3ApprovalQuorum).toBe(1);
   });
 
-  it('parses TIER3_APPROVAL_QUORUM=3 correctly', () => {
-    const cfg = loadConfigWith({ ...BASE_ENV, TIER3_APPROVAL_QUORUM: '3' });
+  it('parses TIER3_APPROVAL_QUORUM=3 correctly (db mode required for quorum > 1)', () => {
+    // quorum > 1 requires IDENTITY_TABLE_MODE=db; env mode has exactly one approver.
+    const dbEnv = {
+      IDENTITY_TABLE_MODE: 'db',
+      AUDIT_HMAC_KEYS: BASE_ENV['AUDIT_HMAC_KEYS']!,
+      AUDIT_HMAC_ACTIVE_KEY_ID: BASE_ENV['AUDIT_HMAC_ACTIVE_KEY_ID']!,
+      PAYLOAD_KEYS: BASE_ENV['PAYLOAD_KEYS']!,
+      PAYLOAD_ACTIVE_KEY_ID: BASE_ENV['PAYLOAD_ACTIVE_KEY_ID']!,
+      DATABASE_URL: BASE_ENV['DATABASE_URL']!,
+      REDACTION_HMAC_KEY: BASE_ENV['REDACTION_HMAC_KEY']!,
+      TOKEN_HMAC_PEPPER: 'prod-token-hmac-pepper-at-least-32ch',
+      TIER3_APPROVAL_QUORUM: '3',
+    };
+    const cfg = loadConfigWith(dbEnv);
     expect(cfg.tier3ApprovalQuorum).toBe(3);
   });
 

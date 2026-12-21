@@ -580,6 +580,16 @@ export function loadConfig(): GatewayConfig {
     tier3ApprovalQuorum = parsed;
   }
 
+  // Fail-closed: env mode has exactly one approver identity, so quorum > 1 can never
+  // be satisfied — every tier-3 run would wait until TTL expiry. Throw at boot
+  // rather than silently dead-locking tier-3 runs at runtime.
+  if (identityMode === 'env' && tier3ApprovalQuorum > 1) {
+    throw new Error(
+      `TIER3_APPROVAL_QUORUM=${tier3ApprovalQuorum} is incompatible with IDENTITY_TABLE_MODE=env, ` +
+      `which has exactly one approver identity. Set IDENTITY_TABLE_MODE=db, or set TIER3_APPROVAL_QUORUM=1.`,
+    );
+  }
+
   checkProductionGuards({
     agentToken: rawAgentToken,
     approverToken: rawApproverToken,
