@@ -412,3 +412,87 @@ describe('property: quorum_threshold always >= 1', () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// GET /approval/:id/detail — quorum field passthrough (service stubbed)
+// ---------------------------------------------------------------------------
+
+import type { GetDetailResult } from '../src/services/types';
+
+
+function makeDetailStubService(detailResult: GetDetailResult): ApprovalService {
+  return {
+    getStatus: jest.fn(),
+    getDetail: jest.fn().mockResolvedValue(detailResult),
+    approve: jest.fn(),
+    reject: jest.fn(),
+    getReceipt: jest.fn(),
+  } as unknown as ApprovalService;
+}
+
+function makeDetailApp(detailResult: GetDetailResult) {
+  const app = express();
+  app.use(express.json());
+  app.use((_req, _res, next) => {
+    (_req as unknown as Record<string, unknown>)['identity'] = { actorId: 'approver-001', role: 'approver' };
+    next();
+  });
+  app.use('/approval', approvalRouter(makeDetailStubService(detailResult)));
+  return app;
+}
+
+const DETAIL_ID = '00000000-0000-0000-0000-000000000099';
+
+describe('GET /approval/:id/detail — quorum field passthrough', () => {
+  const BASE_DETAIL: Extract<GetDetailResult, { kind: 'found' }> = {
+    kind: 'found',
+    payload: { x: 1 },
+    bindingHash: 'a'.repeat(64),
+    catalogVersion: null,
+    toolName: 'test_tool',
+    actionClass: 'write',
+    actorId: 'agent-001',
+    ttlExpiresAt: null,
+  };
+
+  it('omits quorum fields when threshold is absent (non-quorum run)', async () => {
+    const app = makeDetailApp(BASE_DETAIL);
+    const res = await request(app).get(`/approval/${DETAIL_ID}/detail`);
+    expect(res.status).toBe(200);
+    expect(res.body.payload).toBeDefined();
+    expect(res.body.quorum_threshold).toBeUndefined();
+    expect(res.body.votes_so_far).toBeUndefined();
+    expect(res.body.voted_approver_ids).toBeUndefined();
+    expect(res.body.has_voted).toBeUndefined();
+  });
+
+  it('includes quorum fields when threshold > 1 and votes are present', async () => {
+    const app = makeDetailApp({
+      ...BASE_DETAIL,
+      quorumThreshold: 2,
+      votesSoFar: 1,
+      votedApproverIds: ['approver-001'],
+      hasVoted: true,
+    });
+    const res = await request(app).get(`/approval/${DETAIL_ID}/detail`);
+    expect(res.status).toBe(200);
+    expect(res.body.quorum_threshold).toBe(2);
+    expect(res.body.votes_so_far).toBe(1);
+    expect(res.body.voted_approver_ids).toEqual(['approver-001']);
+    expect(res.body.has_voted).toBe(true);
+  });
+
+  it('has_voted is false when requesting approver has not yet voted', async () => {
+    const app = makeDetailApp({
+      ...BASE_DETAIL,
+      quorumThreshold: 2,
+      votesSoFar: 1,
+      votedApproverIds: ['approver-002'],
+      hasVoted: false,
+    });
+    const res = await request(app).get(`/approval/${DETAIL_ID}/detail`);
+    expect(res.status).toBe(200);
+    expect(res.body.has_voted).toBe(false);
+    expect(res.body.voted_approver_ids).toEqual(['approver-002']);
+  });
+});

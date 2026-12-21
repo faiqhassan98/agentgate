@@ -500,3 +500,90 @@ it('Test 10: single-approver (quorum_threshold=1) path unchanged — returns app
   );
   expect(rows[0]!.current_state).toBe('approved');
 });
+
+// ---------------------------------------------------------------------------
+// Test 11: GET /runs — quorum fields in list response
+// ---------------------------------------------------------------------------
+
+it('Test 11: GET /runs includes votes_so_far for quorum run; non-quorum run has no votes_so_far', async () => {
+  // Seed a quorum run (threshold=2) and cast one vote
+  const { correlationId: qCorrId, hash: qHash } = await seedPendingTier3({ quorumThreshold: 2 });
+  const { createApprovalService } = await import('../src/services/ApprovalService');
+  const svc = createApprovalService(pool, config);
+  const v1 = await svc.approve({ approverId: APPROVER_ID_A, correlationId: qCorrId, bindingHash: qHash });
+  expect(v1.kind).toBe('vote_recorded');
+
+  // Seed a non-quorum run (threshold=1)
+  const { correlationId: nqCorrId } = await seedPendingTier3({ quorumThreshold: 1 });
+
+  const app = makeApp();
+  const res = await request(app)
+    .get('/runs?state=pending_approval&limit=100')
+    .set(approverAHeaders());
+  expect(res.status).toBe(200);
+
+  const qRun = (res.body as { runs: Array<Record<string, unknown>> }).runs
+    .find(r => r['correlation_id'] === qCorrId);
+  const nqRun = (res.body as { runs: Array<Record<string, unknown>> }).runs
+    .find(r => r['correlation_id'] === nqCorrId);
+
+  expect(qRun).toBeDefined();
+  expect(qRun!['quorum_threshold']).toBe(2);
+  expect(qRun!['votes_so_far']).toBe(1);
+
+  expect(nqRun).toBeDefined();
+  expect(nqRun!['quorum_threshold']).toBe(1);
+  expect(nqRun!['votes_so_far']).toBeUndefined();
+});
+
+// ---------------------------------------------------------------------------
+// Test 12: GET /approval/:id/detail — quorum fields for in-progress run
+// ---------------------------------------------------------------------------
+
+it('Test 12: GET /approval/:id/detail returns quorum fields; non-quorum run is unchanged', async () => {
+  // --- quorum run ---
+  const { correlationId: qCorrId, hash: qHash } = await seedPendingTier3({ quorumThreshold: 2 });
+  const { createApprovalService } = await import('../src/services/ApprovalService');
+  const svc = createApprovalService(pool, config);
+
+  // A votes — now 1/2 votes recorded
+  const v1 = await svc.approve({ approverId: APPROVER_ID_A, correlationId: qCorrId, bindingHash: qHash });
+  expect(v1.kind).toBe('vote_recorded');
+
+  const app = makeApp();
+
+  // A's detail view — has_voted should be true
+  const resA = await request(app)
+    .get(`/approval/${qCorrId}/detail`)
+    .set(approverAHeaders());
+  expect(resA.status).toBe(200);
+  expect(resA.body.quorum_threshold).toBe(2);
+  expect(resA.body.votes_so_far).toBe(1);
+  expect(resA.body.voted_approver_ids).toEqual([APPROVER_ID_A]);
+  expect(resA.body.has_voted).toBe(true);
+
+  // B's detail view — has_voted should be false
+  const { DbTokenIdentityProvider } = await import('../src/auth/dbIdentity');
+  const appB = (() => {
+    const idp = new DbTokenIdentityProvider(pool, config.tokenHmacPepper!);
+    const { createApp } = require('../src/app') as typeof import('../src/app');
+    return createApp(config, pool, catalog, escalatePolicy, undefined, idp);
+  })();
+  const resB = await request(appB)
+    .get(`/approval/${qCorrId}/detail`)
+    .set({ Authorization: `Bearer ${APPROVER_TOKEN_B}` });
+  expect(resB.status).toBe(200);
+  expect(resB.body.has_voted).toBe(false);
+  expect(resB.body.votes_so_far).toBe(1);
+
+  // --- non-quorum run ---
+  const { correlationId: nqCorrId } = await seedPendingTier3({ quorumThreshold: 1 });
+  const resNQ = await request(app)
+    .get(`/approval/${nqCorrId}/detail`)
+    .set(approverAHeaders());
+  expect(resNQ.status).toBe(200);
+  expect(resNQ.body.quorum_threshold).toBeUndefined();
+  expect(resNQ.body.votes_so_far).toBeUndefined();
+  expect(resNQ.body.has_voted).toBeUndefined();
+  expect(resNQ.body.payload).toBeDefined();
+});

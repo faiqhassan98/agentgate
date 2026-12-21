@@ -22,6 +22,10 @@ interface DetailResponse {
   action_class: 'read' | 'write' | 'destructive';
   actor_id: string;
   ttl_expires_at: string | null;
+  quorum_threshold?: number;
+  votes_so_far?: number;
+  voted_approver_ids?: string[];
+  has_voted?: boolean;
 }
 
 interface CatalogTool {
@@ -51,6 +55,7 @@ export function ActionDetailPanel({ run, onClose }: Props) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
   const [done, setDone] = useState<'approved' | 'rejected' | null>(null);
+  const [voteState, setVoteState] = useState<{ votesSoFar: number; quorumThreshold: number } | null>(null);
 
   useEffect(() => {
     setLoading(true);
@@ -82,7 +87,12 @@ export function ActionDetailPanel({ run, onClose }: Props) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ binding_hash: bindingHash }),
       });
-      if (res.ok) {
+      if (res.status === 202) {
+        // Vote recorded but quorum not yet met — distinct from full approval (200).
+        // Treating 202 as 'approved' was a bug: the run is still pending_approval.
+        const body = await res.json() as { votes_so_far: number; quorum_threshold: number };
+        setVoteState({ votesSoFar: body.votes_so_far, quorumThreshold: body.quorum_threshold });
+      } else if (res.ok) {
         setDone('approved');
       } else {
         const err = await res.json() as { error?: string };
@@ -154,12 +164,30 @@ export function ActionDetailPanel({ run, onClose }: Props) {
             </div>
           )}
 
+          {voteState && !done && (
+            <div className="rounded-md p-4 text-sm font-medium bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800">
+              Your vote recorded ({voteState.votesSoFar}/{voteState.quorumThreshold}) — waiting on {voteState.quorumThreshold - voteState.votesSoFar} more approver{voteState.quorumThreshold - voteState.votesSoFar === 1 ? '' : 's'}.
+            </div>
+          )}
+
           {!loading && !done && actionError && (
             <p className="text-sm text-[#991b1b] dark:text-[#f87171]">{actionError}</p>
           )}
 
           {detail && !done && (
             <>
+              {(detail.quorum_threshold ?? 1) > 1 && (
+                <div className="rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 px-4 py-3 text-sm">
+                  <div className="font-medium text-indigo-800 dark:text-indigo-200 mb-1">
+                    Multi-approver required ({detail.quorum_threshold} votes)
+                  </div>
+                  <div className="text-indigo-700 dark:text-indigo-300">
+                    {detail.votes_so_far ?? 0} of {detail.quorum_threshold} votes received
+                    {detail.has_voted && ' · Your vote is recorded'}
+                  </div>
+                </div>
+              )}
+
               <div>
                 <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1">
                   Binding hash{' '}
@@ -200,10 +228,10 @@ export function ActionDetailPanel({ run, onClose }: Props) {
                 <div className="flex gap-3">
                   <button
                     onClick={() => void handleApprove(detail.binding_hash)}
-                    disabled={actionLoading}
+                    disabled={actionLoading || detail.has_voted === true || voteState !== null}
                     className="rounded bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
                   >
-                    Approve
+                    {(detail.has_voted === true || voteState !== null) ? 'Vote Recorded' : 'Approve'}
                   </button>
                   <button
                     onClick={() => void handleReject('rejected by approver')}

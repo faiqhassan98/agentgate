@@ -41,7 +41,7 @@ export interface GetDetailInput {
 }
 
 export type GetDetailResult =
-  | { kind: 'found'; payload: unknown; bindingHash: string; catalogVersion: string | null; toolName: string; actionClass: string; actorId: string; ttlExpiresAt: Date | null }
+  | { kind: 'found'; payload: unknown; bindingHash: string; catalogVersion: string | null; toolName: string; actionClass: string; actorId: string; ttlExpiresAt: Date | null; quorumThreshold?: number; votesSoFar?: number; votedApproverIds?: string[]; hasVoted?: boolean }
   | { kind: 'not_found' }
   | { kind: 'integrity_failed' }
   | { kind: 'decrypt_error' }

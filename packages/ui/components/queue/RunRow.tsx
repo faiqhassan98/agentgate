@@ -11,6 +11,8 @@ interface Run {
   risk_tier: 1 | 2 | 3;
   ttl_expires_at: string | null;
   created_at: string;
+  quorum_threshold?: number;
+  votes_so_far?: number;
 }
 
 interface Props {
@@ -76,6 +78,15 @@ export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelec
       </td>
       <td className="px-4 py-3 text-xs text-zinc-500 dark:text-zinc-400">
         {new Date(run.created_at).toLocaleString()}
+      </td>
+      <td className="px-4 py-3 text-xs">
+        {(run.quorum_threshold ?? 1) > 1 ? (
+          <span className="inline-flex items-center rounded-full px-2 py-0.5 font-medium bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+            {run.votes_so_far ?? 0}/{run.quorum_threshold} votes
+          </span>
+        ) : (
+          <span className="text-zinc-400 dark:text-zinc-600">—</span>
+        )}
       </td>
     </tr>
   );

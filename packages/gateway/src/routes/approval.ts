@@ -58,6 +58,12 @@ export function approvalRouter(service: ApprovalService): express.Router {
             action_class: result.actionClass,
             actor_id: result.actorId,
             ttl_expires_at: result.ttlExpiresAt,
+            ...(result.quorumThreshold !== undefined ? {
+              quorum_threshold: result.quorumThreshold,
+              votes_so_far: result.votesSoFar,
+              voted_approver_ids: result.votedApproverIds,
+              has_voted: result.hasVoted,
+            } : {}),
           });
       }
     } catch (err) { next(err); }

@@ -34,6 +34,8 @@ interface Run {
   risk_tier: 1 | 2 | 3;
   ttl_expires_at: string | null;
   created_at: string;
+  quorum_threshold?: number;
+  votes_so_far?: number;
 }
 
 interface RunsResponse {
@@ -118,6 +120,7 @@ export function RunsTable() {
               <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Risk</th>
               <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">TTL</th>
               <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Created</th>
+              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Votes</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">

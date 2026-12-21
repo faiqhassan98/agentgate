@@ -77,6 +77,39 @@ async function getStatus(pool: Pool, input: GetStatusInput): Promise<GetStatusRe
 }
 
 async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<GetDetailResult> {
+  const txResult = await getDetailTx(pool, config, input);
+  if (txResult.kind !== 'found') return txResult;
+
+  // Phase 2: quorum vote read — plain pool query, fully outside the transaction.
+  // getDetailTx has already released its client before returning here.
+  // Destructure _runId out before returning — it's an internal carrier, not part of GetDetailResult.
+  const { _runId: runId, ...baseFound } = txResult;
+
+  if (txResult.quorumThreshold !== undefined && txResult.quorumThreshold > 1) {
+    const { rows: voteRows } = await pool.query<{ approver_id: string }>(
+      `SELECT approver_id FROM quorum_votes WHERE action_run_id = $1 ORDER BY voted_at ASC`,
+      [runId],
+    );
+    const votedApproverIds = voteRows.map(v => v.approver_id);
+    return {
+      ...baseFound,
+      votesSoFar: votedApproverIds.length,
+      votedApproverIds,
+      hasVoted: votedApproverIds.includes(input.approverId),
+    };
+  }
+
+  return baseFound;
+}
+
+// getDetailTx returns `_runId` (the internal DB row id) so the outer function can
+// query quorum_votes without re-fetching the run.  It is stripped before the
+// result leaves getDetail().
+type DetailTxResult =
+  | (Extract<GetDetailResult, { kind: 'found' }> & { _runId: string })
+  | Exclude<GetDetailResult, { kind: 'found' }>;
+
+async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<DetailTxResult> {
   const client: PoolClient = await connectFromPool(pool);
   try {
     await client.query('BEGIN');
@@ -88,9 +121,11 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
       payload_hash: string; payload_key_id: string | null;
       tool_name: string; action_class: string; catalog_version: string | null;
       ttl_expires_at: Date | null; current_state: string;
+      quorum_threshold: number;
     }>(
       `SELECT id, actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
-              tool_name, action_class, catalog_version, ttl_expires_at, current_state
+              tool_name, action_class, catalog_version, ttl_expires_at, current_state,
+              quorum_threshold
        FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
       [input.correlationId],
     );
@@ -161,6 +196,7 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
     await client.query('COMMIT');
     return {
       kind: 'found',
+      _runId: r.id,
       payload,
       bindingHash: r.payload_hash,
       catalogVersion,
@@ -168,6 +204,7 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
       actionClass: r.action_class,
       actorId: r.actor_id,
       ttlExpiresAt: r.ttl_expires_at,
+      ...(r.quorum_threshold > 1 ? { quorumThreshold: r.quorum_threshold } : {}),
     };
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }

@@ -80,27 +80,33 @@ export function runsRouter(pool: Pool): express.Router {
         current_state: string; risk_tier: number;
         ttl_expires_at: Date | null; created_at: Date;
         created_at_pg: string; // raw PG text with µs precision, used for the cursor
+        quorum_threshold: number;
+        votes_so_far: string; // COUNT(*) comes back as string from pg
       };
 
       let rows: RunRow[];
       if (cursor === null) {
         ({ rows } = await pool.query<RunRow>(
-          `SELECT id, correlation_id, tool_name, actor_id, current_state, risk_tier, ttl_expires_at,
-                  created_at, created_at::text AS created_at_pg
-           FROM action_runs
-           WHERE current_state = $1
-           ORDER BY created_at ASC, id ASC
+          `SELECT ar.id, ar.correlation_id, ar.tool_name, ar.actor_id, ar.current_state, ar.risk_tier,
+                  ar.ttl_expires_at, ar.created_at, ar.created_at::text AS created_at_pg,
+                  ar.quorum_threshold,
+                  (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far
+           FROM action_runs ar
+           WHERE ar.current_state = $1
+           ORDER BY ar.created_at ASC, ar.id ASC
            LIMIT $2`,
           [state, limitNum + 1],
         ));
       } else {
         ({ rows } = await pool.query<RunRow>(
-          `SELECT id, correlation_id, tool_name, actor_id, current_state, risk_tier, ttl_expires_at,
-                  created_at, created_at::text AS created_at_pg
-           FROM action_runs
-           WHERE current_state = $1
-             AND (created_at, id) > ($2::timestamptz, $3::uuid)
-           ORDER BY created_at ASC, id ASC
+          `SELECT ar.id, ar.correlation_id, ar.tool_name, ar.actor_id, ar.current_state, ar.risk_tier,
+                  ar.ttl_expires_at, ar.created_at, ar.created_at::text AS created_at_pg,
+                  ar.quorum_threshold,
+                  (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far
+           FROM action_runs ar
+           WHERE ar.current_state = $1
+             AND (ar.created_at, ar.id) > ($2::timestamptz, $3::uuid)
+           ORDER BY ar.created_at ASC, ar.id ASC
            LIMIT $4`,
           [state, cursor.created_at, cursor.id, limitNum + 1],
         ));
@@ -114,14 +120,16 @@ export function runsRouter(pool: Pool): express.Router {
 
       res.status(200).json({
         runs: page.map(r => ({
-          id:             r.id,
-          correlation_id: r.correlation_id,
-          tool_name:      r.tool_name,
-          actor_id:       r.actor_id,
-          current_state:  r.current_state,
-          risk_tier:      r.risk_tier,
-          ttl_expires_at: r.ttl_expires_at,
-          created_at:     r.created_at,
+          id:              r.id,
+          correlation_id:  r.correlation_id,
+          tool_name:       r.tool_name,
+          actor_id:        r.actor_id,
+          current_state:   r.current_state,
+          risk_tier:       r.risk_tier,
+          ttl_expires_at:  r.ttl_expires_at,
+          created_at:      r.created_at,
+          quorum_threshold: r.quorum_threshold,
+          ...(r.quorum_threshold > 1 ? { votes_so_far: Number(r.votes_so_far) } : {}),
         })),
         next_cursor: nextCursor,
       });
