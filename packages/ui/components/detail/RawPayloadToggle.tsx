@@ -13,7 +13,7 @@ export function RawPayloadToggle({ payload }: Props) {
     <div className="mt-4">
       <button
         onClick={() => setOpen(o => !o)}
-        className="text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 underline focus:outline-none focus:ring-2 focus:ring-indigo-500 rounded motion-safe:transition-colors motion-safe:duration-150"
+        className="text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-zinc-900 rounded motion-safe:transition-colors motion-safe:duration-150"
       >
         {open ? 'Hide raw payload' : 'Show raw payload'}
       </button>

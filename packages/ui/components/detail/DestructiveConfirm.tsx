@@ -33,21 +33,21 @@ export function DestructiveConfirm({ toolName, bindingHash, onApprove, onReject,
           onChange={e => setConfirmInput(e.target.value)}
           aria-label="Type the tool name to confirm"
           autoComplete="off"
-          className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 text-sm font-mono text-zinc-900 dark:text-zinc-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 text-sm font-mono text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300"
         />
       </div>
       <div className="flex gap-3">
         <button
           onClick={() => onApprove(bindingHash)}
           disabled={!isConfirmed || disabled}
-          className="rounded bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors motion-safe:duration-150"
+          className="rounded bg-accent-600 hover:bg-accent-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-600 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors motion-safe:duration-150"
         >
           Approve
         </button>
         <button
           onClick={() => onReject('rejected by approver')}
           disabled={disabled}
-          className="rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
+          className="rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
         >
           Reject
         </button>

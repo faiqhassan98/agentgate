@@ -81,7 +81,7 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [actionLoading, setActionLoading] = useState(false);
+  const [pendingAction, setPendingAction] = useState<'approve' | 'reject' | null>(null);
   const [done, setDone] = useState<'approved' | 'rejected' | null>(null);
   const [voteState, setVoteState] = useState<{ votesSoFar: number; quorumThreshold: number } | null>(null);
 
@@ -108,7 +108,7 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
 
   async function handleApprove(bindingHash: string) {
     setActionError(null);
-    setActionLoading(true);
+    setPendingAction('approve');
     try {
       const res = await fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/approve`, {
         method: 'POST',
@@ -125,13 +125,13 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
         setActionError(err.error ?? 'Approve failed.');
       }
     } finally {
-      setActionLoading(false);
+      setPendingAction(null);
     }
   }
 
   async function handleReject(reason: string) {
     setActionError(null);
-    setActionLoading(true);
+    setPendingAction('reject');
     try {
       const res = await fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/reject`, {
         method: 'POST',
@@ -145,7 +145,7 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
         setActionError(err.error ?? 'Reject failed.');
       }
     } finally {
-      setActionLoading(false);
+      setPendingAction(null);
     }
   }
 
@@ -269,16 +269,16 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
                   bindingHash={detail.binding_hash}
                   onApprove={handleApprove}
                   onReject={handleReject}
-                  disabled={actionLoading}
+                  disabled={pendingAction !== null}
                 />
               ) : (
                 <div className="flex gap-3">
                   <button
                     onClick={() => void handleApprove(detail.binding_hash)}
-                    disabled={actionLoading || detail.has_voted === true || voteState !== null}
+                    disabled={pendingAction !== null || detail.has_voted === true || voteState !== null}
                     className="inline-flex items-center gap-2 rounded bg-accent-600 hover:bg-accent-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-600 focus-visible:ring-offset-2 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
                   >
-                    {actionLoading ? (
+                    {pendingAction === 'approve' ? (
                       <>
                         <Spinner className="w-4 h-4" />
                         Approving…
@@ -291,10 +291,10 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
                   </button>
                   <button
                     onClick={() => void handleReject('rejected by approver')}
-                    disabled={actionLoading}
+                    disabled={pendingAction !== null}
                     className="inline-flex items-center gap-2 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
                   >
-                    {actionLoading ? (
+                    {pendingAction === 'reject' ? (
                       <>
                         <Spinner className="w-4 h-4" />
                         Rejecting…

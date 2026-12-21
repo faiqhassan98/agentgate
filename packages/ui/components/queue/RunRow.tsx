@@ -53,13 +53,15 @@ const RISK_TIER_TEXT: Record<1 | 2 | 3, string> = {
   3: 'text-[#991b1b] dark:text-[#f87171]',
 };
 
+function pad2(n: number): string { return String(n).padStart(2, '0'); }
+
 function formatTTL(ms: number): string {
   if (ms <= 0) return 'Expired';
   const s = Math.floor(ms / 1000);
   const m = Math.floor(s / 60);
   const h = Math.floor(m / 60);
-  if (h > 0) return `${h}h ${m % 60}m`;
-  if (m > 0) return `${m}m ${s % 60}s`;
+  if (h > 0) return `${h}h ${pad2(m % 60)}m`;
+  if (m > 0) return `${m}m ${pad2(s % 60)}s`;
   return `${s}s`;
 }
 
@@ -88,7 +90,7 @@ export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelec
       <td className={`px-4 py-3 font-medium ${RISK_TIER_TEXT[run.risk_tier]}`}>
         {RISK_TIER_LABEL[run.risk_tier]}
       </td>
-      <td className={`px-4 py-3 font-mono tabular-nums text-xs ${expired ? 'text-danger dark:text-danger-dark' : 'text-zinc-700 dark:text-zinc-300'}`}>
+      <td className={`px-4 py-3 font-mono tabular-nums text-xs min-w-[5.5rem] ${expired ? 'text-danger dark:text-danger-dark' : 'text-zinc-700 dark:text-zinc-300'}`}>
         {run.ttl_expires_at ? formatTTL(remainingMs) : '—'}
       </td>
       <td className="px-4 py-3 tabular-nums text-xs text-zinc-500 dark:text-zinc-400">
