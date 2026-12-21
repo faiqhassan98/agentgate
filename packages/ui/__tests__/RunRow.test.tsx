@@ -1,4 +1,5 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, act } from '@testing-library/react';
+import { vi, beforeEach, afterEach } from 'vitest';
 import { RunRow } from '@/components/queue/RunRow';
 
 const BASE_RUN = {
@@ -19,6 +20,45 @@ const BASE_PROPS = {
   isSelected: false,
   onClick: () => undefined,
 };
+
+describe('RunRow — TTL snapshot memoization (regression: infinite re-render loop)', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('does not throw "Maximum update depth exceeded" when ttl_expires_at is set', () => {
+    const ttl = new Date(Date.now() + 30000).toISOString();
+    expect(() => {
+      render(
+        <table><tbody>
+          <RunRow
+            run={{ ...BASE_RUN, ttl_expires_at: ttl }}
+            {...BASE_PROPS}
+          />
+        </tbody></table>,
+      );
+    }).not.toThrow();
+  });
+
+  it('ticks remainingMs down across timer advances without looping', () => {
+    const ttl = new Date(Date.now() + 30000).toISOString();
+    render(
+      <table><tbody>
+        <RunRow
+          run={{ ...BASE_RUN, ttl_expires_at: ttl }}
+          {...BASE_PROPS}
+        />
+      </tbody></table>,
+    );
+    // Initial render: ~30s remaining
+    expect(screen.getByText('30s')).toBeInTheDocument();
+
+    act(() => { vi.advanceTimersByTime(5000); });
+    expect(screen.getByText('25s')).toBeInTheDocument();
+
+    act(() => { vi.advanceTimersByTime(5000); });
+    expect(screen.getByText('20s')).toBeInTheDocument();
+  });
+});
 
 describe('RunRow — quorum vote badge', () => {
   it('renders vote-progress badge for a quorum run (threshold > 1)', () => {

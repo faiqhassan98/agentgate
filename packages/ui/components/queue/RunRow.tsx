@@ -1,5 +1,6 @@
 'use client';
 
+import { useMemo } from 'react';
 import { useTTL } from '@/lib/useTTL';
 
 interface Run {
@@ -53,9 +54,13 @@ function formatTTL(ms: number): string {
 }
 
 export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelected, onClick }: Props) {
-  const snapshot = run.ttl_expires_at
-    ? { ttlExpiresAt: run.ttl_expires_at, serverDateHeader: serverDate, fetchStart, clientReceiveTime }
-    : null;
+  const { ttl_expires_at: ttlExpiresAt } = run;
+  const snapshot = useMemo(
+    () => ttlExpiresAt
+      ? { ttlExpiresAt, serverDateHeader: serverDate, fetchStart, clientReceiveTime }
+      : null,
+    [ttlExpiresAt, serverDate, fetchStart, clientReceiveTime],
+  );
   const { remainingMs, expired } = useTTL(snapshot);
 
   return (
