@@ -45,10 +45,38 @@ interface CatalogResponse {
 
 interface Props {
   run: Run;
+  isOpen: boolean;
   onClose: () => void;
 }
 
-export function ActionDetailPanel({ run, onClose }: Props) {
+const RISK_TIER_BADGE: Record<1 | 2 | 3, string> = {
+  1: 'text-[#166534] dark:text-[#4ade80] bg-[#166534]/[0.08] dark:bg-[#4ade80]/[0.08] ring-[#166534]/20 dark:ring-[#4ade80]/20',
+  2: 'text-[#92400e] dark:text-[#fbbf24] bg-[#92400e]/[0.08] dark:bg-[#fbbf24]/[0.08] ring-[#92400e]/20 dark:ring-[#fbbf24]/20',
+  3: 'text-[#991b1b] dark:text-[#f87171] bg-[#991b1b]/[0.08] dark:bg-[#f87171]/[0.08] ring-[#991b1b]/20 dark:ring-[#f87171]/20',
+};
+
+const RISK_TIER_LABEL: Record<1 | 2 | 3, string> = {
+  1: 'Low risk',
+  2: 'Medium risk',
+  3: 'High risk',
+};
+
+function Spinner({ className = '' }: { className?: string }) {
+  return (
+    <svg
+      className={`animate-spin ${className}`}
+      xmlns="http://www.w3.org/2000/svg"
+      fill="none"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
+      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+    </svg>
+  );
+}
+
+export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -88,8 +116,6 @@ export function ActionDetailPanel({ run, onClose }: Props) {
         body: JSON.stringify({ binding_hash: bindingHash }),
       });
       if (res.status === 202) {
-        // Vote recorded but quorum not yet met — distinct from full approval (200).
-        // Treating 202 as 'approved' was a bug: the run is still pending_approval.
         const body = await res.json() as { votes_so_far: number; quorum_threshold: number };
         setVoteState({ votesSoFar: body.votes_so_far, quorumThreshold: body.quorum_threshold });
       } else if (res.ok) {
@@ -125,39 +151,60 @@ export function ActionDetailPanel({ run, onClose }: Props) {
 
   return (
     <>
+      {/* Backdrop — fades with the panel */}
       <div
-        className="fixed inset-0 bg-black/40 z-40"
+        className={`fixed inset-0 bg-black/40 z-40 motion-safe:transition-opacity motion-safe:duration-200 ${isOpen ? 'opacity-100' : 'opacity-0'}`}
         onClick={onClose}
         aria-hidden="true"
       />
+
+      {/* Panel — slides in from right */}
       <div
-        className="fixed right-0 top-0 h-full w-full max-w-xl z-50 bg-white dark:bg-zinc-900 border-l border-zinc-200 dark:border-zinc-800 shadow-md dark:shadow-none overflow-y-auto motion-safe:transition-transform motion-safe:duration-200"
+        className={`fixed right-0 top-0 h-full w-full max-w-xl z-50 bg-white dark:bg-zinc-900 border-l border-zinc-200 dark:border-zinc-800 shadow-md dark:shadow-none overflow-y-auto motion-safe:transition-transform motion-safe:duration-[250ms] motion-safe:ease-out ${isOpen ? 'translate-x-0' : 'translate-x-full'}`}
         role="dialog"
         aria-modal="true"
         aria-label="Action detail"
       >
-        <div className="flex items-center justify-between p-6 border-b border-zinc-200 dark:border-zinc-800">
-          <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-50 font-mono">
-            {run.tool_name}
-          </h2>
+        {/* Header */}
+        <div className="flex items-start justify-between px-6 py-5 border-b border-zinc-200 dark:border-zinc-800">
+          <div className="min-w-0 flex-1 pr-4">
+            <div className="flex items-center gap-2 mb-1">
+              <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset ${RISK_TIER_BADGE[run.risk_tier]}`}>
+                {RISK_TIER_LABEL[run.risk_tier]}
+              </span>
+            </div>
+            <h2 className="font-mono font-semibold text-base text-zinc-900 dark:text-zinc-50 truncate">
+              {run.tool_name}
+            </h2>
+            <p className="mt-0.5 font-mono text-xs text-zinc-500 dark:text-zinc-400 truncate">
+              {run.actor_id}
+            </p>
+          </div>
+
+          {/* Close button — circular, neutral hover, never red */}
           <button
             onClick={onClose}
-            className="rounded-md p-2 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 motion-safe:transition-colors motion-safe:duration-150"
+            className="shrink-0 flex items-center justify-center w-8 h-8 rounded-full text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 motion-safe:transition-colors motion-safe:duration-150"
             aria-label="Close panel"
           >
-            ✕
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+              <path d="M1 1l12 12M13 1L1 13" />
+            </svg>
           </button>
         </div>
 
         <div className="p-6 space-y-6">
           {loading && (
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">Loading…</p>
+            <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400">
+              <Spinner className="w-4 h-4" />
+              Loading…
+            </div>
           )}
 
           {done && (
             <div className={`rounded-md p-4 text-sm font-medium ${
               done === 'approved'
-                ? 'bg-green-50 dark:bg-green-900/20 text-[#166534] dark:text-[#4ade80]'
+                ? 'bg-green-50 dark:bg-green-900/20 text-success dark:text-success-dark'
                 : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
             }`}>
               {done === 'approved' ? 'Approved successfully.' : 'Rejected.'}
@@ -165,23 +212,23 @@ export function ActionDetailPanel({ run, onClose }: Props) {
           )}
 
           {voteState && !done && (
-            <div className="rounded-md p-4 text-sm font-medium bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800">
+            <div className="rounded-md p-4 text-sm font-medium bg-brand-50 dark:bg-brand-800/20 text-brand-700 dark:text-brand-300 border border-brand-500/20 dark:border-brand-300/20">
               Your vote recorded ({voteState.votesSoFar}/{voteState.quorumThreshold}) — waiting on {voteState.quorumThreshold - voteState.votesSoFar} more approver{voteState.quorumThreshold - voteState.votesSoFar === 1 ? '' : 's'}.
             </div>
           )}
 
           {!loading && !done && actionError && (
-            <p className="text-sm text-[#991b1b] dark:text-[#f87171]">{actionError}</p>
+            <p className="text-sm text-danger dark:text-danger-dark">{actionError}</p>
           )}
 
           {detail && !done && (
             <>
               {(detail.quorum_threshold ?? 1) > 1 && (
-                <div className="rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 px-4 py-3 text-sm">
-                  <div className="font-medium text-indigo-800 dark:text-indigo-200 mb-1">
+                <div className="rounded-md border border-brand-500/20 dark:border-brand-300/20 bg-brand-50 dark:bg-brand-800/20 px-4 py-3 text-sm">
+                  <div className="font-medium text-brand-700 dark:text-brand-300 mb-1">
                     Multi-approver required ({detail.quorum_threshold} votes)
                   </div>
-                  <div className="text-indigo-700 dark:text-indigo-300">
+                  <div className="text-brand-600 dark:text-brand-400">
                     {detail.votes_so_far ?? 0} of {detail.quorum_threshold} votes received
                     {detail.has_voted && ' · Your vote is recorded'}
                   </div>
@@ -201,7 +248,7 @@ export function ActionDetailPanel({ run, onClose }: Props) {
                   </code>
                   <button
                     onClick={() => void navigator.clipboard.writeText(detail.binding_hash)}
-                    className="shrink-0 text-xs rounded px-2 py-1 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 motion-safe:transition-colors motion-safe:duration-150"
+                    className="shrink-0 text-xs rounded px-2 py-1 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 motion-safe:transition-colors motion-safe:duration-150"
                   >
                     Copy
                   </button>
@@ -229,16 +276,32 @@ export function ActionDetailPanel({ run, onClose }: Props) {
                   <button
                     onClick={() => void handleApprove(detail.binding_hash)}
                     disabled={actionLoading || detail.has_voted === true || voteState !== null}
-                    className="rounded bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
+                    className="inline-flex items-center gap-2 rounded bg-accent-600 hover:bg-accent-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-600 focus-visible:ring-offset-2 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
                   >
-                    {(detail.has_voted === true || voteState !== null) ? 'Vote Recorded' : 'Approve'}
+                    {actionLoading ? (
+                      <>
+                        <Spinner className="w-4 h-4" />
+                        Approving…
+                      </>
+                    ) : (detail.has_voted === true || voteState !== null) ? (
+                      'Vote Recorded'
+                    ) : (
+                      'Approve'
+                    )}
                   </button>
                   <button
                     onClick={() => void handleReject('rejected by approver')}
                     disabled={actionLoading}
-                    className="rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
+                    className="inline-flex items-center gap-2 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
                   >
-                    Reject
+                    {actionLoading ? (
+                      <>
+                        <Spinner className="w-4 h-4" />
+                        Rejecting…
+                      </>
+                    ) : (
+                      'Reject'
+                    )}
                   </button>
                 </div>
               )}

@@ -31,12 +31,22 @@ const RISK_TIER_LABEL: Record<1 | 2 | 3, string> = {
   3: 'High',
 };
 
+// Border color — left accent stripe
 const RISK_TIER_BORDER: Record<1 | 2 | 3, string> = {
   1: 'border-l-[#166534] dark:border-l-[#4ade80]',
   2: 'border-l-[#92400e] dark:border-l-[#fbbf24]',
   3: 'border-l-[#991b1b] dark:border-l-[#f87171]',
 };
 
+// Subtle row tint — makes the border stripe legible at rest without selection.
+// Computed contrasts (border color vs tinted bg): all ≥ 6.44:1 light, ≥ 6.89:1 dark.
+const RISK_TIER_ROW_BG: Record<1 | 2 | 3, string> = {
+  1: 'bg-[#166534]/[0.04] dark:bg-[#4ade80]/[0.04]',
+  2: 'bg-[#92400e]/[0.05] dark:bg-[#fbbf24]/[0.04]',
+  3: 'bg-[#991b1b]/[0.05] dark:bg-[#f87171]/[0.05]',
+};
+
+// Text color for the risk label chip
 const RISK_TIER_TEXT: Record<1 | 2 | 3, string> = {
   1: 'text-[#166534] dark:text-[#4ade80]',
   2: 'text-[#92400e] dark:text-[#fbbf24]',
@@ -67,9 +77,9 @@ export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelec
     <tr
       onClick={onClick}
       aria-selected={isSelected}
-      className={`cursor-pointer motion-safe:transition-colors motion-safe:duration-150 border-l-4 ${RISK_TIER_BORDER[run.risk_tier]} ${
+      className={`cursor-pointer motion-safe:transition-colors motion-safe:duration-150 border-l-4 ${RISK_TIER_BORDER[run.risk_tier]} ${RISK_TIER_ROW_BG[run.risk_tier]} ${
         isSelected
-          ? 'bg-indigo-50 dark:bg-indigo-950/40'
+          ? 'bg-brand-50 dark:bg-brand-800/20'
           : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
       }`}
     >
@@ -78,15 +88,15 @@ export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelec
       <td className={`px-4 py-3 font-medium ${RISK_TIER_TEXT[run.risk_tier]}`}>
         {RISK_TIER_LABEL[run.risk_tier]}
       </td>
-      <td className={`px-4 py-3 font-mono text-xs ${expired ? 'text-[#991b1b] dark:text-[#f87171]' : 'text-zinc-700 dark:text-zinc-300'}`}>
+      <td className={`px-4 py-3 font-mono tabular-nums text-xs ${expired ? 'text-danger dark:text-danger-dark' : 'text-zinc-700 dark:text-zinc-300'}`}>
         {run.ttl_expires_at ? formatTTL(remainingMs) : '—'}
       </td>
-      <td className="px-4 py-3 text-xs text-zinc-500 dark:text-zinc-400">
+      <td className="px-4 py-3 tabular-nums text-xs text-zinc-500 dark:text-zinc-400">
         {new Date(run.created_at).toLocaleString()}
       </td>
       <td className="px-4 py-3 text-xs">
         {(run.quorum_threshold ?? 1) > 1 ? (
-          <span className="inline-flex items-center rounded-full px-2 py-0.5 font-medium bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+          <span className="inline-flex items-center rounded-full px-2 py-0.5 font-medium bg-brand-50 dark:bg-brand-800/40 text-brand-600 dark:text-brand-300 border border-brand-500/20 dark:border-brand-300/20">
             {run.votes_so_far ?? 0}/{run.quorum_threshold} votes
           </span>
         ) : (
