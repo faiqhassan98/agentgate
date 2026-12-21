@@ -79,3 +79,18 @@ test.each([
 ])('agentgate_app cannot %s audit_events', async (_label, sql) => {
   await expect(appPool.query(sql)).rejects.toThrow();
 });
+
+test('gateway_role has exactly SELECT and INSERT on quorum_votes', async () => {
+  const { rows } = await admin.query<{ privilege_type: string }>(`
+    SELECT privilege_type
+    FROM information_schema.table_privileges
+    WHERE grantee = 'gateway_role' AND table_name = 'quorum_votes'
+    ORDER BY privilege_type
+  `);
+  expect(rows.map(r => r.privilege_type)).toEqual(['INSERT', 'SELECT']);
+});
+
+test('agentgate_app cannot UPDATE or DELETE quorum_votes', async () => {
+  await expect(appPool.query(`UPDATE quorum_votes SET approver_id = 'x' WHERE FALSE`)).rejects.toThrow();
+  await expect(appPool.query(`DELETE FROM quorum_votes WHERE FALSE`)).rejects.toThrow();
+});
