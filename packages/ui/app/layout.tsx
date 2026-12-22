@@ -12,7 +12,7 @@ const jetbrainsMono = JetBrains_Mono({
 const spaceGrotesk = Space_Grotesk({
   subsets: ['latin'],
   variable: '--font-space-grotesk',
-  weight: ['500', '700'],
+  weight: ['500', '600', '700'],
 });
 
 export const metadata: Metadata = {

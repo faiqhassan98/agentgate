@@ -30,8 +30,8 @@ export function AppNav() {
       <div className="max-w-6xl mx-auto px-4">
         <div className="flex items-center gap-1 -mb-px">
           {/* Wordmark — gradient text, violet-to-brand. No link; purely decorative identity. */}
-          <span className="mr-3 py-3 text-sm font-semibold tracking-tight select-none bg-gradient-to-r from-violet-600 to-brand-500 dark:from-violet-400 dark:to-brand-300 bg-clip-text text-transparent">
-            Pactra
+          <span className="mr-3 py-3 text-lg font-semibold font-space-grotesk tracking-[0.14em] select-none bg-gradient-to-r from-violet-600 to-brand-500 dark:from-violet-400 dark:to-brand-300 bg-clip-text text-transparent">
+            PACTRA
           </span>
 
           {LINKS.map(({ href, label }) => {
