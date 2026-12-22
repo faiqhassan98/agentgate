@@ -126,6 +126,26 @@ async function main() {
     } else {
       console.log(`Applied ${count} migration(s).`);
     }
+
+    // Set the agentgate_app login password from DATABASE_URL so local dev needs
+    // no manual ALTER ROLE step.  Skipped in production — password management
+    // there belongs to a secrets manager / ALTER ROLE outside of migrations.
+    if (process.env.NODE_ENV !== 'production') {
+      const appUrl = process.env.DATABASE_URL;
+      if (!appUrl) {
+        console.warn('Warning: DATABASE_URL not set — skipping agentgate_app password configuration.');
+      } else {
+        let appPassword;
+        try { appPassword = new URL(appUrl).password; } catch { /* invalid URL — skip */ }
+        if (appPassword) {
+          const escaped = lockClient.escapeLiteral(decodeURIComponent(appPassword));
+          await lockClient.query(`ALTER ROLE agentgate_app PASSWORD ${escaped}`);
+          console.log('  set   agentgate_app password (from DATABASE_URL)');
+        } else {
+          console.warn('Warning: DATABASE_URL has no password component — skipping agentgate_app password configuration.');
+        }
+      }
+    }
   } finally {
     lockClient.release();
     await pool.end();

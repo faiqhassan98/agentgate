@@ -10,21 +10,28 @@ tamper-evident audit trail.
 
 ```bash
 # 1. Start Postgres
+#    On a fresh volume, docker-compose automatically creates both databases:
+#    agentgate (dev) and agentgate_test (integration tests).
 docker compose up -d postgres
 
 # 2. Install dependencies
 cd packages/gateway && npm ci
 
-# 3. Apply migrations (uses DATABASE_ADMIN_URL — superuser connection)
-#    Copy the root .env.example → packages/gateway/.env and fill in the credentials.
-npm run migrate
+# 3. Copy and fill in the env file
+#    Set DATABASE_URL, DATABASE_ADMIN_URL, AGENT_ID, AGENT_TOKEN,
+#    APPROVER_ID, APPROVER_TOKEN, AUDIT_HMAC_KEYS + AUDIT_HMAC_ACTIVE_KEY_ID,
+#    PAYLOAD_KEYS + PAYLOAD_ACTIVE_KEY_ID, REDACTION_HMAC_KEY.
+#    For the local docker-compose setup:
+#      DATABASE_ADMIN_URL=postgres://postgres:postgres@localhost:5432/agentgate
+#      DATABASE_URL=postgres://agentgate_app:<your-chosen-password>@localhost:5432/agentgate
+cp .env.example .env
+# edit .env
 
-# 4. Set the agentgate_app password
-#    The docker-compose init script (scripts/init-dev.sql) sets it automatically on a
-#    fresh volume. If the volume already exists, set it manually:
-#      docker exec -it <container> psql -U postgres -c "ALTER ROLE agentgate_app PASSWORD 'your-password';"
-#    Or tear down the volume and let the init script run again:
-#      docker compose down -v && docker compose up -d postgres
+# 4. Apply migrations and configure the agentgate_app role password
+#    This applies all SQL migrations and then sets the agentgate_app login
+#    password to match the password in DATABASE_URL (non-production only).
+#    No separate ALTER ROLE step is needed.
+npm run migrate
 
 # 5. Run tests
 npm test                    # unit + property-based tests (no DB)
@@ -42,19 +49,27 @@ Running the full stack locally (gateway + UI) for manual smoke testing. Requires
 **Terminal 1 — gateway**
 
 ```bash
+# Start Postgres. On a fresh volume this creates both the agentgate and
+# agentgate_test databases automatically.
 docker compose up -d postgres
 
 cd packages/gateway
 cp .env.example .env
-# Edit .env: set DATABASE_URL, DATABASE_ADMIN_URL, AGENT_ID, AGENT_TOKEN,
-#            APPROVER_ID, APPROVER_TOKEN, AUDIT_HMAC_KEYS + ACTIVE_KEY_ID,
-#            PAYLOAD_KEYS + ACTIVE_KEY_ID, REDACTION_HMAC_KEY.
+# Edit .env:
+#   DATABASE_ADMIN_URL=postgres://postgres:postgres@localhost:5432/agentgate
+#   DATABASE_URL=postgres://agentgate_app:<pick-a-dev-password>@localhost:5432/agentgate
+#   AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN
+#   AUDIT_HMAC_KEYS + AUDIT_HMAC_ACTIVE_KEY_ID
+#   PAYLOAD_KEYS + PAYLOAD_ACTIVE_KEY_ID
+#   REDACTION_HMAC_KEY
 # Leave EXECUTOR_ENABLED=false unless you have a GITHUB_TOKEN.
 # Generate secrets: openssl rand -base64 32 | tr -d '='  (tokens/HMAC keys)
 #                   openssl rand -hex 32                  (PAYLOAD_KEYS value)
 
 npm ci
-npm run migrate   # applies migrations using DATABASE_ADMIN_URL
+# Applies all migrations and sets the agentgate_app role password from DATABASE_URL.
+# No separate ALTER ROLE step needed.
+npm run migrate
 npm run build
 npm start         # listens on http://127.0.0.1:3000
 ```
