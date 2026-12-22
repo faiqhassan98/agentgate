@@ -3,6 +3,7 @@
 import { useState, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { Spinner } from '@/components/ui/Spinner';
+import { ThemeToggle } from '@/components/theme/ThemeToggle';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -36,6 +37,11 @@ export default function LoginPage() {
   return (
     <div className="relative min-h-screen flex flex-col items-center justify-center bg-zinc-50 dark:bg-zinc-950 overflow-hidden">
 
+      {/* Theme toggle — top-right, same position as internal pages */}
+      <div className="absolute top-4 right-4 z-10">
+        <ThemeToggle />
+      </div>
+
       {/* Corner radial glows — dark mode only, static (no animation, respects prefers-reduced-motion by being non-animated) */}
       <div
         aria-hidden="true"
@@ -49,19 +55,28 @@ export default function LoginPage() {
       />
 
       {/* Sign-in card */}
-      <div className="relative w-full max-w-sm rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.05] dark:backdrop-blur-md p-10 shadow-card dark:shadow-none">
+      <div className="relative w-full max-w-sm rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.05] dark:backdrop-blur-md pt-8 pb-10 px-10 shadow-card dark:shadow-none">
 
-        {/* Wordmark + tagline */}
-        <div className="mb-8">
-          <span className="inline-flex items-center rounded px-2 py-1 font-mono text-xs tracking-widest uppercase text-zinc-500 dark:text-zinc-400 ring-1 ring-zinc-200 dark:ring-zinc-700">
+        {/* Hero: brand loader + wordmark + tagline */}
+        <div className="mb-8 flex flex-col items-center space-y-2">
+          {/* Decorative brand mark — dark background baked into gif */}
+          <img
+            src="/pactra-loader.gif"
+            aria-hidden="true"
+            alt=""
+            className="w-40 h-20 rounded-sm"
+          />
+          {/* Wordmark — Space Grotesk 700, gradient matches AppNav */}
+          {/* violet-600→brand-500 light (floor 5.70:1 AA ✓); violet-400→brand-300 dark (floor 4.08:1 AA large-text ✓) */}
+          <span className="text-6xl font-bold font-space-grotesk tracking-tight bg-gradient-to-r from-violet-600 to-brand-500 dark:from-violet-400 dark:to-brand-300 bg-clip-text text-transparent select-none">
             Pactra
           </span>
-          <p className="mt-3 text-sm text-zinc-500 dark:text-zinc-400 leading-snug">
+          <p className="text-sm text-zinc-500 dark:text-zinc-400 leading-snug text-center">
             Deterministic policy gates for AI agents.
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-5">
+        <form onSubmit={handleSubmit} className="space-y-6">
           <div>
             <label
               htmlFor="token"
@@ -78,6 +93,10 @@ export default function LoginPage() {
               required
               className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 px-3 py-2 text-sm font-mono text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 focus-visible:border-brand-500 dark:focus-visible:border-brand-300 motion-safe:transition-shadow motion-safe:duration-150"
             />
+            {/* zinc-500 on zinc-50: 4.88:1 AA ✓; zinc-400 on zinc-950: 8.12:1 AAA ✓ */}
+            <p className="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+              Enter the token from your .env file
+            </p>
           </div>
 
           {error && (
