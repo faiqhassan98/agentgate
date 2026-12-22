@@ -97,7 +97,7 @@ export default function LoginPage() {
 
       {/* Footer */}
       <p className="absolute bottom-6 text-xs text-zinc-400 dark:text-zinc-600 select-none">
-        © 2026 AgentGate. All rights reserved.
+        © 2026 Pactra. All rights reserved.
       </p>
     </div>
   );
