@@ -19,7 +19,7 @@ export function BrandLoader({ visible }: Props) {
       return () => cancelAnimationFrame(raf);
     } else {
       setOpacity(0);
-      const t = setTimeout(() => setInDom(false), 260);
+      const t = setTimeout(() => setInDom(false), 460);
       return () => clearTimeout(t);
     }
   }, [visible]);
@@ -38,7 +38,7 @@ export function BrandLoader({ visible }: Props) {
         alignItems: 'center',
         justifyContent: 'center',
         opacity,
-        transition: 'opacity 250ms ease-in-out',
+        transition: 'opacity 450ms cubic-bezier(0.4, 0, 0.2, 1)',
         pointerEvents: 'none',
       }}
     >

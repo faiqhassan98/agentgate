@@ -4,7 +4,7 @@ import { useState, useEffect, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { Spinner } from '@/components/ui/Spinner';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
-import { BrandLoader } from '@/components/brand/BrandLoader';
+import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 
 // ── Feature list icons ────────────────────────────────────────────────────────
 
@@ -19,7 +19,9 @@ function IconCheck() {
 function IconShield() {
   return (
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0 mt-0.5">
-      <path d="M8 1.5L13.5 4v4c0 3-2.5 5.5-5.5 6C5 13.5 2.5 11 2.5 8V4L8 1.5z" stroke="#39ff6a" strokeWidth="1.5" strokeLinejoin="round"/>
+      {/* Pentagon-shield: flat shoulders, curved bottom point */}
+      <path d="M8,1.5 L13.5,4 L13.5,9 C13.5,12.5 11,14.5 8,15.5 C5,14.5 2.5,12.5 2.5,9 L2.5,4 Z"
+        stroke="#39ff6a" strokeWidth="1.5" strokeLinejoin="round"/>
     </svg>
   );
 }
@@ -27,8 +29,14 @@ function IconShield() {
 function IconDoc() {
   return (
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0 mt-0.5">
-      <rect x="3" y="1.5" width="10" height="13" rx="1.5" stroke="#39ff6a" strokeWidth="1.5"/>
-      <path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3" stroke="#39ff6a" strokeWidth="1.3" strokeLinecap="round"/>
+      {/* Document body with dog-ear top-right corner */}
+      <path d="M4,1.5 L10.5,1.5 L13.5,4.5 L13.5,14.5 L2.5,14.5 L2.5,1.5 Z"
+        stroke="#39ff6a" strokeWidth="1.4" strokeLinejoin="round"/>
+      {/* Fold line */}
+      <path d="M10.5,1.5 L10.5,4.5 L13.5,4.5"
+        stroke="#39ff6a" strokeWidth="1.4" strokeLinejoin="round"/>
+      {/* Text lines */}
+      <path d="M5,7h5M5,9.5h5M5,12h3.5" stroke="#39ff6a" strokeWidth="1.2" strokeLinecap="round"/>
     </svg>
   );
 }
@@ -111,7 +119,7 @@ export default function LoginPage() {
   const [token, setToken] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [navigating, setNavigating] = useState(false);
+  const { show, hide } = useBrandLoader();
   const [isDesktop, setIsDesktop] = useState(false);
 
   useEffect(() => {
@@ -133,8 +141,11 @@ export default function LoginPage() {
         body: JSON.stringify({ token }),
       });
       if (res.ok) {
-        setNavigating(true);
-        setTimeout(() => router.push('/'), 1000);
+        show();
+        setTimeout(() => {
+          router.push('/');
+          setTimeout(() => hide(), 120);
+        }, 1000);
       } else {
         setError('Invalid token. Please try again.');
       }
@@ -146,11 +157,7 @@ export default function LoginPage() {
   }
 
   return (
-    <>
-      {/* Post-sign-in branded transition overlay */}
-      <BrandLoader visible={navigating} />
-
-      <div className="flex flex-col lg:flex-row h-screen overflow-hidden">
+    <div className="flex flex-col lg:flex-row h-screen overflow-hidden">
 
         {/* ── Left panel: brand / story ──────────────────────────────────── */}
         <div
@@ -184,7 +191,8 @@ export default function LoginPage() {
             </div>
 
             {/* Mid content — desktop only */}
-            <div className="hidden lg:flex flex-col justify-center flex-1 max-w-[560px] py-12">
+            <div className="hidden lg:flex flex-col justify-center flex-1 py-12">
+              {/* h1 unconstrained — bounded only by left panel width so the phrase reads naturally */}
               {/* clamp scales headline between laptop and large-desktop widths without a breakpoint jump */}
               <h1
                 className="font-space-grotesk font-semibold text-white leading-tight"
@@ -193,13 +201,13 @@ export default function LoginPage() {
                 Every action your agents take, verified before it runs.
               </h1>
               {/* zinc-400 on #09090b: 8.1:1 AAA ✓ */}
-              <p className="mt-4 text-base text-zinc-400 leading-relaxed">
+              <p className="mt-4 text-base text-zinc-400 leading-relaxed max-w-[560px]">
                 Pactra is a policy gateway for AI tool calls — every action is evaluated
                 against deterministic rules, approved by a human, and chained into an
                 auditable log.
               </p>
               {/* zinc-300 on #09090b: 14.1:1 AAA ✓; #39ff6a on #09090b: 15.4:1 AAA ✓ */}
-              <ul className="mt-8 space-y-4">
+              <ul className="mt-8 space-y-4 max-w-[560px]">
                 <li className="flex items-start gap-3 text-base leading-relaxed text-zinc-300">
                   <IconCheck />
                   Deterministic policy gates on every tool call
@@ -235,7 +243,7 @@ export default function LoginPage() {
 
             {/* Panel heading */}
             {/* zinc-900 on white: 17.1:1 AAA ✓; zinc-50 on zinc-950: ~18.1:1 AAA ✓ */}
-            <h2 className="font-space-grotesk font-semibold text-3xl text-zinc-900 dark:text-zinc-50">
+            <h2 className="font-space-grotesk font-semibold text-4xl text-zinc-900 dark:text-zinc-50">
               Welcome back
             </h2>
             {/* zinc-500 on white: 4.6:1 AA ✓; zinc-400 on zinc-950: 8.1:1 AAA ✓ */}
@@ -288,7 +296,6 @@ export default function LoginPage() {
           </div>
         </div>
 
-      </div>
-    </>
+    </div>
   );
 }

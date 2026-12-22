@@ -4,7 +4,7 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { Spinner } from '@/components/ui/Spinner';
-import { BrandLoader } from '@/components/brand/BrandLoader';
+import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 
 const LINKS = [
   { href: '/',        label: 'Pending approvals' },
@@ -14,26 +14,29 @@ const LINKS = [
 export function AppNav() {
   const pathname = usePathname();
   const router = useRouter();
+  const { show, hide } = useBrandLoader();
   const [signingOut, setSigningOut] = useState(false);
 
   async function handleSignOut() {
     setSigningOut(true);
     const start = Date.now();
+    show();
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
     } finally {
       const elapsed = Date.now() - start;
-      const holdRemaining = Math.max(0, 900 - elapsed);
+      // Navigate while overlay is still opaque, then reveal the new page
       setTimeout(() => {
-        setSigningOut(false);
-        setTimeout(() => router.push('/login'), 260);
-      }, holdRemaining);
+        router.push('/login');
+        setTimeout(() => {
+          hide();
+          setSigningOut(false);
+        }, 120);
+      }, Math.max(0, 900 - elapsed));
     }
   }
 
   return (
-    <>
-    <BrandLoader visible={signingOut} />
     <nav className="border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
       <div className="max-w-6xl mx-auto px-4">
         <div className="flex items-center gap-1 -mb-px">
@@ -75,6 +78,5 @@ export function AppNav() {
         </div>
       </div>
     </nav>
-    </>
   );
 }

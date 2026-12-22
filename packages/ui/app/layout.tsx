@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { Inter, JetBrains_Mono, Space_Grotesk } from 'next/font/google';
 import { ThemeProvider } from 'next-themes';
 import { AppChrome } from '@/components/layout/AppChrome';
-import { BrandSplash } from '@/components/brand/BrandSplash';
+import { BrandLoaderProvider } from '@/components/brand/BrandLoaderProvider';
 import './globals.css';
 
 const inter = Inter({ subsets: ['latin'], variable: '--font-inter' });
@@ -30,9 +30,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     >
       <body className="bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-50 font-sans antialiased">
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
-          <BrandSplash />
-          <AppChrome />
-          <main className="min-h-screen">{children}</main>
+          <BrandLoaderProvider>
+            <AppChrome />
+            <main className="min-h-screen">{children}</main>
+          </BrandLoaderProvider>
         </ThemeProvider>
       </body>
     </html>
