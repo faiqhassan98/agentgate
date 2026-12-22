@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { SchemaFieldRenderer } from '@/components/detail/SchemaFieldRenderer';
 import { DestructiveConfirm } from '@/components/detail/DestructiveConfirm';
 import { RawPayloadToggle } from '@/components/detail/RawPayloadToggle';
+import { Spinner } from '@/components/ui/Spinner';
 
 interface Run {
   id: string;
@@ -61,20 +62,6 @@ const RISK_TIER_LABEL: Record<1 | 2 | 3, string> = {
   3: 'High risk',
 };
 
-function Spinner({ className = '' }: { className?: string }) {
-  return (
-    <svg
-      className={`animate-spin ${className}`}
-      xmlns="http://www.w3.org/2000/svg"
-      fill="none"
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-    >
-      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-    </svg>
-  );
-}
 
 export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
   const [detail, setDetail] = useState<DetailResponse | null>(null);
@@ -276,7 +263,7 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
                   <button
                     onClick={() => void handleApprove(detail.binding_hash)}
                     disabled={pendingAction !== null || detail.has_voted === true || voteState !== null}
-                    className="inline-flex items-center gap-2 rounded bg-accent-600 hover:bg-accent-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-600 focus-visible:ring-offset-2 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
+                    className="inline-flex items-center gap-2 rounded bg-gradient-to-r from-violet-700 to-brand-700 hover:from-violet-600 hover:to-brand-600 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 focus-visible:ring-offset-2 disabled:opacity-50 motion-safe:transition-[background,box-shadow] motion-safe:duration-200 motion-safe:hover:shadow-violet-glow"
                   >
                     {pendingAction === 'approve' ? (
                       <>

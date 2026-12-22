@@ -59,10 +59,25 @@ const config: Config = {
           DEFAULT: '#1a567a',
           dark: '#7ab8d4',
         },
+        // Violet accent — CTA buttons and nav wordmark only. Dense data surfaces untouched.
+        // white on violet-600 (#7c3aed):  5.70:1 AA ✓
+        // white on violet-700 (#6d28d9):  7.10:1 AAA ✓
+        // white on gradient midpoint:     9.05:1 AAA ✓
+        // violet-600 on zinc-50 (nav wordmark light): 5.46:1 AA ✓
+        // violet-400 on zinc-900 (nav wordmark dark):  6.51:1 AA ✓
+        violet: {
+          300: '#c4b5fd',
+          400: '#a78bfa',
+          500: '#8b5cf6',
+          600: '#7c3aed',
+          700: '#6d28d9',
+          900: '#4c1d95',
+        },
       },
       boxShadow: {
         card: '0 1px 3px 0 rgb(0 0 0 / 0.07), 0 1px 2px -1px rgb(0 0 0 / 0.05)',
         'card-hover': '0 4px 6px -1px rgb(0 0 0 / 0.07), 0 2px 4px -2px rgb(0 0 0 / 0.05)',
+        'violet-glow': '0 0 24px 0 rgb(139 92 246 / 0.35)',
       },
       transitionDuration: {
         '150': '150ms',

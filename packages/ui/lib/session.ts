@@ -22,7 +22,7 @@ export function checkSessionConfig(): void {
 
 export const sessionOptions: SessionOptions = {
   password: process.env.SESSION_PASSWORD ?? DEV_FALLBACK_PASSWORD,
-  cookieName: 'agentgate_session',
+  cookieName: 'pactra_session',
   cookieOptions: {
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict',

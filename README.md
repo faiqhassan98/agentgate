@@ -1,4 +1,4 @@
-# agentgate
+# Pactra
 
 Runtime execution control for tool-using AI agents: deterministic policy gates,
 human approval bound to the exact payload, idempotent execution, and a
@@ -345,13 +345,13 @@ access, set `HOST=0.0.0.0` (or a specific interface address) in your `.env`.
 
 ### Run behind TLS
 
-agentgate speaks plain HTTP. Tokens, payloads and approval decisions must
+Pactra speaks plain HTTP. Tokens, payloads and approval decisions must
 travel over HTTPS. Run behind a TLS-terminating reverse proxy (nginx, Caddy,
 a load balancer) in any environment beyond localhost.
 
 ### Stateless replicas, per-process throttles
 
-agentgate is stateless: multiple replicas can run in parallel, all sharing one
+Pactra is stateless: multiple replicas can run in parallel, all sharing one
 Postgres instance. DB-level caps (rate cap, escalation cap, grind cap) are
 enforced globally by that shared database. The in-process token bucket and
 in-flight counter (`createActorThrottle`) are **per-process** — an actor spread

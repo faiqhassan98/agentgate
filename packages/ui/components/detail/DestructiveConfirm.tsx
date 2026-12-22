@@ -40,7 +40,7 @@ export function DestructiveConfirm({ toolName, bindingHash, onApprove, onReject,
         <button
           onClick={() => onApprove(bindingHash)}
           disabled={!isConfirmed || disabled}
-          className="rounded bg-accent-600 hover:bg-accent-700 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-600 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors motion-safe:duration-150"
+          className="rounded bg-gradient-to-r from-violet-700 to-brand-700 hover:from-violet-600 hover:to-brand-600 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-[background,box-shadow] motion-safe:duration-200 motion-safe:hover:shadow-violet-glow"
         >
           Approve
         </button>

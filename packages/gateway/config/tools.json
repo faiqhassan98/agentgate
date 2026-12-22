@@ -23,7 +23,7 @@
       "actionClass": "write",
       "riskTier": 2,
       "resourceKey": "{owner}/{repo}",
-      "resourceAllowlist": [],
+      "resourceAllowlist": ["faiqhassan98/agentgate"],
       "auditPlainFields": ["owner", "repo"],
       "schema": {
         "type": "object",
@@ -45,7 +45,7 @@
       "actionClass": "destructive",
       "riskTier": 3,
       "resourceKey": "{owner}/{repo}",
-      "resourceAllowlist": [],
+      "resourceAllowlist": ["faiqhassan98/agentgate"],
       "auditPlainFields": ["owner", "repo", "number"],
       "schema": {
         "type": "object",

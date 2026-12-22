@@ -1,4 +1,4 @@
-# agentgate — instructions for Claude Code
+# Pactra — instructions for Claude Code
 
 MCP action & approval gateway for tool-using AI agents. TypeScript + PostgreSQL, Next.js UI later.
 Owner is building it over 4 weekends as a portfolio project. **Weekend 1 is done. Next: Weekend 2.**

@@ -236,12 +236,44 @@ describe('GET /runs — results', () => {
     expect(ids).not.toContain(pendingId);
   });
 
-  it('sort=updated_at_desc returns a 200 response', async () => {
+  it('sort=updated_at_desc returns runs in descending updated_at order', async () => {
+    // Clear approved + rejected rows so we control the exact ordering.
+    await adminSeed(pool, `DELETE FROM action_runs WHERE current_state IN ('approved','rejected')`);
+
+    const { id: id1 } = await seedRun({ state: 'approved' });
+    const { id: id2 } = await seedRun({ state: 'rejected' });
+    const { id: id3 } = await seedRun({ state: 'approved' });
+
+    // Assign explicit updated_at values: id3 newest, id2 middle, id1 oldest.
+    await adminSeed(pool, `UPDATE action_runs SET updated_at = NOW() - INTERVAL '2 hours' WHERE id = $1`, [id1]);
+    await adminSeed(pool, `UPDATE action_runs SET updated_at = NOW() - INTERVAL '1 hour'  WHERE id = $1`, [id2]);
+    await adminSeed(pool, `UPDATE action_runs SET updated_at = NOW()                       WHERE id = $1`, [id3]);
+
     const res = await request(makeApp())
-      .get('/runs?state=approved,rejected&sort=updated_at_desc')
+      .get('/runs?state=approved,rejected&sort=updated_at_desc&limit=10')
       .set(approverHeaders());
     expect(res.status).toBe(200);
-    expect(Array.isArray(res.body.runs)).toBe(true);
+
+    const runs = res.body.runs as Array<{ id: string; updated_at: string }>;
+    // All three seeded runs must be present.
+    const returnedIds = runs.map(r => r.id);
+    expect(returnedIds).toContain(id1);
+    expect(returnedIds).toContain(id2);
+    expect(returnedIds).toContain(id3);
+
+    // updated_at values must be strictly non-increasing.
+    const timestamps = runs
+      .filter(r => [id1, id2, id3].includes(r.id))
+      .sort((a, b) => returnedIds.indexOf(a.id) - returnedIds.indexOf(b.id))
+      .map(r => new Date(r.updated_at).getTime());
+
+    for (let i = 1; i < timestamps.length; i++) {
+      expect(timestamps[i - 1]!).toBeGreaterThanOrEqual(timestamps[i]!);
+    }
+
+    // id3 must appear before id2, and id2 before id1 in the returned list.
+    expect(returnedIds.indexOf(id3)).toBeLessThan(returnedIds.indexOf(id2));
+    expect(returnedIds.indexOf(id2)).toBeLessThan(returnedIds.indexOf(id1));
   });
 
   it('accepts all 10 valid state values', async () => {
