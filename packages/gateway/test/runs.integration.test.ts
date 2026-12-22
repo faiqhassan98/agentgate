@@ -105,6 +105,19 @@ describe('GET /runs — input validation', () => {
     expect(res.body.field).toBe('state');
   });
 
+  it('returns 400 when any state in a comma-separated list is invalid', async () => {
+    const res = await request(makeApp()).get('/runs?state=approved,not_a_state').set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('state');
+    expect(res.body.detail).toContain('not_a_state');
+  });
+
+  it('returns 400 for unknown sort value', async () => {
+    const res = await request(makeApp()).get('/runs?sort=bad_sort').set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('sort');
+  });
+
   it('returns 400 for limit=0', async () => {
     const res = await request(makeApp()).get('/runs?limit=0').set(approverHeaders());
     expect(res.status).toBe(400);
@@ -196,6 +209,39 @@ describe('GET /runs — results', () => {
     expect(res.status).toBe(200);
     const ids = (res.body.runs as Array<{ id: string }>).map(r => r.id);
     expect(ids).toContain(id);
+  });
+
+  it('returns approved_by and updated_at fields in response', async () => {
+    const { id } = await seedRun({ state: 'approved' });
+    const res = await request(makeApp()).get('/runs?state=approved').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const run = (res.body.runs as Array<Record<string, unknown>>).find(r => r['id'] === id);
+    expect(run).toBeDefined();
+    expect('approved_by' in run!).toBe(true);
+    expect('updated_at' in run!).toBe(true);
+  });
+
+  it('comma-separated state=approved,rejected returns both states', async () => {
+    const { id: approvedId } = await seedRun({ state: 'approved' });
+    const { id: rejectedId } = await seedRun({ state: 'rejected' });
+    const { id: pendingId  } = await seedRun({ state: 'pending_approval' });
+
+    const res = await request(makeApp())
+      .get('/runs?state=approved,rejected')
+      .set(approverHeaders());
+    expect(res.status).toBe(200);
+    const ids = (res.body.runs as Array<{ id: string }>).map(r => r.id);
+    expect(ids).toContain(approvedId);
+    expect(ids).toContain(rejectedId);
+    expect(ids).not.toContain(pendingId);
+  });
+
+  it('sort=updated_at_desc returns a 200 response', async () => {
+    const res = await request(makeApp())
+      .get('/runs?state=approved,rejected&sort=updated_at_desc')
+      .set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body.runs)).toBe(true);
   });
 
   it('accepts all 10 valid state values', async () => {

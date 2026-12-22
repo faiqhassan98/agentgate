@@ -8,6 +8,7 @@ const VALID_STATES = new Set([
 ]);
 
 const CURSOR_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_SORTS = new Set(['created_at_asc', 'updated_at_desc']);
 
 interface RunsCursor { created_at: string; id: string }
 
@@ -39,15 +40,40 @@ export function runsRouter(pool: Pool): express.Router {
   router.get('/', requireRole('approver'), async (req, res, next): Promise<void> => {
     try {
       const q = req.query as Record<string, string | undefined>;
-      const state    = q['state']  ?? 'pending_approval';
-      const limitRaw = q['limit'];
+      const stateRaw  = q['state']  ?? 'pending_approval';
+      const limitRaw  = q['limit'];
       const cursorRaw = q['cursor'];
+      const sortRaw   = q['sort']   ?? 'created_at_asc';
 
-      if (!VALID_STATES.has(state)) {
+      // Parse comma-separated state values
+      const states = stateRaw.includes(',')
+        ? stateRaw.split(',').map(s => s.trim()).filter(s => s.length > 0)
+        : [stateRaw];
+
+      if (states.length === 0) {
         res.status(400).json({
           error: 'INVALID_FIELD',
           field: 'state',
-          detail: `must be one of: ${[...VALID_STATES].join(', ')}`,
+          detail: 'at least one state value is required',
+        });
+        return;
+      }
+
+      const invalidState = states.find(s => !VALID_STATES.has(s));
+      if (invalidState !== undefined) {
+        res.status(400).json({
+          error: 'INVALID_FIELD',
+          field: 'state',
+          detail: `invalid value "${invalidState}"; must be one of: ${[...VALID_STATES].join(', ')}`,
+        });
+        return;
+      }
+
+      if (!VALID_SORTS.has(sortRaw)) {
+        res.status(400).json({
+          error: 'INVALID_FIELD',
+          field: 'sort',
+          detail: `must be one of: ${[...VALID_SORTS].join(', ')}`,
         });
         return;
       }
@@ -78,56 +104,70 @@ export function runsRouter(pool: Pool): express.Router {
       type RunRow = {
         id: string; correlation_id: string; tool_name: string; actor_id: string;
         current_state: string; risk_tier: number;
-        ttl_expires_at: Date | null; created_at: Date;
+        ttl_expires_at: Date | null; created_at: Date; updated_at: Date;
         created_at_pg: string; // raw PG text with µs precision, used for the cursor
+        updated_at_pg: string;
+        approved_by: string | null;
         quorum_threshold: number;
         votes_so_far: string; // COUNT(*) comes back as string from pg
       };
 
+      const orderClause = sortRaw === 'updated_at_desc'
+        ? 'ORDER BY ar.updated_at DESC, ar.id DESC'
+        : 'ORDER BY ar.created_at ASC, ar.id ASC';
+
+      const selectCols = `ar.id, ar.correlation_id, ar.tool_name, ar.actor_id, ar.current_state, ar.risk_tier,
+                  ar.ttl_expires_at, ar.created_at, ar.updated_at,
+                  ar.created_at::text AS created_at_pg, ar.updated_at::text AS updated_at_pg,
+                  ar.approved_by, ar.quorum_threshold,
+                  (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far`;
+
       let rows: RunRow[];
       if (cursor === null) {
         ({ rows } = await pool.query<RunRow>(
-          `SELECT ar.id, ar.correlation_id, ar.tool_name, ar.actor_id, ar.current_state, ar.risk_tier,
-                  ar.ttl_expires_at, ar.created_at, ar.created_at::text AS created_at_pg,
-                  ar.quorum_threshold,
-                  (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far
+          `SELECT ${selectCols}
            FROM action_runs ar
-           WHERE ar.current_state = $1
-           ORDER BY ar.created_at ASC, ar.id ASC
+           WHERE ar.current_state = ANY($1::text[])
+           ${orderClause}
            LIMIT $2`,
-          [state, limitNum + 1],
+          [states, limitNum + 1],
         ));
       } else {
+        const cursorCol = sortRaw === 'updated_at_desc' ? 'ar.updated_at' : 'ar.created_at';
+        const cursorOp  = sortRaw === 'updated_at_desc' ? '<' : '>';
         ({ rows } = await pool.query<RunRow>(
-          `SELECT ar.id, ar.correlation_id, ar.tool_name, ar.actor_id, ar.current_state, ar.risk_tier,
-                  ar.ttl_expires_at, ar.created_at, ar.created_at::text AS created_at_pg,
-                  ar.quorum_threshold,
-                  (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far
+          `SELECT ${selectCols}
            FROM action_runs ar
-           WHERE ar.current_state = $1
-             AND (ar.created_at, ar.id) > ($2::timestamptz, $3::uuid)
-           ORDER BY ar.created_at ASC, ar.id ASC
+           WHERE ar.current_state = ANY($1::text[])
+             AND (${cursorCol}, ar.id) ${cursorOp} ($2::timestamptz, $3::uuid)
+           ${orderClause}
            LIMIT $4`,
-          [state, cursor.created_at, cursor.id, limitNum + 1],
+          [states, cursor.created_at, cursor.id, limitNum + 1],
         ));
       }
 
       const hasMore = rows.length > limitNum;
       const page    = hasMore ? rows.slice(0, limitNum) : rows;
-      const nextCursor = hasMore
-        ? encodeCursor(page[page.length - 1]!.created_at_pg, page[page.length - 1]!.id)
+      const lastRow = page[page.length - 1];
+      const nextCursor = hasMore && lastRow
+        ? encodeCursor(
+            sortRaw === 'updated_at_desc' ? lastRow.updated_at_pg : lastRow.created_at_pg,
+            lastRow.id,
+          )
         : null;
 
       res.status(200).json({
         runs: page.map(r => ({
-          id:              r.id,
-          correlation_id:  r.correlation_id,
-          tool_name:       r.tool_name,
-          actor_id:        r.actor_id,
-          current_state:   r.current_state,
-          risk_tier:       r.risk_tier,
-          ttl_expires_at:  r.ttl_expires_at,
-          created_at:      r.created_at,
+          id:               r.id,
+          correlation_id:   r.correlation_id,
+          tool_name:        r.tool_name,
+          actor_id:         r.actor_id,
+          current_state:    r.current_state,
+          risk_tier:        r.risk_tier,
+          ttl_expires_at:   r.ttl_expires_at,
+          created_at:       r.created_at,
+          updated_at:       r.updated_at,
+          approved_by:      r.approved_by,
           quorum_threshold: r.quorum_threshold,
           ...(r.quorum_threshold > 1 ? { votes_so_far: Number(r.votes_so_far) } : {}),
         })),
