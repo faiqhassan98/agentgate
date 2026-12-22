@@ -4,6 +4,7 @@ import { useState, useEffect, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { Spinner } from '@/components/ui/Spinner';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
+import { BrandLoader } from '@/components/brand/BrandLoader';
 
 // ── Feature list icons ────────────────────────────────────────────────────────
 
@@ -133,7 +134,7 @@ export default function LoginPage() {
       });
       if (res.ok) {
         setNavigating(true);
-        setTimeout(() => router.push('/'), 700);
+        setTimeout(() => router.push('/'), 1000);
       } else {
         setError('Invalid token. Please try again.');
       }
@@ -147,22 +148,7 @@ export default function LoginPage() {
   return (
     <>
       {/* Post-sign-in branded transition overlay */}
-      {navigating && (
-        <div
-          aria-hidden="true"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 9999,
-            background: '#0e0e10',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <img src="/pactra-loader.gif" alt="" width="250" height="125" />
-        </div>
-      )}
+      <BrandLoader visible={navigating} />
 
       <div className="flex flex-col lg:flex-row h-screen overflow-hidden">
 
@@ -198,31 +184,31 @@ export default function LoginPage() {
             </div>
 
             {/* Mid content — desktop only */}
-            <div className="hidden lg:flex flex-col justify-center flex-1 max-w-[480px] py-12">
+            <div className="hidden lg:flex flex-col justify-center flex-1 max-w-[560px] py-12">
               {/* clamp scales headline between laptop and large-desktop widths without a breakpoint jump */}
               <h1
                 className="font-space-grotesk font-semibold text-white leading-tight"
-                style={{ fontSize: 'clamp(28px, 3vw, 40px)' }}
+                style={{ fontSize: 'clamp(32px, 3.5vw, 56px)' }}
               >
                 Every action your agents take, verified before it runs.
               </h1>
               {/* zinc-400 on #09090b: 8.1:1 AAA ✓ */}
-              <p className="mt-4 text-sm text-zinc-400 leading-relaxed">
+              <p className="mt-4 text-base text-zinc-400 leading-relaxed">
                 Pactra is a policy gateway for AI tool calls — every action is evaluated
                 against deterministic rules, approved by a human, and chained into an
                 auditable log.
               </p>
               {/* zinc-300 on #09090b: 14.1:1 AAA ✓; #39ff6a on #09090b: 15.4:1 AAA ✓ */}
-              <ul className="mt-8 space-y-3">
-                <li className="flex items-start gap-3 text-sm text-zinc-300">
+              <ul className="mt-8 space-y-4">
+                <li className="flex items-start gap-3 text-base leading-relaxed text-zinc-300">
                   <IconCheck />
                   Deterministic policy gates on every tool call
                 </li>
-                <li className="flex items-start gap-3 text-sm text-zinc-300">
+                <li className="flex items-start gap-3 text-base leading-relaxed text-zinc-300">
                   <IconShield />
                   Approval bound to the exact payload hash + TTL
                 </li>
-                <li className="flex items-start gap-3 text-sm text-zinc-300">
+                <li className="flex items-start gap-3 text-base leading-relaxed text-zinc-300">
                   <IconDoc />
                   HMAC-chained, tamper-evident audit log
                 </li>
@@ -245,11 +231,11 @@ export default function LoginPage() {
           </div>
 
           {/* Form container — max-width centers on wide viewports, full-width on narrow */}
-          <div className="w-full max-w-[320px] px-4 py-8">
+          <div className="w-full max-w-[360px] px-4 py-8">
 
             {/* Panel heading */}
             {/* zinc-900 on white: 17.1:1 AAA ✓; zinc-50 on zinc-950: ~18.1:1 AAA ✓ */}
-            <h2 className="font-space-grotesk font-semibold text-2xl text-zinc-900 dark:text-zinc-50">
+            <h2 className="font-space-grotesk font-semibold text-3xl text-zinc-900 dark:text-zinc-50">
               Welcome back
             </h2>
             {/* zinc-500 on white: 4.6:1 AA ✓; zinc-400 on zinc-950: 8.1:1 AAA ✓ */}

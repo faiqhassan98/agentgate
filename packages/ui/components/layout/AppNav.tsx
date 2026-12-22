@@ -4,6 +4,7 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { Spinner } from '@/components/ui/Spinner';
+import { BrandLoader } from '@/components/brand/BrandLoader';
 
 const LINKS = [
   { href: '/',        label: 'Pending approvals' },
@@ -17,15 +18,22 @@ export function AppNav() {
 
   async function handleSignOut() {
     setSigningOut(true);
+    const start = Date.now();
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
-      router.push('/login');
     } finally {
-      setSigningOut(false);
+      const elapsed = Date.now() - start;
+      const holdRemaining = Math.max(0, 900 - elapsed);
+      setTimeout(() => {
+        setSigningOut(false);
+        setTimeout(() => router.push('/login'), 260);
+      }, holdRemaining);
     }
   }
 
   return (
+    <>
+    <BrandLoader visible={signingOut} />
     <nav className="border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
       <div className="max-w-6xl mx-auto px-4">
         <div className="flex items-center gap-1 -mb-px">
@@ -67,5 +75,6 @@ export function AppNav() {
         </div>
       </div>
     </nav>
+    </>
   );
 }
