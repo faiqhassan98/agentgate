@@ -9,6 +9,7 @@ import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 const LINKS = [
   { href: '/',        label: 'Pending approvals' },
   { href: '/history', label: 'Decision history' },
+  { href: '/audit',   label: 'Audit log' },
 ];
 
 export function AppNav() {

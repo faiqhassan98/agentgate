@@ -98,7 +98,7 @@ Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOK
 curl -s -X POST http://localhost:3000/actions \
   -H "Authorization: Bearer <AGENT_TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"tool_name":"github_create_issue","payload":{"repo":"demo-org/demo-repo","title":"smoke test"}}' \
+  -d '{"idempotency_key":"smoke-1","tool_name":"get_issue","payload":{"owner":"demo-org","repo":"demo-repo","number":1}}' \
   | jq .
 ```
 

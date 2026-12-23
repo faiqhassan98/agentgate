@@ -7,6 +7,7 @@ import { loadConfig, GatewayConfig } from '../src/config';
 import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import { ReasonCode } from '../src/errors/codes';
+import { RATE_CAPS } from '../src/policy/limits';
 import type { PolicyFn } from '../src/routes/actions';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -182,7 +183,7 @@ describe('resourceAllowlistRule (integration)', () => {
 // Rate cap (rule 6)
 // ---------------------------------------------------------------------------
 describe('rateCapRule (integration)', () => {
-  it('over write cap (20/min) → escalate ESCALATED_RATE_CAP', async () => {
+  it('over write cap (50/min) → escalate ESCALATED_RATE_CAP', async () => {
     catalog.register('rate_write_tool', {
       actionClass: 'write', riskTier: 2,
       schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false, maxProperties: 1 },
@@ -195,8 +196,8 @@ describe('rateCapRule (integration)', () => {
     // Seed the rate_cap row at the cap limit
     await pool.query(
       `INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
-       VALUES ($1, 'rate_write_tool', $2, 20)
-       ON CONFLICT (actor_id, tool_name, window_start) DO UPDATE SET action_count = 20`,
+       VALUES ($1, 'rate_write_tool', $2, ${RATE_CAPS.write})
+       ON CONFLICT (actor_id, tool_name, window_start) DO UPDATE SET action_count = ${RATE_CAPS.write}`,
       [AGENT_ID, windowStart],
     );
 
