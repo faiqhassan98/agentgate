@@ -133,7 +133,7 @@ export function createApp(
 
   app.use(express.json({ limit: '300kb' }));
 
-  app.use('/actions',           actionsRouter(actionService, evidenceService));
+  app.use('/actions',           actionsRouter(actionService, evidenceService, approvalService));
   app.use('/approval',          approvalRouter(approvalService));
   app.use('/runs',              runsRouter(pool));
   app.use('/audit',             auditRouter(pool));

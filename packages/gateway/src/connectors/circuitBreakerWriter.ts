@@ -34,7 +34,27 @@ export async function recordConnectorFailure(
                          THEN 1
                          ELSE circuit_breaker.error_count + 1
                        END,
-       last_error_at = clock_timestamp()
+       last_error_at = clock_timestamp(),
+       -- Clear trip state when starting a fresh error window so Step 2's
+       -- NOT tripped check can re-arm the breaker for the new burst.
+       tripped       = CASE
+                         WHEN circuit_breaker.last_error_at IS NULL
+                              OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
+                         THEN false
+                         ELSE circuit_breaker.tripped
+                       END,
+       tripped_at    = CASE
+                         WHEN circuit_breaker.last_error_at IS NULL
+                              OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
+                         THEN NULL
+                         ELSE circuit_breaker.tripped_at
+                       END,
+       reset_at      = CASE
+                         WHEN circuit_breaker.last_error_at IS NULL
+                              OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
+                         THEN NULL
+                         ELSE circuit_breaker.reset_at
+                       END
      RETURNING error_count, tripped`,
     [toolName],
   );

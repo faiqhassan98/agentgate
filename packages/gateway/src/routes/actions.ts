@@ -2,12 +2,13 @@ import express from 'express';
 import { requireRole } from '../auth/middleware';
 import { ReasonCode } from '../errors/codes';
 import type { ActionService } from '../services/ActionService';
+import type { ApprovalService } from '../services/ApprovalService';
 import type { EvidenceService } from '../services/EvidenceService';
 
 // Re-export so existing test imports keep working.
 export type { PolicyFn } from '../policy/types';
 
-export function actionsRouter(service: ActionService, evidenceService?: EvidenceService): express.Router {
+export function actionsRouter(service: ActionService, evidenceService?: EvidenceService, approvalService?: ApprovalService): express.Router {
   const router = express.Router();
 
   router.post('/', requireRole('agent'), async (req, res, next): Promise<void> => {
@@ -90,6 +91,28 @@ export function actionsRouter(service: ActionService, evidenceService?: Evidence
         case 'conflict':
           res.status(409).json({ error: result.reason }); return;
       }
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:correlation_id/result', requireRole('agent'), async (req, res, next): Promise<void> => {
+    if (!approvalService) {
+      res.status(503).json({ error: 'APPROVAL_SERVICE_UNAVAILABLE' });
+      return;
+    }
+    try {
+      const correlationId = req.params['correlation_id'] as string;
+      const actorId = req.identity.actorId;
+      const result = await approvalService.getRunResult(correlationId, actorId);
+      if (result.kind === 'not_found') {
+        res.status(404).json({ error: 'NOT_FOUND' });
+        return;
+      }
+      const body: Record<string, unknown> = { state: result.state };
+      if (result.reasonCode !== undefined) body['reason_code'] = result.reasonCode;
+      if (result.receipt !== undefined) body['receipt'] = result.receipt;
+      res.json(body);
     } catch (err) {
       next(err);
     }

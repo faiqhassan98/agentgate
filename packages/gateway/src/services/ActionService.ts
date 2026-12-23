@@ -50,7 +50,10 @@ async function propose(
   const clockOverride: Date | null = clock?.now() ?? null;
 
   const toolDef = catalog.lookup(toolName);
-  if (!toolDef) return { kind: 'tool_not_found' };
+  if (!toolDef) {
+    logger.warn({ step: 'unknown_tool_blocked', actorId, toolName });
+    return { kind: 'tool_not_found' };
+  }
 
   let canonical: string;
   try {

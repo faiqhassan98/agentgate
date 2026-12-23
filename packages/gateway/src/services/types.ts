@@ -1,5 +1,6 @@
 import type { ReasonCode } from '../errors/codes';
 import type { State } from '../state-machine/machine';
+import type { StoredReceipt } from '../receipt/types';
 
 // ---- ActionService --------------------------------------------------------
 
@@ -76,4 +77,10 @@ export interface RejectInput {
 export type RejectResult =
   | { kind: 'rejected' }
   | { kind: 'conflict'; reason: ReasonCode }
+  | { kind: 'not_found' };
+
+// ---- Agent run result ---------------------------------------------------------
+
+export type GetRunResultResult =
+  | { kind: 'found'; state: string; reasonCode?: string; receipt?: StoredReceipt }
   | { kind: 'not_found' };

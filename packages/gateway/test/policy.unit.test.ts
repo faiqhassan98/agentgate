@@ -198,10 +198,10 @@ describe('actionClassRule', () => {
     expect(v.outcome).toBe('escalate');
     expect(v.reason).toBe(ReasonCode.ESCALATED_WRITE_ACTION);
   });
-  it('destructive → block BLOCKED_DESTRUCTIVE', () => {
+  it('destructive → escalate ESCALATED_DESTRUCTIVE_ACTION', () => {
     const v = actionClassRule('destructive');
-    expect(v.outcome).toBe('block');
-    expect(v.reason).toBe(ReasonCode.BLOCKED_DESTRUCTIVE);
+    expect(v.outcome).toBe('escalate');
+    expect(v.reason).toBe(ReasonCode.ESCALATED_DESTRUCTIVE_ACTION);
   });
 });
 

@@ -287,7 +287,12 @@ export async function claimAndRun(
         undefined, undefined,
         ReasonCode.EXECUTION_FAILED,
       );
-      await recordConnectorFailure(c2, run.toolName, config.circuitBreakerResetSecs);
+      // Only record a breaker failure for server-side outages (5xx, network errors).
+      // Client errors (4xx) mean the target resource is missing/forbidden, not that
+      // the connector is down — they must not trip the breaker globally.
+      if (result.transient) {
+        await recordConnectorFailure(c2, run.toolName, config.circuitBreakerResetSecs);
+      }
     }
     await c2.query('COMMIT');
   } catch (err) {

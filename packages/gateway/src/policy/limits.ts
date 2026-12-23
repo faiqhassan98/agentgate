@@ -14,7 +14,7 @@ export const MISMATCH_CAP = 10;
 export const MISMATCH_WINDOW_MS = 5 * 60_000;
 
 export const RATE_CAPS: Record<ActionClass, number> = {
-  read: 100,
-  write: 20,
+  read: 200,
+  write: 50,
   destructive: 5,
 };

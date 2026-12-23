@@ -14,6 +14,7 @@ import { CURRENT_HASH_VERSION } from '../audit/chain';
 import type {
   ApproveInput, ApproveResult,
   GetDetailInput, GetDetailResult,
+  GetRunResultResult,
   GetStatusInput, GetStatusResult,
   RejectInput, RejectResult,
 } from './types';
@@ -28,6 +29,7 @@ export interface ApprovalService {
   approve(input: ApproveInput): Promise<ApproveResult>;
   reject(input: RejectInput): Promise<RejectResult>;
   getReceipt(correlationId: string): Promise<GetReceiptResult>;
+  getRunResult(correlationId: string, actorId: string): Promise<GetRunResultResult>;
 }
 
 export function createApprovalService(
@@ -41,6 +43,7 @@ export function createApprovalService(
     approve:   (input) => approve(pool, config, clock, input),
     reject:    (input) => reject(pool, config, input),
     getReceipt: (correlationId) => getReceipt(pool, correlationId),
+    getRunResult: (correlationId, actorId) => getRunResult(pool, correlationId, actorId),
   };
 }
 
@@ -627,6 +630,36 @@ async function castQuorumVote(
   } finally {
     client.release();
   }
+}
+
+async function getRunResult(
+  pool: Pool,
+  correlationId: string,
+  actorId: string,
+): Promise<GetRunResultResult> {
+  const { rows } = await pool.query<{ current_state: string; run_id: string; reason_code: string | null }>(
+    `SELECT ar.current_state, ar.id AS run_id,
+            ae.metadata->>'reason' AS reason_code
+     FROM action_runs ar
+     LEFT JOIN LATERAL (
+       SELECT metadata FROM audit_events
+       WHERE action_run_id = ar.id
+       ORDER BY seq_no DESC LIMIT 1
+     ) ae ON true
+     WHERE ar.correlation_id = $1 AND ar.actor_id = $2`,
+    [correlationId, actorId],
+  );
+  if (!rows[0]) return { kind: 'not_found' };
+  const { current_state, reason_code } = rows[0];
+
+  const result: GetRunResultResult & { kind: 'found' } = { kind: 'found', state: current_state };
+  if (reason_code) result.reasonCode = reason_code;
+
+  // Fetch the signed receipt for any terminal state — it may exist for approved or rejected.
+  const receiptResult = await getReceipt(pool, correlationId);
+  if (receiptResult.kind === 'found') result.receipt = receiptResult.stored;
+
+  return result;
 }
 
 async function appendReceiptFailedEvent(
