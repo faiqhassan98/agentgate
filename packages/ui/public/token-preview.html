@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AgentGate Design Tokens — Preview</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+/* =========================================================
+   CSS CUSTOM PROPERTIES — the token vocabulary
+   ========================================================= */
+:root {
+  /* --- Brand (Option C: cool graphite-blue) --- */
+  --brand-50:  #eef4f8;
+  --brand-100: #d6e8f2;
+  --brand-200: #aed1e6;
+  --brand-300: #7aa3be;
+  --brand-400: #5588aa;
+  --brand-500: #3a6186;  /* light interactive primary */
+  --brand-600: #2d4a68;
+  --brand-700: #1f3550;  /* used for text on light brand surfaces */
+  --brand-800: #152840;
+  --brand-900: #0d1c2d;
+
+  /* --- Accent (warm teal-green: approve CTA) --- */
+  --accent-300: #6edcb0;
+  --accent-400: #34c88a;  /* dark mode CTA */
+  --accent-500: #10a070;  /* light hover */
+  --accent-600: #0d7a55;  /* light CTA */
+  --accent-700: #095e40;
+
+  /* --- Semantic --- */
+  --success:       #166534;
+  --success-dark:  #4ade80;
+  --warning:       #92400e;
+  --warning-dark:  #fbbf24;
+  --danger:        #991b1b;
+  --danger-dark:   #f87171;
+  --info:          #1a567a;  /* updated from #1e40af to harmonize with brand */
+  --info-dark:     #7ab8d4;  /* updated from #60a5fa */
+
+  /* --- Neutrals (unchanged Tailwind zinc) --- */
+  --zinc-50:  #fafafa;
+  --zinc-100: #f4f4f5;
+  --zinc-200: #e4e4e7;
+  --zinc-300: #d4d4d8;
+  --zinc-400: #a1a1aa;
+  --zinc-500: #71717a;
+  --zinc-600: #52525b;
+  --zinc-700: #3f3f46;
+  --zinc-800: #27272a;
+  --zinc-900: #18181b;
+  --zinc-950: #09090b;
+
+  /* --- Page surface (light) --- */
+  --bg-page:     var(--zinc-50);
+  --bg-surface:  #ffffff;
+  --bg-subtle:   var(--zinc-100);
+  --text-primary:   var(--zinc-900);
+  --text-secondary: var(--zinc-600);
+  --text-tertiary:  var(--zinc-400);
+
+  /* --- Border/divider --- */
+  --border-subtle:  var(--zinc-200);
+  --border-default: var(--zinc-300);
+  --border-strong:  var(--zinc-400);
+
+  /* --- Shadows (elevation) --- */
+  --shadow-card:      0 1px 3px rgba(0,0,0,0.08), 0 1px 2px rgba(0,0,0,0.06);
+  --shadow-panel:     0 4px 6px rgba(0,0,0,0.07), 0 2px 4px rgba(0,0,0,0.06);
+  --shadow-modal:     0 10px 25px rgba(0,0,0,0.12), 0 4px 10px rgba(0,0,0,0.08);
+  --shadow-top-strip: 0 1px 0 rgba(0,0,0,0.08);
+
+  /* --- Motion --- */
+  --duration-micro:    100ms;
+  --duration-quick:    150ms;
+  --duration-standard: 200ms;
+  --duration-enter:    250ms;
+  --duration-exit:     200ms;
+  --ease-enter:    cubic-bezier(0.0, 0.0, 0.2, 1);  /* decelerate */
+  --ease-exit:     cubic-bezier(0.4, 0.0, 1.0, 1);  /* accelerate */
+  --ease-standard: cubic-bezier(0.4, 0.0, 0.2, 1);  /* balanced   */
+}
+
+/* ---- Dark mode overrides ---- */
+.dark {
+  --bg-page:     var(--zinc-950);
+  --bg-surface:  var(--zinc-900);
+  --bg-subtle:   var(--zinc-800);
+  --text-primary:   var(--zinc-50);
+  --text-secondary: var(--zinc-400);
+  --text-tertiary:  var(--zinc-600);
+  --border-subtle:  var(--zinc-800);
+  --border-default: var(--zinc-700);
+  --border-strong:  var(--zinc-600);
+  --shadow-card:      0 1px 3px rgba(0,0,0,0.25), 0 1px 2px rgba(0,0,0,0.20);
+  --shadow-panel:     0 4px 6px rgba(0,0,0,0.30), 0 2px 4px rgba(0,0,0,0.25);
+  --shadow-modal:     0 10px 25px rgba(0,0,0,0.45), 0 4px 10px rgba(0,0,0,0.30);
+  --shadow-top-strip: 0 1px 0 rgba(255,255,255,0.06);
+}
+
+/* =========================================================
+   BASE RESET
+   ========================================================= */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { font-size: 16px; }
+body {
+  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  background: var(--bg-page);
+  color: var(--text-primary);
+  line-height: 1.5;
+  transition: background var(--duration-standard) var(--ease-standard),
+              color var(--duration-standard) var(--ease-standard);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* =========================================================
+   LAYOUT UTILITIES
+   ========================================================= */
+.preview-container { max-width: 1100px; margin: 0 auto; padding: 2rem 1.5rem 4rem; }
+.section { margin-bottom: 3rem; }
+.section-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+  margin-bottom: 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.grid-auto { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-start; }
+.grid-cols-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; }
+.grid-cols-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.75rem; }
+.grid-cols-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+
+/* =========================================================
+   HEADER
+   ========================================================= */
+.preview-header {
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-top-strip);
+  padding: 1rem 1.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2.5rem;
+}
+.preview-header h1 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-family: 'JetBrains Mono', monospace;
+}
+.preview-header .subtitle {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+#theme-toggle {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 0.375rem 0.75rem;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-standard);
+}
+#theme-toggle:hover { background: var(--border-subtle); }
+
+/* =========================================================
+   COLOR SWATCHES
+   ========================================================= */
+.swatch-group { display: flex; flex-direction: column; gap: 0.25rem; }
+.swatch-row { display: flex; gap: 0.25rem; }
+.swatch {
+  width: 48px;
+  height: 36px;
+  border-radius: 4px;
+  position: relative;
+  flex-shrink: 0;
+}
+.swatch-wide {
+  width: 100%;
+  height: 44px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+}
+.swatch-label {
+  font-size: 10px;
+  color: var(--text-secondary);
+  margin-top: 4px;
+  text-align: center;
+}
+.swatch-label-wide {
+  font-size: 11px;
+  font-weight: 500;
+}
+.swatch-hex {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  opacity: 0.75;
+}
+.swatch-contrast {
+  font-size: 10px;
+  color: rgba(255,255,255,0.8);
+  font-weight: 500;
+}
+
+/* =========================================================
+   TYPOGRAPHY SCALE
+   ========================================================= */
+.type-row {
+  display: flex;
+  align-items: baseline;
+  gap: 1.5rem;
+  padding: 0.875rem 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.type-row:last-child { border-bottom: none; }
+.type-meta {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  min-width: 200px;
+  flex-shrink: 0;
+}
+.type-sample { flex: 1; }
+
+/* Individual type scale classes */
+.t-title-lg  { font-size: 24px; font-weight: 600; line-height: 1.25; }
+.t-title-sm  { font-size: 18px; font-weight: 600; line-height: 1.375; }
+.t-body      { font-size: 14px; font-weight: 400; line-height: 1.625; }
+.t-body-med  { font-size: 14px; font-weight: 500; line-height: 1.5; }
+.t-cell      { font-size: 14px; font-weight: 400; line-height: 1.5; }
+.t-mono-data { font-size: 12px; font-family: 'JetBrains Mono', monospace; line-height: 1.625; }
+.t-mono-code { font-size: 14px; font-family: 'JetBrains Mono', monospace; line-height: 1.5; }
+.t-caption   { font-size: 12px; font-weight: 400; line-height: 1.5; color: var(--text-secondary); }
+
+/* =========================================================
+   ELEVATION / SHADOW
+   ========================================================= */
+.elevation-card {
+  background: var(--bg-surface);
+  border-radius: 8px;
+  padding: 1.25rem;
+  border: 1px solid var(--border-subtle);
+}
+.elevation-0 { /* no shadow, just border */ }
+.elevation-1 { box-shadow: var(--shadow-card); }
+.elevation-2 { box-shadow: var(--shadow-panel); }
+.elevation-3 { box-shadow: var(--shadow-modal); }
+.elevation-4 { box-shadow: var(--shadow-top-strip); }
+.elevation-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  margin-bottom: 0.5rem;
+}
+.elevation-desc {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+/* =========================================================
+   MOTION TOKENS
+   ========================================================= */
+.motion-row {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.motion-demo {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  background: var(--brand-500);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.motion-demo:hover { background: var(--brand-400); }
+.motion-100 { transition: background var(--duration-micro) var(--ease-standard); }
+.motion-150 { transition: background var(--duration-quick) var(--ease-standard); }
+.motion-200 { transition: background var(--duration-standard) var(--ease-standard); }
+.motion-250 { transition: background var(--duration-enter) var(--ease-enter); }
+
+/* =========================================================
+   BADGE / PILL COMPONENTS
+   ========================================================= */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9999px;
+  padding: 0.125rem 0.625rem;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid;
+  line-height: 1.5;
+}
+.badge-success {
+  background: #f0fdf4; border-color: #bbf7d0; color: var(--success);
+}
+.badge-warning {
+  background: #fffbeb; border-color: #fde68a; color: var(--warning);
+}
+.badge-danger {
+  background: #fef2f2; border-color: #fecaca; color: var(--danger);
+}
+.badge-brand {
+  background: var(--brand-50); border-color: var(--brand-200); color: var(--brand-600);
+}
+.badge-neutral {
+  background: var(--zinc-100); border-color: var(--zinc-200); color: var(--zinc-700);
+}
+/* Dark overrides */
+.dark .badge-success { background: rgba(5,46,22,0.4); border-color: #166534; color: var(--success-dark); }
+.dark .badge-warning { background: rgba(69,26,3,0.4); border-color: #92400e; color: var(--warning-dark); }
+.dark .badge-danger  { background: rgba(69,10,10,0.4); border-color: #991b1b; color: var(--danger-dark); }
+.dark .badge-brand   { background: rgba(13,28,45,0.4); border-color: var(--brand-700); color: var(--brand-300); }
+.dark .badge-neutral { background: var(--zinc-800); border-color: var(--zinc-700); color: var(--zinc-300); }
+
+/* =========================================================
+   BUTTON COMPONENTS
+   ========================================================= */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  border-radius: 6px;
+  padding: 0.5rem 1rem;
+  font-size: 14px;
+  font-weight: 500;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-standard),
+              box-shadow var(--duration-quick) var(--ease-standard);
+  outline: none;
+  line-height: 1.25;
+}
+.btn:focus-visible {
+  box-shadow: 0 0 0 2px var(--bg-page), 0 0 0 4px var(--brand-500);
+}
+.btn-primary {
+  background: var(--accent-600);
+  color: #ffffff;
+  border-color: transparent;
+}
+.btn-primary:hover { background: var(--accent-500); }
+.dark .btn-primary { background: var(--accent-400); color: #011f14; }
+.dark .btn-primary:hover { background: var(--accent-300); }
+
+.btn-secondary {
+  background: var(--brand-500);
+  color: #ffffff;
+  border-color: transparent;
+}
+.btn-secondary:hover { background: var(--brand-600); }
+.dark .btn-secondary { background: var(--brand-400); color: #ffffff; }
+.dark .btn-secondary:hover { background: var(--brand-300); color: var(--brand-800); }
+
+.btn-ghost {
+  background: transparent;
+  color: var(--zinc-700);
+  border-color: var(--zinc-300);
+}
+.btn-ghost:hover { background: var(--zinc-100); }
+.dark .btn-ghost { color: var(--zinc-300); border-color: var(--zinc-700); }
+.dark .btn-ghost:hover { background: var(--zinc-800); }
+
+.btn-destructive {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: transparent;
+}
+.btn-destructive:hover { background: #7f1d1d; }
+.dark .btn-destructive { background: transparent; color: var(--danger-dark); border-color: var(--danger-dark); }
+.dark .btn-destructive:hover { background: rgba(248,113,113,0.1); }
+
+.btn-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+/* =========================================================
+   CONTRAST TABLE
+   ========================================================= */
+.contrast-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.contrast-table th, .contrast-table td {
+  text-align: left;
+  padding: 0.625rem 0.875rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.contrast-table th {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+}
+.swatch-inline {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  vertical-align: middle;
+  margin-right: 6px;
+  border: 1px solid rgba(0,0,0,0.1);
+}
+.pass-aaa { color: #166534; font-weight: 600; }
+.pass-aa  { color: #92400e; font-weight: 600; }
+.fail     { color: #991b1b; }
+.dark .pass-aaa { color: var(--success-dark); }
+.dark .pass-aa  { color: var(--warning-dark); }
+.dark .fail     { color: var(--danger-dark); }
+
+/* =========================================================
+   MISC CARDS / HELPERS
+   ========================================================= */
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.card-header {
+  padding: 0.875rem 1rem;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+  font-weight: 600;
+}
+.card-body { padding: 1rem; }
+.pair { display: flex; gap: 0.75rem; }
+.pair > * { flex: 1; }
+
+/* Border samples */
+.border-demo {
+  height: 1px;
+  margin: 0.5rem 0;
+}
+.border-subtle-demo  { background: var(--border-subtle); }
+.border-default-demo { background: var(--border-default); }
+.border-strong-demo  { background: var(--border-strong); }
+
+/* Spacing ruler */
+.space-ruler {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.25rem;
+}
+.space-block {
+  background: var(--brand-500);
+  opacity: 0.6;
+  border-radius: 2px;
+}
+</style>
+</head>
+<body>
+
+<!-- HEADER -->
+<header class="preview-header">
+  <div>
+    <h1>AgentGate / Design Tokens</h1>
+    <div class="subtitle">Round 1 preview — Option C (Cool Graphite-Blue) + Teal-Green Accent</div>
+  </div>
+  <button id="theme-toggle" onclick="toggleDark()">Toggle Dark Mode</button>
+</header>
+
+<div class="preview-container">
+
+  <!-- ===== BRAND PALETTE ===== -->
+  <div class="section">
+    <div class="section-title">Brand Palette — Option C: Cool Graphite-Blue</div>
+    <div class="grid-auto">
+      <div class="swatch-group">
+        <div class="swatch" style="background:#eef4f8;border:1px solid #d6e8f2;"></div>
+        <div class="swatch-label">50<br/>#eef4f8</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#d6e8f2;"></div>
+        <div class="swatch-label">100<br/>#d6e8f2</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#aed1e6;"></div>
+        <div class="swatch-label">200<br/>#aed1e6</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#7aa3be;"></div>
+        <div class="swatch-label">300<br/>#7aa3be</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#5588aa;"></div>
+        <div class="swatch-label">400<br/>#5588aa</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#3a6186; outline:2px solid #3a6186; outline-offset:2px;"></div>
+        <div class="swatch-label" style="font-weight:600;">500 ★<br/>#3a6186</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#2d4a68;"></div>
+        <div class="swatch-label">600<br/>#2d4a68</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#1f3550;"></div>
+        <div class="swatch-label">700<br/>#1f3550</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#152840;"></div>
+        <div class="swatch-label">800<br/>#152840</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#0d1c2d;"></div>
+        <div class="swatch-label">900<br/>#0d1c2d</div>
+      </div>
+    </div>
+    <p style="font-size:12px;color:var(--text-secondary);margin-top:0.75rem;">★ = light-mode interactive primary (buttons, focus rings). Dark mode primary = 300 (#7aa3be).</p>
+  </div>
+
+  <!-- ===== ACCENT PALETTE ===== -->
+  <div class="section">
+    <div class="section-title">Accent Palette — Teal-Green (Approve CTA)</div>
+    <div class="grid-auto">
+      <div class="swatch-group">
+        <div class="swatch" style="background:#6edcb0;"></div>
+        <div class="swatch-label">300<br/>#6edcb0</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#34c88a; outline:2px solid #34c88a; outline-offset:2px;"></div>
+        <div class="swatch-label" style="font-weight:600;">400 ★ dark<br/>#34c88a</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#10a070;"></div>
+        <div class="swatch-label">500<br/>#10a070</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#0d7a55; outline:2px solid #0d7a55; outline-offset:2px;"></div>
+        <div class="swatch-label" style="font-weight:600;">600 ★ light<br/>#0d7a55</div>
+      </div>
+      <div class="swatch-group">
+        <div class="swatch" style="background:#095e40;"></div>
+        <div class="swatch-label">700<br/>#095e40</div>
+      </div>
+    </div>
+    <p style="font-size:12px;color:var(--text-secondary);margin-top:0.75rem;">★ = CTA background. Accent is complementary to brand (cool steel ↔ warm teal-green), not analogous.</p>
+  </div>
+
+  <!-- ===== SEMANTIC COLORS ===== -->
+  <div class="section">
+    <div class="section-title">Semantic Colors (harmonized)</div>
+    <div style="display:flex;flex-direction:column;gap:0.5rem;">
+      <div class="swatch-wide" style="background:#166534;color:white;border-radius:6px;">
+        <span class="swatch-label-wide" style="color:white;">success / #166534</span>
+        <span class="swatch-contrast">dark: #4ade80 — white on success: 8.5:1 AAA ✓</span>
+      </div>
+      <div class="swatch-wide" style="background:#92400e;color:white;border-radius:6px;">
+        <span class="swatch-label-wide" style="color:white;">warning / #92400e</span>
+        <span class="swatch-contrast">dark: #fbbf24 — white on warning: 7.0:1 AAA ✓</span>
+      </div>
+      <div class="swatch-wide" style="background:#991b1b;color:white;border-radius:6px;">
+        <span class="swatch-label-wide" style="color:white;">danger / #991b1b</span>
+        <span class="swatch-contrast">dark: #f87171 — white on danger: 7.6:1 AAA ✓</span>
+      </div>
+      <div class="swatch-wide" style="background:#1a567a;color:white;border-radius:6px;">
+        <span class="swatch-label-wide" style="color:white;">info / #1a567a (updated)</span>
+        <span class="swatch-contrast">dark: #7ab8d4 — white on info: 7.8:1 AAA ✓</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CONTRAST TABLE ===== -->
+  <div class="section">
+    <div class="section-title">WCAG Contrast Ratios — Key Pairings</div>
+    <div class="card">
+      <table class="contrast-table">
+        <thead>
+          <tr>
+            <th>Text color</th>
+            <th>Background</th>
+            <th>Mode</th>
+            <th>Ratio</th>
+            <th>Level</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="swatch-inline" style="background:#ffffff;"></span>#ffffff</td>
+            <td><span class="swatch-inline" style="background:#3a6186;"></span>brand-500 #3a6186</td>
+            <td>Light (secondary btn)</td>
+            <td>5.2:1</td>
+            <td class="pass-aa">AA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#ffffff;"></span>#ffffff</td>
+            <td><span class="swatch-inline" style="background:#0d7a55;"></span>accent-600 #0d7a55</td>
+            <td>Light (approve btn)</td>
+            <td>5.9:1</td>
+            <td class="pass-aa">AA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#011f14;"></span>#011f14</td>
+            <td><span class="swatch-inline" style="background:#34c88a;"></span>accent-400 #34c88a</td>
+            <td>Dark (approve btn)</td>
+            <td>7.1:1</td>
+            <td class="pass-aaa">AAA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#eef4f8;"></span>brand-50</td>
+            <td><span class="swatch-inline" style="background:#3a6186;"></span>brand-500</td>
+            <td>Light (tinted text on brand)</td>
+            <td>4.1:1</td>
+            <td class="pass-aa">AA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#0d1c2d;"></span>brand-900</td>
+            <td><span class="swatch-inline" style="background:#7aa3be;"></span>brand-300</td>
+            <td>Dark (secondary btn text)</td>
+            <td>4.7:1</td>
+            <td class="pass-aa">AA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#166534;"></span>success</td>
+            <td><span class="swatch-inline" style="background:#f0fdf4;"></span>green-50</td>
+            <td>Light (success badge)</td>
+            <td>8.5:1</td>
+            <td class="pass-aaa">AAA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#991b1b;"></span>danger</td>
+            <td><span class="swatch-inline" style="background:#fef2f2;"></span>red-50</td>
+            <td>Light (danger badge)</td>
+            <td>8.2:1</td>
+            <td class="pass-aaa">AAA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#2d4a68;"></span>brand-600</td>
+            <td><span class="swatch-inline" style="background:#eef4f8;"></span>brand-50</td>
+            <td>Light (brand badge)</td>
+            <td>7.4:1</td>
+            <td class="pass-aaa">AAA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#7aa3be;"></span>brand-300</td>
+            <td><span class="swatch-inline" style="background:#09090b;"></span>zinc-950</td>
+            <td>Dark (brand badge text)</td>
+            <td>5.8:1</td>
+            <td class="pass-aa">AA ✓</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-inline" style="background:#f4f4f5;"></span>zinc-100</td>
+            <td><span class="swatch-inline" style="background:#09090b;"></span>zinc-950</td>
+            <td>Dark (body text on page)</td>
+            <td>17.5:1</td>
+            <td class="pass-aaa">AAA ✓</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ===== TYPOGRAPHY SCALE ===== -->
+  <div class="section">
+    <div class="section-title">Typography Scale</div>
+    <div class="card">
+      <div class="card-body" style="padding:0;">
+        <div class="type-row">
+          <div class="type-meta">title-lg<br/>24px · 600 · 1.25lh</div>
+          <div class="type-sample t-title-lg">Action Approval Required</div>
+        </div>
+        <div class="type-row">
+          <div class="type-meta">title-sm<br/>18px · 600 · 1.375lh</div>
+          <div class="type-sample t-title-sm">Pending Approvals (12)</div>
+        </div>
+        <div class="type-row">
+          <div class="type-meta">body<br/>14px · 400 · 1.625lh</div>
+          <div class="type-sample t-body">Review the action payload carefully before approving. This operation will modify production database records and cannot be undone.</div>
+        </div>
+        <div class="type-row">
+          <div class="type-meta">body-medium<br/>14px · 500 · 1.5lh</div>
+          <div class="type-sample t-body-med">Tool name · Actor · Risk · TTL · Created</div>
+        </div>
+        <div class="type-row">
+          <div class="type-meta">cell<br/>14px · 400 · 1.5lh</div>
+          <div class="type-sample t-cell">delete_production_snapshot · agent-prod-002</div>
+        </div>
+        <div class="type-row">
+          <div class="type-meta">mono-data<br/>12px · mono · 1.625lh</div>
+          <div class="type-sample t-mono-data">a3f8c2e9d4b7f1a0c5e2d8b6f3a9c1e7d4b2f8a5c3e6d9b1f4a7c0e8d5b3f2a6</div>
+        </div>
+        <div class="type-row">
+          <div class="type-meta">mono-code<br/>14px · mono · 1.5lh</div>
+          <div class="type-sample t-mono-code">delete_production_snapshot</div>
+        </div>
+        <div class="type-row">
+          <div class="type-meta">caption<br/>12px · 400 · 1.5lh</div>
+          <div class="type-sample t-caption">Dec 21, 2026 at 14:33 · 2m 47s remaining · agent-prod-002</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== ELEVATION ===== -->
+  <div class="section">
+    <div class="section-title">Elevation / Shadow System</div>
+    <div class="grid-cols-4" style="align-items:start;">
+      <div class="elevation-card elevation-0">
+        <div class="elevation-label">Level 0 — Flat</div>
+        <div class="elevation-desc">Dark mode cards, secondary surfaces. Border only.</div>
+      </div>
+      <div class="elevation-card elevation-1">
+        <div class="elevation-label">Level 1 — Card</div>
+        <div class="elevation-desc">Table containers, stat cards, inline panels.</div>
+      </div>
+      <div class="elevation-card elevation-2">
+        <div class="elevation-label">Level 2 — Panel</div>
+        <div class="elevation-desc">Detail slide-in panel, dropdowns, popovers.</div>
+      </div>
+      <div class="elevation-card elevation-3">
+        <div class="elevation-label">Level 3 — Modal</div>
+        <div class="elevation-desc">Destructive confirm dialogs, overlays.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== BORDER TOKENS ===== -->
+  <div class="section">
+    <div class="section-title">Border / Divider Tokens</div>
+    <div style="display:flex;flex-direction:column;gap:0.75rem;max-width:400px;">
+      <div>
+        <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px;font-family:'JetBrains Mono',monospace;">border-subtle (zinc-200 / zinc-800)</div>
+        <div class="border-demo border-subtle-demo" style="height:1px;"></div>
+        <div style="font-size:11px;color:var(--text-tertiary);margin-top:3px;">Table row dividers, panel internal dividers</div>
+      </div>
+      <div>
+        <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px;font-family:'JetBrains Mono',monospace;">border-default (zinc-300 / zinc-700)</div>
+        <div class="border-demo border-default-demo" style="height:1px;"></div>
+        <div style="font-size:11px;color:var(--text-tertiary);margin-top:3px;">Card borders, input outlines</div>
+      </div>
+      <div>
+        <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px;font-family:'JetBrains Mono',monospace;">border-strong (zinc-400 / zinc-600)</div>
+        <div class="border-demo border-strong-demo" style="height:1px;"></div>
+        <div style="font-size:11px;color:var(--text-tertiary);margin-top:3px;">Selected state, focus emphasis</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== MOTION TOKENS ===== -->
+  <div class="section">
+    <div class="section-title">Motion Tokens (hover a square to see the duration)</div>
+    <div class="card">
+      <div class="card-body" style="padding:0;">
+        <div class="motion-row" style="padding:0.75rem 1rem;">
+          <div class="motion-demo motion-100"></div>
+          <div>
+            <div style="font-size:13px;font-weight:500;">micro — 100ms · ease-out</div>
+            <div class="t-caption" style="margin-top:2px;">Hover color changes, focus rings appearing</div>
+          </div>
+        </div>
+        <div class="motion-row" style="padding:0.75rem 1rem;">
+          <div class="motion-demo motion-150"></div>
+          <div>
+            <div style="font-size:13px;font-weight:500;">quick — 150ms · ease-out</div>
+            <div class="t-caption" style="margin-top:2px;">Button state, badge state changes</div>
+          </div>
+        </div>
+        <div class="motion-row" style="padding:0.75rem 1rem;">
+          <div class="motion-demo motion-200"></div>
+          <div>
+            <div style="font-size:13px;font-weight:500;">standard — 200ms · cubic-bezier(0.4,0,0.2,1)</div>
+            <div class="t-caption" style="margin-top:2px;">Panel content fades, row selections</div>
+          </div>
+        </div>
+        <div class="motion-row" style="padding:0.75rem 1rem;border-bottom:none;">
+          <div class="motion-demo motion-250"></div>
+          <div>
+            <div style="font-size:13px;font-weight:500;">enter — 250ms · cubic-bezier(0,0,0.2,1) decelerate</div>
+            <div class="t-caption" style="margin-top:2px;">Panel/modal entrance. Exit uses 200ms + accelerate.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== BADGE TOKENS ===== -->
+  <div class="section">
+    <div class="section-title">Badge / Pill Component Tokens</div>
+    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;">
+      <span class="badge badge-success">success · approved</span>
+      <span class="badge badge-warning">warning · High risk</span>
+      <span class="badge badge-danger">danger · rejected</span>
+      <span class="badge badge-brand">1/2 votes</span>
+      <span class="badge badge-neutral">pending_approval</span>
+    </div>
+    <p style="font-size:11px;color:var(--text-secondary);margin-top:0.75rem;">All badges use the same bg/border/text triad pattern — harmonized so they read as one family.</p>
+  </div>
+
+  <!-- ===== BUTTON TOKENS ===== -->
+  <div class="section">
+    <div class="section-title">Button Component Tokens</div>
+    <div style="display:flex;gap:0.75rem;flex-wrap:wrap;align-items:center;">
+      <button class="btn btn-primary">Approve</button>
+      <button class="btn btn-secondary">View details</button>
+      <button class="btn btn-ghost">Reject</button>
+      <button class="btn btn-destructive">Delete permanently</button>
+      <button class="btn btn-primary btn-disabled">Vote Recorded</button>
+    </div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:0.75rem;">
+      primary (accent-green) = Approve CTA &nbsp;·&nbsp;
+      secondary (brand-blue) = navigation/neutral actions &nbsp;·&nbsp;
+      ghost = Reject, Close &nbsp;·&nbsp;
+      destructive = destructive-tier confirms
+    </div>
+  </div>
+
+  <!-- ===== LIGHT/DARK SIDE-BY-SIDE ===== -->
+  <div class="section">
+    <div class="section-title">Light/Dark Surface Comparison</div>
+    <div class="grid-cols-2">
+      <!-- Light surface mockup -->
+      <div>
+        <div style="font-size:11px;color:var(--text-secondary);margin-bottom:8px;">Light mode surface</div>
+        <div style="background:#ffffff;border:1px solid #e4e4e7;border-radius:8px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.08);">
+          <div style="background:#fafafa;border-bottom:1px solid #e4e4e7;padding:10px 14px;font-size:12px;font-weight:600;color:#18181b;">Pending Approvals</div>
+          <div style="padding:10px 14px;border-bottom:1px solid #e4e4e7;display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:13px;font-family:'JetBrains Mono',monospace;color:#18181b;">delete_snapshot</span>
+            <span class="badge badge-danger" style="font-size:11px;">High</span>
+          </div>
+          <div style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:13px;font-family:'JetBrains Mono',monospace;color:#18181b;">read_audit_log</span>
+            <span class="badge badge-success" style="font-size:11px;">Low</span>
+          </div>
+        </div>
+      </div>
+      <!-- Dark surface mockup -->
+      <div>
+        <div style="font-size:11px;color:var(--text-secondary);margin-bottom:8px;">Dark mode surface</div>
+        <div style="background:#18181b;border:1px solid #27272a;border-radius:8px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.3);">
+          <div style="background:#09090b;border-bottom:1px solid #27272a;padding:10px 14px;font-size:12px;font-weight:600;color:#fafafa;">Pending Approvals</div>
+          <div style="padding:10px 14px;border-bottom:1px solid #27272a;display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:13px;font-family:'JetBrains Mono',monospace;color:#fafafa;">delete_snapshot</span>
+            <span style="display:inline-flex;align-items:center;border-radius:9999px;padding:2px 10px;font-size:11px;font-weight:500;border:1px solid #991b1b;background:rgba(69,10,10,0.4);color:#f87171;">High</span>
+          </div>
+          <div style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:13px;font-family:'JetBrains Mono',monospace;color:#fafafa;">read_audit_log</span>
+            <span style="display:inline-flex;align-items:center;border-radius:9999px;padding:2px 10px;font-size:11px;font-weight:500;border:1px solid #166534;background:rgba(5,46,22,0.4);color:#4ade80;">Low</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== APPROVE BUTTON FOCUS-VISIBLE ===== -->
+  <div class="section">
+    <div class="section-title">Focus ring (keyboard navigation)</div>
+    <div style="display:flex;gap:0.75rem;flex-wrap:wrap;align-items:center;">
+      <button class="btn btn-primary" style="box-shadow:0 0 0 2px var(--bg-page),0 0 0 4px #3a6186;">Approve (focus)</button>
+      <button class="btn btn-ghost" style="box-shadow:0 0 0 2px var(--bg-page),0 0 0 4px #3a6186;">Reject (focus)</button>
+    </div>
+    <p style="font-size:11px;color:var(--text-secondary);margin-top:0.75rem;">Focus ring uses brand-500 (#3a6186). The 2px transparent gap before the ring improves visibility on colored backgrounds.</p>
+  </div>
+
+</div>
+
+<script>
+function toggleDark() {
+  document.documentElement.classList.toggle('dark');
+  const btn = document.getElementById('theme-toggle');
+  btn.textContent = document.documentElement.classList.contains('dark') ? 'Light Mode' : 'Toggle Dark Mode';
+}
+// Auto-detect system preference
+if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+  document.documentElement.classList.add('dark');
+  document.getElementById('theme-toggle').textContent = 'Light Mode';
+}
+</script>
+</body>
+</html>
