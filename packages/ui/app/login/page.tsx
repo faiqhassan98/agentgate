@@ -122,6 +122,9 @@ export default function LoginPage() {
   const { show, hide } = useBrandLoader();
   const [isDesktop, setIsDesktop] = useState(false);
 
+  // Destination-driven reveal: hide the loader once this page has mounted
+  useEffect(() => { hide(); }, [hide]);
+
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 1024px)');
     setIsDesktop(mq.matches);
@@ -144,7 +147,6 @@ export default function LoginPage() {
         show();
         setTimeout(() => {
           router.push('/');
-          setTimeout(() => hide(), 120);
         }, 1000);
       } else {
         setError('Invalid token. Please try again.');

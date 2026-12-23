@@ -14,7 +14,7 @@ const LINKS = [
 export function AppNav() {
   const pathname = usePathname();
   const router = useRouter();
-  const { show, hide } = useBrandLoader();
+  const { show } = useBrandLoader();
   const [signingOut, setSigningOut] = useState(false);
 
   async function handleSignOut() {
@@ -25,13 +25,10 @@ export function AppNav() {
       await fetch('/api/auth/logout', { method: 'POST' });
     } finally {
       const elapsed = Date.now() - start;
-      // Navigate while overlay is still opaque, then reveal the new page
+      // Navigate while overlay is still opaque; /login's mount effect calls hide()
       setTimeout(() => {
         router.push('/login');
-        setTimeout(() => {
-          hide();
-          setSigningOut(false);
-        }, 120);
+        setSigningOut(false);
       }, Math.max(0, 900 - elapsed));
     }
   }
@@ -39,9 +36,9 @@ export function AppNav() {
   return (
     <nav className="border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
       <div className="max-w-6xl mx-auto px-4">
-        <div className="flex items-center gap-1 -mb-px">
+        <div className="flex items-center gap-2 -mb-px">
           {/* Wordmark — gradient text, violet-to-brand. No link; purely decorative identity. */}
-          <span className="mr-3 py-3 text-lg font-semibold font-space-grotesk tracking-[0.14em] select-none bg-gradient-to-r from-violet-600 to-brand-500 dark:from-violet-400 dark:to-brand-300 bg-clip-text text-transparent">
+          <span className="mr-6 py-3 text-lg font-semibold font-space-grotesk tracking-[0.14em] select-none bg-gradient-to-r from-violet-600 to-brand-500 dark:from-violet-400 dark:to-brand-300 bg-clip-text text-transparent">
             PACTRA
           </span>
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 interface Props {
   visible: boolean;
@@ -8,16 +8,24 @@ interface Props {
 
 export function BrandLoader({ visible }: Props) {
   const [inDom, setInDom] = useState(visible);
-  const [opacity, setOpacity] = useState(0);
+  // Start at 1 when initially visible — no first-frame flash
+  const [opacity, setOpacity] = useState(() => visible ? 1 : 0);
+  // True only when mounted with visible=true; lets us skip the RAF on the
+  // very first effect run so we don't trigger a needless 0→1 transition
+  const isFirstMount = useRef(visible);
 
   useEffect(() => {
     if (visible) {
       setInDom(true);
-      // RAF defers opacity set to after first paint so the CSS transition has
-      // something to animate from (opacity 0 → 1 = fade-in)
+      if (isFirstMount.current) {
+        isFirstMount.current = false;
+        return; // already opaque from initializer
+      }
+      // Later show() call: fade in from 0
       const raf = requestAnimationFrame(() => setOpacity(1));
       return () => cancelAnimationFrame(raf);
     } else {
+      isFirstMount.current = false;
       setOpacity(0);
       const t = setTimeout(() => setInDom(false), 460);
       return () => clearTimeout(t);
