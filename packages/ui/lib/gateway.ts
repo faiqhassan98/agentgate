@@ -25,6 +25,12 @@ export async function gatewayFetch(
         headers: { 'Content-Type': 'application/json' },
       });
     }
+    if (err instanceof TypeError) {
+      return new Response(JSON.stringify({ error: 'GATEWAY_UNREACHABLE' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     throw err;
   }
 }

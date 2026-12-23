@@ -25,8 +25,25 @@ describe('gatewayFetch', () => {
     expect(res.status).toBe(502);
   });
 
-  it('re-throws non-timeout errors', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('network failure'));
-    await expect(gatewayFetch('/test')).rejects.toThrow('network failure');
+  it('re-throws non-timeout, non-TypeError errors', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('unexpected failure'));
+    await expect(gatewayFetch('/test')).rejects.toThrow('unexpected failure');
+  });
+
+  it('returns 502 GATEWAY_UNREACHABLE for a TypeError (fetch failed)', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+    const res = await gatewayFetch('/test');
+    expect(res.status).toBe(502);
+    const body = await res.json() as { error: string };
+    expect(body.error).toBe('GATEWAY_UNREACHABLE');
+  });
+
+  it('returns 502 GATEWAY_UNREACHABLE for a TypeError with ECONNREFUSED cause', async () => {
+    const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:3000'), { code: 'ECONNREFUSED' });
+    globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause }));
+    const res = await gatewayFetch('/test');
+    expect(res.status).toBe(502);
+    const body = await res.json() as { error: string };
+    expect(body.error).toBe('GATEWAY_UNREACHABLE');
   });
 });
