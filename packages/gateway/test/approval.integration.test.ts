@@ -14,7 +14,7 @@ import { createApprovalService } from '../src/services/ApprovalService';
 import type { Clock } from '../src/clock';
 import { randomUUID } from 'node:crypto';
 import { adminSeed } from './helpers/adminSeed';
-import { loadChain } from '../src/audit/writer';
+import { appendAuditEvent, loadChain } from '../src/audit/writer';
 import { verifyChain } from '../src/audit/chain';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -548,6 +548,40 @@ describe('rejection_note', () => {
     const { rows } = await pool.query<{ current_state: string }>(
       'SELECT current_state FROM action_runs WHERE correlation_id = $1', [correlationId]);
     expect(rows[0]!.current_state).toBe('pending_approval');
+  });
+
+  it('reason_code comes from the last state transition, not later non-state events', async () => {
+    const { id, correlationId, hash } = await seedPendingRun({});
+    const app = makeApp();
+
+    const rej = await request(app).post(`/approval/${correlationId}/reject`).set(approverHeaders());
+    expect(rej.status).toBe(200);
+
+    const before = await request(app).get(`/actions/${correlationId}/result`).set(agentHeaders());
+    expect(before.body.reason_code).toBe(ReasonCode.REJECTED_BY_APPROVER);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const [eventType, metadata] of [
+        ['receipt_write_failed', { error: 'simulated' }],
+        ['approval_hash_mismatch', { approver_id: APPROVER_ID }],
+      ] as const) {
+        await appendAuditEvent(client, {
+          actionRunId: id, eventType, actorId: APPROVER_ID,
+          toolName: SEED_TOOL, payloadHash: hash, metadata,
+        }, config.auditHmacKeys);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally { client.release(); }
+
+    const after = await request(app).get(`/actions/${correlationId}/result`).set(agentHeaders());
+    expect(after.status).toBe(200);
+    expect(after.body.state).toBe('rejected');
+    expect(after.body.reason_code).toBe(ReasonCode.REJECTED_BY_APPROVER);
   });
 
   it('another agent cannot read the result (or the note)', async () => {

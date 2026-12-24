@@ -193,6 +193,34 @@ Full gateway access (`DATABASE_URL`) is not required for either operation.
 Tail truncation **without a head file** is not detectable — a prefix of the chain is itself valid.
 With an exported head, truncation is caught when the event at `exported.seq_no` is missing from DB.
 
+## Agent API
+
+### Run result
+
+```
+GET /actions/:correlationId/result     (agent token)
+```
+
+Returns the outcome of a run to the agent that proposed it. Only the proposing agent can read it:
+any other agent token gets `404 NOT_FOUND` (same as an unknown id), and a non-agent token gets `403`.
+
+| Field | Present when |
+|---|---|
+| `state` | Always. The run's current state; may be non-terminal (e.g. `pending_approval`), so poll until terminal. |
+| `reason_code` | The run's latest state transition carries a reason code (e.g. `BLOCKED_*`, `REJECTED_BY_APPROVER`, `PAYLOAD_HASH_MISMATCH`). |
+| `rejection_note` | The run was rejected and the approver left a note. |
+| `receipt` | A signed receipt exists (`{ receipt, signature }`, see below). Requires receipt signing to be enabled; written just after approve/reject, so it can briefly lag the state. |
+
+### Rejection note
+
+`POST /approval/:id/reject` (approver token) accepts an optional body `{ "rejection_note": "..." }`.
+
+- Trimmed. Empty or whitespace-only is treated as no note; the body itself may be omitted.
+- Max 500 characters after trimming.
+- `400 INVALID_FIELD` (`field: "rejection_note"`) if it is not a string, is too long, or contains a NUL byte or invalid Unicode. The run is not rejected.
+- Stored permanently in the `rejected` audit event's metadata. It is visible in `GET /audit` and in evidence exports, and is not part of the signed receipt. Don't put personal data in it.
+- Slack rejections carry no note.
+
 ## Verifiable approval receipts
 
 Each approved or rejected run produces a signed receipt stored in `approval_receipts`. Receipts use Ed25519 asymmetric signatures so they can be verified by any third party holding only the public key — no DB access or shared secret is required.

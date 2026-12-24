@@ -1,4 +1,4 @@
-import { logger } from '../../logger';
+import { logger } from '@gateway/logger';
 
 export interface SlackNotifyConfig {
   botToken: string;

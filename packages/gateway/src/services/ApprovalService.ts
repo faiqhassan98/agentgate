@@ -646,9 +646,10 @@ async function getRunResult(
             ae.metadata->>'reason' AS reason_code,
             rej.metadata->>'rejection_note' AS rejection_note
      FROM action_runs ar
+     -- Only state transitions carry metadata.to; later non-state events must not hide the reason.
      LEFT JOIN LATERAL (
        SELECT metadata FROM audit_events
-       WHERE action_run_id = ar.id
+       WHERE action_run_id = ar.id AND metadata ? 'to'
        ORDER BY seq_no DESC LIMIT 1
      ) ae ON true
      LEFT JOIN LATERAL (
