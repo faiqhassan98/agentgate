@@ -193,6 +193,7 @@ export function RunsTable() {
 
       {selectedRun && (
         <ActionDetailPanel
+          key={selectedRun.correlation_id}
           run={selectedRun}
           isOpen={panelOpen}
           onClose={closePanel}

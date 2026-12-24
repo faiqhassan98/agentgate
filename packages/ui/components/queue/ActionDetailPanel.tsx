@@ -71,6 +71,7 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
   const [pendingAction, setPendingAction] = useState<'approve' | 'reject' | null>(null);
   const [done, setDone] = useState<'approved' | 'rejected' | null>(null);
   const [voteState, setVoteState] = useState<{ votesSoFar: number; quorumThreshold: number } | null>(null);
+  const [rejectionNote, setRejectionNote] = useState('');
 
   useEffect(() => {
     setLoading(true);
@@ -116,14 +117,14 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
     }
   }
 
-  async function handleReject(reason: string) {
+  async function handleReject(note: string) {
     setActionError(null);
     setPendingAction('reject');
     try {
       const res = await fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify(note ? { rejection_note: note } : {}),
       });
       if (res.ok) {
         setDone('rejected');
@@ -259,37 +260,59 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
                   disabled={pendingAction !== null}
                 />
               ) : (
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => void handleApprove(detail.binding_hash)}
-                    disabled={pendingAction !== null || detail.has_voted === true || voteState !== null}
-                    className="inline-flex items-center gap-2 rounded bg-gradient-to-r from-violet-700 to-brand-700 hover:from-violet-600 hover:to-brand-600 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 focus-visible:ring-offset-2 disabled:opacity-50 motion-safe:transition-[background,box-shadow] motion-safe:duration-200 motion-safe:hover:shadow-violet-glow"
-                  >
-                    {pendingAction === 'approve' ? (
-                      <>
-                        <Spinner className="w-4 h-4" />
-                        Approving…
-                      </>
-                    ) : (detail.has_voted === true || voteState !== null) ? (
-                      'Vote Recorded'
-                    ) : (
-                      'Approve'
-                    )}
-                  </button>
-                  <button
-                    onClick={() => void handleReject('rejected by approver')}
-                    disabled={pendingAction !== null}
-                    className="inline-flex items-center gap-2 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
-                  >
-                    {pendingAction === 'reject' ? (
-                      <>
-                        <Spinner className="w-4 h-4" />
-                        Rejecting…
-                      </>
-                    ) : (
-                      'Reject'
-                    )}
-                  </button>
+                <div className="space-y-4">
+                  <div>
+                    <label
+                      htmlFor="rejection-note"
+                      className="block text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1"
+                    >
+                      Rejection note (optional)
+                    </label>
+                    <textarea
+                      id="rejection-note"
+                      value={rejectionNote}
+                      onChange={e => setRejectionNote(e.target.value)}
+                      maxLength={500}
+                      rows={2}
+                      aria-describedby="rejection-note-hint"
+                      className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 text-sm text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300"
+                    />
+                    <p id="rejection-note-hint" className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                      Saved permanently in the audit log. Don&apos;t include personal data.
+                    </p>
+                  </div>
+                  <div className="flex gap-3">
+                    <button
+                      onClick={() => void handleApprove(detail.binding_hash)}
+                      disabled={pendingAction !== null || detail.has_voted === true || voteState !== null}
+                      className="inline-flex items-center gap-2 rounded bg-gradient-to-r from-violet-700 to-brand-700 hover:from-violet-600 hover:to-brand-600 text-white text-sm font-medium py-2 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 focus-visible:ring-offset-2 disabled:opacity-50 motion-safe:transition-[background,box-shadow] motion-safe:duration-200 motion-safe:hover:shadow-violet-glow"
+                    >
+                      {pendingAction === 'approve' ? (
+                        <>
+                          <Spinner className="w-4 h-4" />
+                          Approving…
+                        </>
+                      ) : (detail.has_voted === true || voteState !== null) ? (
+                        'Vote Recorded'
+                      ) : (
+                        'Approve'
+                      )}
+                    </button>
+                    <button
+                      onClick={() => void handleReject(rejectionNote.trim())}
+                      disabled={pendingAction !== null}
+                      className="inline-flex items-center gap-2 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
+                    >
+                      {pendingAction === 'reject' ? (
+                        <>
+                          <Spinner className="w-4 h-4" />
+                          Rejecting…
+                        </>
+                      ) : (
+                        'Reject'
+                      )}
+                    </button>
+                  </div>
                 </div>
               )}
             </>

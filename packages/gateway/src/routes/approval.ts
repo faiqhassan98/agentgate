@@ -3,6 +3,7 @@ import { requireRole } from '../auth/middleware';
 import { ReasonCode } from '../errors/codes';
 import type { ApprovalService } from '../services/ApprovalService';
 
+const REJECTION_NOTE_MAX = 500;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function approvalRouter(service: ApprovalService): express.Router {
@@ -104,9 +105,28 @@ export function approvalRouter(service: ApprovalService): express.Router {
 
   router.post('/:id/reject', requireRole('approver'), async (req, res, next): Promise<void> => {
     try {
+      // req.body is undefined when no body is sent (Express 5).
+      const rawNote = (req.body as Record<string, unknown> | undefined)?.rejection_note;
+      let rejectionNote: string | undefined;
+      if (rawNote !== undefined && rawNote !== null) {
+        if (typeof rawNote !== 'string') {
+          res.status(400).json({ error: 'INVALID_FIELD', field: 'rejection_note' }); return;
+        }
+        const trimmed = rawNote.trim();
+        if (trimmed.length > REJECTION_NOTE_MAX) {
+          res.status(400).json({ error: 'INVALID_FIELD', field: 'rejection_note', detail: `max ${REJECTION_NOTE_MAX} chars` }); return;
+        }
+        // Mirrors assertJsonbSafe so bad input is a 400, not a 500 from the audit writer.
+        if (trimmed.includes('\u0000') || !trimmed.isWellFormed()) {
+          res.status(400).json({ error: 'INVALID_FIELD', field: 'rejection_note' }); return;
+        }
+        if (trimmed.length > 0) rejectionNote = trimmed;
+      }
+
       const result = await service.reject({
         approverId: req.identity.actorId,
         correlationId: req.params['id'] as string,
+        rejectionNote,
       });
       switch (result.kind) {
         case 'not_found': res.status(404).json({ error: 'NOT_FOUND' }); return;

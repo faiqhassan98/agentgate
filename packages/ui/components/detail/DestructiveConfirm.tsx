@@ -6,12 +6,13 @@ interface Props {
   toolName: string;
   bindingHash: string;
   onApprove: (bindingHash: string) => void;
-  onReject: (reason: string) => void;
+  onReject: (rejectionNote: string) => void;
   disabled: boolean;
 }
 
 export function DestructiveConfirm({ toolName, bindingHash, onApprove, onReject, disabled }: Props) {
   const [confirmInput, setConfirmInput] = useState('');
+  const [rejectionNote, setRejectionNote] = useState('');
   const isConfirmed = confirmInput === toolName;
 
   return (
@@ -36,6 +37,26 @@ export function DestructiveConfirm({ toolName, bindingHash, onApprove, onReject,
           className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 text-sm font-mono text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300"
         />
       </div>
+      <div>
+        <label
+          htmlFor="destructive-rejection-note"
+          className="block text-xs text-zinc-600 dark:text-zinc-400 mb-1"
+        >
+          Rejection note (optional)
+        </label>
+        <textarea
+          id="destructive-rejection-note"
+          value={rejectionNote}
+          onChange={e => setRejectionNote(e.target.value)}
+          maxLength={500}
+          rows={2}
+          aria-describedby="destructive-rejection-note-hint"
+          className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 text-sm text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300"
+        />
+        <p id="destructive-rejection-note-hint" className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+          Saved permanently in the audit log. Don&apos;t include personal data.
+        </p>
+      </div>
       <div className="flex gap-3">
         <button
           onClick={() => onApprove(bindingHash)}
@@ -45,7 +66,7 @@ export function DestructiveConfirm({ toolName, bindingHash, onApprove, onReject,
           Approve
         </button>
         <button
-          onClick={() => onReject('rejected by approver')}
+          onClick={() => onReject(rejectionNote.trim())}
           disabled={disabled}
           className="rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 text-sm font-medium py-2 px-4 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150"
         >

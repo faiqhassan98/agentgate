@@ -392,10 +392,14 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
   const run = await findRun(pool, input.correlationId);
   if (!run) return { kind: 'not_found' };
 
+  const extraMeta: Record<string, unknown> = {};
+  if (input.via) extraMeta['via'] = input.via;
+  if (input.rejectionNote) extraMeta['rejection_note'] = input.rejectionNote;
+
   const result = await applyEvent(pool, run.id, {
     type: 'reject',
     approverId: input.approverId,
-  }, config, undefined, input.via ? { via: input.via } : undefined);
+  }, config, undefined, Object.keys(extraMeta).length > 0 ? extraMeta : undefined);
 
   if (!result.ok) return { kind: 'conflict', reason: result.reason };
 
@@ -637,23 +641,30 @@ async function getRunResult(
   correlationId: string,
   actorId: string,
 ): Promise<GetRunResultResult> {
-  const { rows } = await pool.query<{ current_state: string; run_id: string; reason_code: string | null }>(
-    `SELECT ar.current_state, ar.id AS run_id,
-            ae.metadata->>'reason' AS reason_code
+  const { rows } = await pool.query<{ current_state: string; reason_code: string | null; rejection_note: string | null }>(
+    `SELECT ar.current_state,
+            ae.metadata->>'reason' AS reason_code,
+            rej.metadata->>'rejection_note' AS rejection_note
      FROM action_runs ar
      LEFT JOIN LATERAL (
        SELECT metadata FROM audit_events
        WHERE action_run_id = ar.id
        ORDER BY seq_no DESC LIMIT 1
      ) ae ON true
+     LEFT JOIN LATERAL (
+       SELECT metadata FROM audit_events
+       WHERE action_run_id = ar.id AND event_type = 'rejected'
+       ORDER BY seq_no DESC LIMIT 1
+     ) rej ON true
      WHERE ar.correlation_id = $1 AND ar.actor_id = $2`,
     [correlationId, actorId],
   );
   if (!rows[0]) return { kind: 'not_found' };
-  const { current_state, reason_code } = rows[0];
+  const { current_state, reason_code, rejection_note } = rows[0];
 
   const result: GetRunResultResult & { kind: 'found' } = { kind: 'found', state: current_state };
   if (reason_code) result.reasonCode = reason_code;
+  if (rejection_note) result.rejectionNote = rejection_note;
 
   // Fetch the signed receipt for any terminal state — it may exist for approved or rejected.
   const receiptResult = await getReceipt(pool, correlationId);

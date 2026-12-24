@@ -111,6 +111,7 @@ export function actionsRouter(service: ActionService, evidenceService?: Evidence
       }
       const body: Record<string, unknown> = { state: result.state };
       if (result.reasonCode !== undefined) body['reason_code'] = result.reasonCode;
+      if (result.rejectionNote !== undefined) body['rejection_note'] = result.rejectionNote;
       if (result.receipt !== undefined) body['receipt'] = result.receipt;
       res.json(body);
     } catch (err) {

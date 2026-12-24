@@ -87,4 +87,48 @@ describe('DestructiveConfirm', () => {
     await user.click(screen.getByRole('button', { name: /approve/i }));
     expect(mockApprove).toHaveBeenCalledWith('myhash');
   });
+
+  it('calls onReject with the trimmed typed note', async () => {
+    const user = userEvent.setup();
+    render(
+      <DestructiveConfirm
+        toolName="delete_bucket"
+        bindingHash="abc"
+        onApprove={mockApprove}
+        onReject={mockReject}
+        disabled={false}
+      />
+    );
+    await user.type(screen.getByLabelText(/rejection note/i), '  wrong bucket  ');
+    await user.click(screen.getByRole('button', { name: /reject/i }));
+    expect(mockReject).toHaveBeenCalledWith('wrong bucket');
+  });
+
+  it('calls onReject with an empty string when no note is typed', async () => {
+    const user = userEvent.setup();
+    render(
+      <DestructiveConfirm
+        toolName="delete_bucket"
+        bindingHash="abc"
+        onApprove={mockApprove}
+        onReject={mockReject}
+        disabled={false}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: /reject/i }));
+    expect(mockReject).toHaveBeenCalledWith('');
+  });
+
+  it('caps the rejection note at 500 characters', () => {
+    render(
+      <DestructiveConfirm
+        toolName="delete_bucket"
+        bindingHash="abc"
+        onApprove={mockApprove}
+        onReject={mockReject}
+        disabled={false}
+      />
+    );
+    expect(screen.getByLabelText(/rejection note/i)).toHaveAttribute('maxLength', '500');
+  });
 });

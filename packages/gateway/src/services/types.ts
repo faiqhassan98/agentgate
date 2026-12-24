@@ -72,6 +72,7 @@ export interface RejectInput {
   approverId: string;
   correlationId: string;
   via?: 'ui' | 'slack';
+  rejectionNote?: string;
 }
 
 export type RejectResult =
@@ -82,5 +83,5 @@ export type RejectResult =
 // ---- Agent run result ---------------------------------------------------------
 
 export type GetRunResultResult =
-  | { kind: 'found'; state: string; reasonCode?: string; receipt?: StoredReceipt }
+  | { kind: 'found'; state: string; reasonCode?: string; rejectionNote?: string; receipt?: StoredReceipt }
   | { kind: 'not_found' };

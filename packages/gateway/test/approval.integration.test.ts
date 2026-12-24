@@ -14,6 +14,8 @@ import { createApprovalService } from '../src/services/ApprovalService';
 import type { Clock } from '../src/clock';
 import { randomUUID } from 'node:crypto';
 import { adminSeed } from './helpers/adminSeed';
+import { loadChain } from '../src/audit/writer';
+import { verifyChain } from '../src/audit/chain';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -445,6 +447,122 @@ describe('POST /approval/:id/reject', () => {
       .set(agentHeaders())
       .send({});
     expect(res.status).toBe(403);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rejection note: POST /approval/:id/reject → GET /actions/:id/result
+// ---------------------------------------------------------------------------
+describe('rejection_note', () => {
+  async function rejectedEventMeta(correlationId: string): Promise<Record<string, unknown>> {
+    const { rows } = await pool.query<{ metadata: Record<string, unknown> }>(
+      `SELECT ae.metadata FROM audit_events ae
+       JOIN action_runs ar ON ar.id = ae.action_run_id
+       WHERE ar.correlation_id = $1 AND ae.event_type = 'rejected'`,
+      [correlationId],
+    );
+    expect(rows).toHaveLength(1);
+    return rows[0]!.metadata;
+  }
+
+  it('stores a trimmed note in the rejected audit event and returns it to the agent; chain still verifies', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const app = makeApp();
+
+    const rej = await request(app)
+      .post(`/approval/${correlationId}/reject`)
+      .set(approverHeaders())
+      .send({ rejection_note: '  Wrong repo, use staging.  ' });
+    expect(rej.status).toBe(200);
+
+    const meta = await rejectedEventMeta(correlationId);
+    expect(meta['rejection_note']).toBe('Wrong repo, use staging.');
+    // Machine reason code stays separate from the human note.
+    expect(meta['reason']).not.toBe('Wrong repo, use staging.');
+
+    const result = await request(app).get(`/actions/${correlationId}/result`).set(agentHeaders());
+    expect(result.status).toBe(200);
+    expect(result.body.state).toBe('rejected');
+    expect(result.body.rejection_note).toBe('Wrong repo, use staging.');
+
+    const client = await pool.connect();
+    try {
+      expect(verifyChain(await loadChain(client), config.auditHmacKeys)).toMatchObject({ valid: true });
+    } finally { client.release(); }
+  });
+
+  it('reject with empty body object → no note stored or returned', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const app = makeApp();
+
+    const rej = await request(app).post(`/approval/${correlationId}/reject`).set(approverHeaders()).send({});
+    expect(rej.status).toBe(200);
+
+    expect(await rejectedEventMeta(correlationId)).not.toHaveProperty('rejection_note');
+    const result = await request(app).get(`/actions/${correlationId}/result`).set(agentHeaders());
+    expect(result.status).toBe(200);
+    expect(result.body).not.toHaveProperty('rejection_note');
+  });
+
+  it('reject with no request body at all → 200, no note', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const rej = await request(makeApp()).post(`/approval/${correlationId}/reject`).set(approverHeaders());
+    expect(rej.status).toBe(200);
+    expect(await rejectedEventMeta(correlationId)).not.toHaveProperty('rejection_note');
+  });
+
+  it('whitespace-only note is treated as no note', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const rej = await request(makeApp())
+      .post(`/approval/${correlationId}/reject`)
+      .set(approverHeaders())
+      .send({ rejection_note: '   \n\t ' });
+    expect(rej.status).toBe(200);
+    expect(await rejectedEventMeta(correlationId)).not.toHaveProperty('rejection_note');
+  });
+
+  it('exactly 500 chars → accepted', async () => {
+    const { correlationId } = await seedPendingRun({});
+    const rej = await request(makeApp())
+      .post(`/approval/${correlationId}/reject`)
+      .set(approverHeaders())
+      .send({ rejection_note: 'x'.repeat(500) });
+    expect(rej.status).toBe(200);
+  });
+
+  it.each([
+    ['too long (501 chars)', 'x'.repeat(501)],
+    ['non-string', 42],
+    ['object', { text: 'hi' }],
+    ['NUL byte', 'bad\u0000note'],
+    ['lone surrogate', 'bad\uD800note'],
+  ])('%s → 400 INVALID_FIELD and run stays pending', async (_label, note) => {
+    const { correlationId } = await seedPendingRun({});
+    const rej = await request(makeApp())
+      .post(`/approval/${correlationId}/reject`)
+      .set(approverHeaders())
+      .send({ rejection_note: note });
+    expect(rej.status).toBe(400);
+    expect(rej.body).toMatchObject({ error: 'INVALID_FIELD', field: 'rejection_note' });
+
+    const { rows } = await pool.query<{ current_state: string }>(
+      'SELECT current_state FROM action_runs WHERE correlation_id = $1', [correlationId]);
+    expect(rows[0]!.current_state).toBe('pending_approval');
+  });
+
+  it('another agent cannot read the result (or the note)', async () => {
+    const { correlationId } = await seedPendingRun({ actorId: 'some-other-agent' });
+    const app = makeApp();
+    const rej = await request(app)
+      .post(`/approval/${correlationId}/reject`)
+      .set(approverHeaders())
+      .send({ rejection_note: 'private to the proposing agent' });
+    expect(rej.status).toBe(200);
+
+    // agentHeaders() authenticates as AGENT_ID, not the run's actor.
+    const result = await request(app).get(`/actions/${correlationId}/result`).set(agentHeaders());
+    expect(result.status).toBe(404);
+    expect(JSON.stringify(result.body)).not.toContain('private to the proposing agent');
   });
 });
 
