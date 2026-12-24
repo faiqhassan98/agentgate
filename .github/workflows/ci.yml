@@ -31,9 +31,15 @@ jobs:
         env:
           STRICT_STALE_DIST: "1"
       - name: migrate-twice
-        run: npm run migrate
+        run: |
+          # Fresh DB: agentgate_test is built by the integration tests without schema_migrations,
+          # so it can't show whether migrate.js is idempotent.
+          psql "postgres://postgres:postgres@localhost:5432/postgres" \
+            -c "CREATE DATABASE agentgate_migrate"
+          npm run migrate   # first run applies every migration
+          npm run migrate   # second run must apply nothing and exit 0
         env:
-          DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
+          DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_migrate"
       - name: start-and-health-check
         run: |
           # Ensure the server process is killed and fully reaped on every exit path.
@@ -102,6 +108,13 @@ jobs:
             exit 1
           fi
 
+          # Load test while the server is still running (the EXIT trap stops it afterwards).
+          if ! node ../../scripts/load-test.js http://127.0.0.1:3000 20 200; then
+            echo "Load test failed"
+            tail -50 "$RUNNER_TEMP/server.log"
+            exit 1
+          fi
+
           echo "Smoke checks passed"
         env:
           AGENT_ID: ci-agent
@@ -116,8 +129,8 @@ jobs:
           TOKEN_HMAC_PEPPER: "ci-token-hmac-pepper-min32chars-xxx"
           DATABASE_ADMIN_URL: "postgres://postgres:postgres@localhost:5432/agentgate_smoke"
           DATABASE_URL: "postgres://agentgate_app:ci-smoke-pw@localhost:5432/agentgate_smoke"
-      - name: load-test
-        run: node ../../scripts/load-test.js http://127.0.0.1:3000 20 200
+          # No GITHUB_TOKEN in CI; with the executor on, the server refuses to boot without one.
+          EXECUTOR_ENABLED: "false"
       - name: verify-and-export
         run: |
           # Create a login role for the verifier CLI.
@@ -161,6 +174,4 @@ jobs:
         uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
         with:
           path: .
-          base: ${{ github.event.repository.default_branch }}
-          head: HEAD
           extra_args: --only-verified
