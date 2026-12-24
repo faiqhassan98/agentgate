@@ -3,7 +3,12 @@ import type { GatewayConfig } from '@gateway/config';
 import type { ToolCatalog } from '@gateway/tools/registry';
 import type { GitHubConnector } from '@gateway/connectors/types';
 import { connectFromPool } from '@gateway/db/pool';
-import { makeAad, decryptPayload, rehashStoredPayload } from '@gateway/crypto/payload';
+import { makeAad, makeResultAad, decryptPayload, encryptPayload, rehashStoredPayload } from '@gateway/crypto/payload';
+import { canonicalize } from '@gateway/audit/canonical';
+import { RESULT_MAX_BYTES } from '@gateway/policy/limits';
+import { logger } from '@gateway/logger';
+import { sanitizeFailureMessage } from '@gateway/connectors/sanitize';
+import type { ActionClass } from '@gateway/tools/registry';
 import { resourceAllowlistRule } from '@gateway/policy/rules/resourceAllowlist';
 import { applyEventTx } from '@gateway/state-machine/repository';
 import { redactPayload } from '@gateway/audit/redact';
@@ -16,11 +21,13 @@ export interface ExecutorConfig {
   redactionHmacKey: string;
   retentionDays: number;
   circuitBreakerResetSecs: number;
+  resultRetentionHours: number;
 }
 
 interface ClaimedRun {
   id: string;
   toolName: string;
+  actionClass: ActionClass;
   currentState: 'approved' | 'executing';
   payloadEncrypted: Buffer;
   payloadKeyId: string;
@@ -44,13 +51,13 @@ async function findOne(
   failedIds: string[],
 ): Promise<ClaimedRun | null> {
   const { rows } = await client.query<{
-    id: string; tool_name: string; current_state: string;
+    id: string; tool_name: string; action_class: ActionClass; current_state: string;
     payload_encrypted: Buffer; payload_key_id: string;
     payload_hash: string; actor_id: string;
     idempotency_key: string; catalog_version: string | null;
     quorum_threshold: number;
   }>(
-    `SELECT ar.id, ar.tool_name, ar.current_state,
+    `SELECT ar.id, ar.tool_name, ar.action_class, ar.current_state,
             ar.payload_encrypted, ar.payload_key_id,
             ar.payload_hash, ar.actor_id,
             ar.idempotency_key, ar.catalog_version,
@@ -70,6 +77,7 @@ async function findOne(
   return {
     id: row.id,
     toolName: row.tool_name,
+    actionClass: row.action_class,
     currentState: state,
     payloadEncrypted: row.payload_encrypted,
     payloadKeyId: row.payload_key_id,
@@ -238,9 +246,11 @@ export async function claimAndRun(
       return true;
     }
 
-    // Set execution_claimed_at atomically with the state transition.
+    // Set execution_claimed_at atomically with the state transition. updated_at restarts the
+    // stale timer, so time spent waiting in the queue can't make an in-flight call look stuck.
     await client.query(
-      `UPDATE action_runs SET execution_claimed_at = clock_timestamp() WHERE id = $1`,
+      `UPDATE action_runs SET execution_claimed_at = clock_timestamp(), updated_at = clock_timestamp()
+       WHERE id = $1`,
       [run.id],
     );
 
@@ -267,7 +277,7 @@ export async function claimAndRun(
   try {
     await c2.query('BEGIN');
     if (result.ok) {
-      await applyEventTx(
+      const applied = await applyEventTx(
         c2, run.id,
         { type: 'execution_succeeded' },
         config,
@@ -278,15 +288,30 @@ export async function claimAndRun(
         `UPDATE action_runs SET execution_result = $1 WHERE id = $2`,
         [JSON.stringify(redacted), run.id],
       );
+      if (applied.ok) await storeOutput(c2, config, run, result.data);
     } else {
-      await applyEventTx(
-        c2, run.id,
-        { type: 'execution_failed', error: result.message },
-        config,
-        { source: 'executor', transient: result.transient },
-        undefined, undefined,
-        ReasonCode.EXECUTION_FAILED,
-      );
+      const auditMeta = {
+        source: 'executor',
+        transient: result.transient,
+        ...(result.statusCode !== undefined ? { status_code: result.statusCode } : {}),
+      };
+      // A side-effecting call that timed out or got a 5xx may still have taken effect.
+      const indeterminate = result.transient && run.actionClass !== 'read';
+      const applied = indeterminate
+        ? await applyEventTx(c2, run.id, { type: 'execution_outcome_unknown' }, config, auditMeta)
+        : await applyEventTx(
+          c2, run.id,
+          { type: 'execution_failed', error: result.message },
+          config, auditMeta,
+          undefined, undefined,
+          ReasonCode.EXECUTION_FAILED,
+        );
+      if (applied.ok) {
+        await c2.query(
+          `UPDATE action_runs SET failure_status = $1, failure_message = $2 WHERE id = $3`,
+          [result.statusCode ?? null, sanitizeFailureMessage(result.message) || 'Connector call failed', run.id],
+        );
+      }
       // Only record a breaker failure for server-side outages (5xx, network errors).
       // Client errors (4xx) mean the target resource is missing/forbidden, not that
       // the connector is down — they must not trip the breaker globally.
@@ -303,4 +328,47 @@ export async function claimAndRun(
   c2.release();
 
   return true;
+}
+
+/**
+ * Stores the encrypted tool output for the owning agent. Never throws and never aborts the
+ * caller's transaction: success is recorded whether or not the output can be kept.
+ */
+async function storeOutput(
+  client: PoolClient,
+  config: ExecutorConfig,
+  run: ClaimedRun,
+  data: unknown,
+): Promise<void> {
+  let sealed: { ciphertext: Buffer; keyId: string } | null = null;
+  let tooLarge = false;
+  try {
+    const canonical = canonicalize(data);
+    if (Buffer.byteLength(canonical, 'utf8') > RESULT_MAX_BYTES) {
+      tooLarge = true;
+    } else {
+      sealed = encryptPayload(config.payloadKeys, canonical, makeResultAad(run.id, run.actorId, run.toolName));
+    }
+  } catch (err) {
+    logger.error({ runId: run.id, err: (err as Error).message }, 'executor: could not seal tool output; run stays executed without it');
+    return;
+  }
+
+  await client.query('SAVEPOINT store_output');
+  try {
+    await client.query(
+      `UPDATE action_runs
+          SET result_encrypted  = $1,
+              result_key_id     = $2,
+              result_too_large  = $3,
+              result_expires_at = CASE WHEN $1::bytea IS NULL THEN NULL
+                                       ELSE clock_timestamp() + make_interval(hours => $4) END
+        WHERE id = $5`,
+      [sealed?.ciphertext ?? null, sealed?.keyId ?? null, tooLarge, config.resultRetentionHours, run.id],
+    );
+    await client.query('RELEASE SAVEPOINT store_output');
+  } catch (err) {
+    await client.query('ROLLBACK TO SAVEPOINT store_output');
+    logger.error({ runId: run.id, err: (err as Error).message }, 'executor: could not store tool output; run stays executed without it');
+  }
 }

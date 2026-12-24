@@ -66,6 +66,12 @@ export function slackRouter(
       const actionId = action['action_id'];
       const correlationId = action['value'];
 
+      // Link buttons ("Review in Pactra") still post an interaction; acknowledge without acting.
+      if (actionId === 'open_ui') {
+        res.status(200).json({});
+        return;
+      }
+
       if ((actionId !== 'approve' && actionId !== 'reject') || typeof correlationId !== 'string') {
         res.status(400).json({ error: 'UNKNOWN_ACTION' });
         return;
@@ -93,8 +99,8 @@ export function slackRouter(
       }
 
       // Fetch the stored binding hash — Slack approvers don't re-derive it manually.
-      const { rows } = await pool.query<{ payload_hash: string }>(
-        'SELECT payload_hash FROM action_runs WHERE correlation_id = $1',
+      const { rows } = await pool.query<{ payload_hash: string; action_class: string }>(
+        'SELECT payload_hash, action_class FROM action_runs WHERE correlation_id = $1',
         [correlationId],
       );
       if (!rows[0]) {
@@ -102,6 +108,13 @@ export function slackRouter(
         return;
       }
       const bindingHash = rows[0].payload_hash;
+
+      // Destructive actions need the UI's typed confirmation; Slack can only reject them.
+      if (actionId === 'approve' && rows[0].action_class === 'destructive') {
+        logger.warn({ identityId, correlationId }, 'slack: refused approve for destructive action');
+        res.status(200).json({ text: 'Destructive actions can only be approved in the Pactra UI.' });
+        return;
+      }
 
       const messageTs = extractMessageTs(payload);
       const notifyCfg = { botToken: slackCfg.botToken, channelId: slackCfg.notificationChannelId };

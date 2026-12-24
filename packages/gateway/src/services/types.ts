@@ -83,5 +83,15 @@ export type RejectResult =
 // ---- Agent run result ---------------------------------------------------------
 
 export type GetRunResultResult =
-  | { kind: 'found'; state: string; reasonCode?: string; rejectionNote?: string; receipt?: StoredReceipt }
+  | {
+      kind: 'found';
+      state: string;
+      reasonCode?: string;
+      rejectionNote?: string;
+      receipt?: StoredReceipt;
+      /** Raw tool output; only for executed runs, only to the owning agent, only until it expires. */
+      output?: unknown;
+      outputUnavailable?: 'expired' | 'too_large' | 'not_stored';
+      failure?: { statusCode?: number; message: string };
+    }
   | { kind: 'not_found' };

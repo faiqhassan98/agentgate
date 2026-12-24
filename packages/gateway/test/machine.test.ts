@@ -77,6 +77,22 @@ describe('state machine', () => {
     }
   });
 
+  it('executing + execution_outcome_unknown → outcome_unknown with EXECUTION_OUTCOME_UNKNOWN', () => {
+    const r = transition(pending({ state: 'executing' }), { type: 'execution_outcome_unknown' });
+    expect(r).toMatchObject({
+      ok: true, next: { state: 'outcome_unknown' }, auditEvent: 'outcome_unknown',
+      reason: ReasonCode.EXECUTION_OUTCOME_UNKNOWN,
+    });
+  });
+
+  it('execution_outcome_unknown is only valid from executing', () => {
+    for (const s of ['proposed', 'pending_approval', 'approved', 'executed', 'failed', 'blocked',
+      'rejected', 'expired', 'outcome_unknown'] as const) {
+      expect(transition(pending({ state: s }), { type: 'execution_outcome_unknown' }))
+        .toEqual({ ok: false, reason: ReasonCode.INVALID_TRANSITION });
+    }
+  });
+
   it('outcome_unknown + execution_succeeded → executed (late)', () => {
     const r = transition(pending({ state: 'outcome_unknown' }), { type: 'execution_succeeded' });
     expect(r).toMatchObject({ ok: true, next: { state: 'executed' }, auditEvent: 'executed' });

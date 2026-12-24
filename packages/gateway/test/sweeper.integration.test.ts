@@ -10,7 +10,7 @@ import { loadChain } from '../src/audit/writer';
 import { verifyChain } from '../src/audit/chain';
 import { ReasonCode } from '../src/errors/codes';
 import {
-  sweepExpiredApprovals, sweepStaleExecuting,
+  sweepExpiredApprovals, sweepStaleExecuting, sweepNeverClaimed,
   purgeRateCap, purgeTerminalRuns,
   type SweeperConfig,
 } from '../src/sweeper';
@@ -86,16 +86,21 @@ async function insertExpiredPending(actor = 'swp-agent'): Promise<{ id: string; 
   return { id: run.id, correlationId: run.correlation_id };
 }
 
-async function insertExecutingRun(opts: { stale: boolean; actor?: string } = { stale: true }): Promise<string> {
+// claimed (default true): the executor has claimed the run (execution_claimed_at set), so a
+// stale run is an in-flight call with an unknown outcome. claimed=false means it never ran.
+async function insertExecutingRun(
+  opts: { stale: boolean; actor?: string; claimed?: boolean } = { stale: true },
+): Promise<string> {
   const updatedAt = opts.stale
     ? `clock_timestamp() - interval '${SWEEP_CFG.executingStaleSeconds + 10} seconds'`
     : `clock_timestamp()`;
+  const claimedAt = (opts.claimed ?? true) ? updatedAt : 'NULL';
   const { rows } = await admin.query<{ id: string }>(
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, updated_at)
+        payload_hash, current_state, risk_tier, updated_at, execution_claimed_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'github.create_pull_request', 'write', $1,
-             repeat('a',64), 'executing', 2, ${updatedAt})
+             repeat('a',64), 'executing', 2, ${updatedAt}, ${claimedAt})
      RETURNING id`,
     [opts.actor ?? 'swp-exec-actor'],
   );
@@ -261,6 +266,77 @@ test('non-stale executing run is NOT marked outcome_unknown', async () => {
   expect(await getRunState(id)).toBe('executing');
   expect(await countAuditEvents(id, 'outcome_unknown')).toBe(0);
   void count;
+});
+
+// ---------------------------------------------------------------------------
+// 4b. Executing but never claimed → failed NOT_EXECUTED
+// ---------------------------------------------------------------------------
+
+async function lastEventOf(id: string) {
+  const { rows } = await admin.query<{ event_type: string; metadata: Record<string, unknown> }>(
+    `SELECT event_type, metadata FROM audit_events WHERE action_run_id = $1 ORDER BY seq_no DESC LIMIT 1`,
+    [id],
+  );
+  return rows[0];
+}
+
+describe('sweepNeverClaimed', () => {
+  test('stale unclaimed executing run → failed with NOT_EXECUTED (not outcome_unknown)', async () => {
+    const id = await insertExecutingRun({ stale: true, claimed: false });
+
+    // The outcome_unknown sweep must not touch it: the call never started.
+    await sweepStaleExecuting(gw, SWEEP_CFG);
+    expect(await getRunState(id)).toBe('executing');
+
+    expect(await sweepNeverClaimed(gw, SWEEP_CFG)).toBeGreaterThanOrEqual(1);
+    expect(await getRunState(id)).toBe('failed');
+    const ev = await lastEventOf(id);
+    expect(ev?.event_type).toBe('failed');
+    expect(ev?.metadata['reason']).toBe(ReasonCode.NOT_EXECUTED);
+    expect(ev?.metadata['source']).toBe('stale_sweeper');
+  });
+
+  test('fresh unclaimed executing run (waiting in the queue) is left alone', async () => {
+    const id = await insertExecutingRun({ stale: false, claimed: false });
+    await sweepNeverClaimed(gw, SWEEP_CFG);
+    expect(await getRunState(id)).toBe('executing');
+  });
+
+  test('stale claimed executing run → outcome_unknown, never NOT_EXECUTED', async () => {
+    const id = await insertExecutingRun({ stale: true, claimed: true });
+    await sweepNeverClaimed(gw, SWEEP_CFG);
+    expect(await getRunState(id)).toBe('executing');
+    await sweepStaleExecuting(gw, SWEEP_CFG);
+    expect(await getRunState(id)).toBe('outcome_unknown');
+  });
+
+  test('race: a worker holding the row lock and then claiming it → sweeper never fails it', async () => {
+    const id = await insertExecutingRun({ stale: true, claimed: false });
+
+    // Simulate the executor's claim transaction: lock the row, set execution_claimed_at.
+    const worker = await admin.connect();
+    try {
+      await worker.query('BEGIN');
+      await worker.query(`SELECT id FROM action_runs WHERE id = $1 FOR UPDATE`, [id]);
+
+      // SKIP LOCKED: the sweeper passes over the locked row instead of waiting or failing it.
+      await sweepNeverClaimed(gwLockTimeout, SWEEP_CFG);
+      expect(await getRunState(id)).toBe('executing');
+
+      await worker.query(
+        `UPDATE action_runs SET execution_claimed_at = clock_timestamp(), updated_at = clock_timestamp()
+          WHERE id = $1`, [id],
+      );
+      await worker.query('COMMIT');
+    } finally {
+      worker.release();
+    }
+
+    await sweepNeverClaimed(gw, SWEEP_CFG);
+    await sweepStaleExecuting(gw, SWEEP_CFG);
+    expect(await getRunState(id)).toBe('executing');
+    expect(await countAuditEvents(id, 'failed')).toBe(0);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -446,10 +522,11 @@ async function insertExecutingWithPayload(): Promise<string> {
   const { rows } = await admin.query<{ id: string }>(
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, updated_at, payload_encrypted)
+        payload_hash, current_state, risk_tier, updated_at, execution_claimed_at, payload_encrypted)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text,
              'github.create_pull_request', 'write', 'swp-pay-actor',
              repeat('a',64), 'executing', 2,
+             clock_timestamp() - make_interval(secs => $1),
              clock_timestamp() - make_interval(secs => $1),
              decode('deadbeef', 'hex'))
      RETURNING id`,

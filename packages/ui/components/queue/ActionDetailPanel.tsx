@@ -5,6 +5,7 @@ import { SchemaFieldRenderer } from '@/components/detail/SchemaFieldRenderer';
 import { DestructiveConfirm } from '@/components/detail/DestructiveConfirm';
 import { RawPayloadToggle } from '@/components/detail/RawPayloadToggle';
 import { Spinner } from '@/components/ui/Spinner';
+import { LoadError } from '@/components/ui/LoadError';
 
 interface Run {
   id: string;
@@ -73,8 +74,12 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
   const [voteState, setVoteState] = useState<{ votesSoFar: number; quorumThreshold: number } | null>(null);
   const [rejectionNote, setRejectionNote] = useState('');
 
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
   useEffect(() => {
     setLoading(true);
+    setLoadError(null);
     Promise.all([
       fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/detail`).then(async r => {
         if (!r.ok) throw new Error(`Detail fetch failed: ${r.status}`);
@@ -88,9 +93,9 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
       setDetail(d);
       setCatalog(c);
     }).catch((err: unknown) => {
-      setActionError(err instanceof Error ? err.message : 'Failed to load detail.');
+      setLoadError(err instanceof Error ? err.message : 'Failed to load detail.');
     }).finally(() => setLoading(false));
-  }, [run.correlation_id]);
+  }, [run.correlation_id, reloadKey]);
 
   const schema = catalog?.tools.find(t => t.name === run.tool_name)?.schema ?? {};
 
@@ -203,6 +208,14 @@ export function ActionDetailPanel({ run, isOpen, onClose }: Props) {
             <div className="rounded-md p-4 text-sm font-medium bg-brand-50 dark:bg-brand-800/20 text-brand-700 dark:text-brand-300 border border-brand-500/20 dark:border-brand-300/20">
               Your vote recorded ({voteState.votesSoFar}/{voteState.quorumThreshold}) — waiting on {voteState.quorumThreshold - voteState.votesSoFar} more approver{voteState.quorumThreshold - voteState.votesSoFar === 1 ? '' : 's'}.
             </div>
+          )}
+
+          {!loading && !done && loadError && (
+            <LoadError
+              title="Could not load this action."
+              error={new Error(loadError)}
+              onRetry={() => setReloadKey(k => k + 1)}
+            />
           )}
 
           {!loading && !done && actionError && (

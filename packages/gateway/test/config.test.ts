@@ -314,3 +314,33 @@ describe('resolveSecret — _FILE support', () => {
     delete process.env['AGENT_TOKEN_FILE'];
   });
 });
+
+describe('RESULT_RETENTION_HOURS and PUBLIC_UI_URL', () => {
+  it('defaults: 24h retention, no public UI URL', () => {
+    setEnv({});
+    const c = loadConfig();
+    expect(c.resultRetentionHours).toBe(24);
+    expect(c.publicUiUrl).toBeUndefined();
+  });
+
+  it('rejects RESULT_RETENTION_HOURS below 1 or non-integer', () => {
+    setEnv({ RESULT_RETENTION_HOURS: '0' });
+    expect(() => loadConfig()).toThrow(/RESULT_RETENTION_HOURS/);
+    setEnv({ RESULT_RETENTION_HOURS: '1.5' });
+    expect(() => loadConfig()).toThrow(/RESULT_RETENTION_HOURS/);
+  });
+
+  it('normalizes PUBLIC_UI_URL to origin + path without trailing slash, dropping credentials and query', () => {
+    setEnv({ PUBLIC_UI_URL: 'https://user:pw@pactra.example.com/ui/?x=1#h' });
+    expect(loadConfig().publicUiUrl).toBe('https://pactra.example.com/ui');
+    setEnv({ PUBLIC_UI_URL: 'http://localhost:3001/' });
+    expect(loadConfig().publicUiUrl).toBe('http://localhost:3001');
+  });
+
+  it('rejects non-http(s) or relative PUBLIC_UI_URL', () => {
+    setEnv({ PUBLIC_UI_URL: 'javascript:alert(1)' });
+    expect(() => loadConfig()).toThrow(/PUBLIC_UI_URL/);
+    setEnv({ PUBLIC_UI_URL: '/relative' });
+    expect(() => loadConfig()).toThrow(/PUBLIC_UI_URL/);
+  });
+});

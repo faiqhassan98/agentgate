@@ -180,7 +180,7 @@ npm run export-head -- --out /path/to/head.json
 ```
 
 Both CLIs use `DATABASE_URL_VERIFIER` (the `agentgate_verifier` read-only role, created by migration 016).
-That role has SELECT-only grants; it cannot see `payload_encrypted` or `payload_key_id`.
+That role has SELECT-only grants; it cannot see `payload_encrypted`, `payload_key_id`, or the stored tool output (`result_encrypted`, `result_key_id`).
 Full gateway access (`DATABASE_URL`) is not required for either operation.
 
 **Exit codes (verify-chain)**: 0 = chain valid, 1 = verification failed (JSON on stdout), 2 = config/connect error, 3 = could not complete after connecting.
@@ -210,6 +210,29 @@ any other agent token gets `404 NOT_FOUND` (same as an unknown id), and a non-ag
 | `reason_code` | The run's latest state transition carries a reason code (e.g. `BLOCKED_*`, `REJECTED_BY_APPROVER`, `PAYLOAD_HASH_MISMATCH`). |
 | `rejection_note` | The run was rejected and the approver left a note. |
 | `receipt` | A signed receipt exists (`{ receipt, signature }`, see below). Requires receipt signing to be enabled; written just after approve/reject, so it can briefly lag the state. |
+| `output` | `state` is `executed` and the tool output is still stored. The connector's response, unredacted. |
+| `output_unavailable` | `state` is `executed` but there is no `output`: `expired` (past the retention window), `too_large` (over 256 KB canonical JSON, never stored), or `not_stored` (any other reason, e.g. the output could not be encrypted, or the run predates output storage). |
+| `failure` | The connector call failed: `{ status_code?, message }`. `status_code` is GitHub's HTTP status (absent for timeouts and network errors); `message` is GitHub's error message with control characters removed, cut to 300 characters. |
+
+The response is sent with `Cache-Control: no-store`.
+
+**Stored output.** On success the executor encrypts the tool output (AES-256-GCM, active `PAYLOAD_KEYS` key, bound to the run, agent and tool) and keeps it for `RESULT_RETENTION_HOURS` (default 24). Once that time passes the endpoint stops returning it at once, and the sweeper then deletes the ciphertext. Storing the output never decides the run's outcome: if it can't be stored, the run is still `executed` and the agent sees `not_stored`. The audit log and evidence exports keep only the redacted copy in `execution_result`, as before. The `failure` status code is also recorded in the audit event (`metadata.status_code`); the message is not.
+
+### Execution outcomes
+
+| Connector result | `read` tool | `write` / `destructive` tool |
+|---|---|---|
+| Success | `executed` | `executed` |
+| 4xx | `failed`, `EXECUTION_FAILED` | `failed`, `EXECUTION_FAILED` |
+| 5xx, timeout, network error | `failed`, `EXECUTION_FAILED` | `outcome_unknown`, `EXECUTION_OUTCOME_UNKNOWN` |
+
+A side-effecting call that timed out or got a 5xx may still have taken effect, so it is never reported as a clean failure: check the target before retrying. 5xx, timeouts and network errors count toward the tool's circuit breaker; 4xx does not.
+
+A run left in `executing` that the executor never claimed (no call was made) is marked `failed` with `NOT_EXECUTED` once it is older than `EXECUTING_STALE_SECONDS`. A claimed run that stays in `executing` that long becomes `outcome_unknown`.
+
+### Tool catalog for agents
+
+`GET /catalog` with an agent token returns `{ "tools": [{ "name", "action_class", "schema" }] }`, enough to build valid payloads. The approver response (adds `catalog_version` and `risk_tier`) is unchanged.
 
 ### Rejection note
 
@@ -220,6 +243,23 @@ any other agent token gets `404 NOT_FOUND` (same as an unknown id), and a non-ag
 - `400 INVALID_FIELD` (`field: "rejection_note"`) if it is not a string, is too long, or contains a NUL byte or invalid Unicode. The run is not rejected.
 - Stored permanently in the `rejected` audit event's metadata. It is visible in `GET /audit` and in evidence exports, and is not part of the signed receipt. Don't put personal data in it.
 - Slack rejections carry no note.
+
+## Policy limits
+
+All counts are per actor and use database time.
+
+| Limit | Value | Applies to | Effect |
+|---|---|---|---|
+| Pre-check flood guard (`PRE_CHECK_CAP`) | > 1000 runs / 10 min | all classes | `429 RATE_LIMITED`, nothing written |
+| Grind cap (`GRIND_CAP`) | > 50 runs / 10 min | write, destructive (reads are not counted) | block `BLOCKED_IDEMPOTENCY_GRIND` |
+| Escalation cap (`ESCALATION_CAP`) | ≥ 10 escalations / 5 min | all classes | block `BLOCKED_ESCALATION_CAP` |
+| Read rate cap (`READ_RATE_CAP`) | > 200 / min / tool | read | escalate `ESCALATED_RATE_CAP` |
+
+There is no separate write or destructive rate cap: those classes always escalate to a human, so the escalation cap is what bounds them.
+
+## Slack approvals
+
+Write actions get Approve and Reject buttons. Destructive actions get no Approve button: the card links to the UI (`PUBLIC_UI_URL`) where the typed confirmation is required, or, if `PUBLIC_UI_URL` is unset, says they can only be approved in the UI. The Slack endpoint also refuses an approve for a destructive run, whatever the message contains. Rejecting from Slack still works.
 
 ## Verifiable approval receipts
 
@@ -380,7 +420,7 @@ a load balancer) in any environment beyond localhost.
 ### Stateless replicas, per-process throttles
 
 Pactra is stateless: multiple replicas can run in parallel, all sharing one
-Postgres instance. DB-level caps (rate cap, escalation cap, grind cap) are
+Postgres instance. DB-level caps (read rate cap, escalation cap, grind cap, pre-check) are
 enforced globally by that shared database. The in-process token bucket and
 in-flight counter (`createActorThrottle`) are **per-process** — an actor spread
 across two replicas gets two independent buckets. For strict per-actor burst

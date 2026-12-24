@@ -7,7 +7,7 @@ import { loadConfig, GatewayConfig } from '../src/config';
 import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import { ReasonCode } from '../src/errors/codes';
-import { RATE_CAPS } from '../src/policy/limits';
+import { READ_RATE_CAP } from '../src/policy/limits';
 import type { PolicyFn } from '../src/routes/actions';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -183,38 +183,59 @@ describe('resourceAllowlistRule (integration)', () => {
 // Rate cap (rule 6)
 // ---------------------------------------------------------------------------
 describe('rateCapRule (integration)', () => {
-  it('over write cap (50/min) → escalate ESCALATED_RATE_CAP', async () => {
-    catalog.register('rate_write_tool', {
-      actionClass: 'write', riskTier: 2,
-      schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false, maxProperties: 1 },
-    });
-    // Seed at the DB's current minute bucket so it matches what rateCap rule inserts.
-    const { rows: wsRows } = await pool.query<{ window_start: Date }>(
+  async function currentWindow(): Promise<Date> {
+    const { rows } = await pool.query<{ window_start: Date }>(
       `SELECT DATE_TRUNC('minute', clock_timestamp()) AS window_start`,
     );
-    const windowStart = wsRows[0]!.window_start;
-    // Seed the rate_cap row at the cap limit
+    return rows[0]!.window_start;
+  }
+
+  it(`over read cap (${READ_RATE_CAP}/min) → escalate ESCALATED_RATE_CAP`, async () => {
+    catalog.register('rate_read_tool', {
+      actionClass: 'read', riskTier: 1,
+      schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false, maxProperties: 1 },
+    });
     await pool.query(
       `INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
-       VALUES ($1, 'rate_write_tool', $2, ${RATE_CAPS.write})
-       ON CONFLICT (actor_id, tool_name, window_start) DO UPDATE SET action_count = ${RATE_CAPS.write}`,
-      [AGENT_ID, windowStart],
+       VALUES ($1, 'rate_read_tool', $2, $3)
+       ON CONFLICT (actor_id, tool_name, window_start) DO UPDATE SET action_count = $3`,
+      [AGENT_ID, await currentWindow(), READ_RATE_CAP],
     );
 
     const app = createApp(config, pool, catalog);
     const res = await request(app).post('/actions').set(agentHeaders())
-      .send({ idempotency_key: uniqueKey(), tool_name: 'rate_write_tool', payload: { n: 1 } });
-    // Rate cap escalates → escalated or pending_approval (since write also escalates)
-    // The important thing is ESCALATED_RATE_CAP appears in audit
+      .send({ idempotency_key: uniqueKey(), tool_name: 'rate_read_tool', payload: { n: 1 } });
+    // A read is normally auto-allowed; over the cap it escalates to approval.
+    expect(res.status).toBe(202);
     const { rows } = await pool.query(
-      `SELECT metadata FROM audit_events WHERE event_type = 'escalated' ORDER BY seq_no DESC LIMIT 1`,
+      `SELECT ae.metadata FROM audit_events ae JOIN action_runs ar ON ar.id = ae.action_run_id
+       WHERE ar.correlation_id = $1 AND ae.event_type = 'escalated'`,
+      [res.body.correlation_id],
     );
-    if (rows[0]) {
-      const verdicts = rows[0].metadata?.policy as Array<{ rule: string; reason: string }> | undefined;
-      const rateCap = verdicts?.find(v => v.rule === 'rateCap');
-      expect(rateCap?.reason).toBe(ReasonCode.ESCALATED_RATE_CAP);
-    }
-    expect([202, 200]).toContain(res.status);
+    const verdicts = rows[0]!.metadata.policy as Array<{ rule: string; reason?: string }>;
+    expect(verdicts.find(v => v.rule === 'rateCap')?.reason).toBe(ReasonCode.ESCALATED_RATE_CAP);
+  });
+
+  it('write tools have no rate cap: no escalate from rateCap and no rate_cap row', async () => {
+    catalog.register('rate_write_tool', {
+      actionClass: 'write', riskTier: 2,
+      schema: { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false, maxProperties: 1 },
+    });
+    const app = createApp(config, pool, catalog);
+    const res = await request(app).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'rate_write_tool', payload: { n: 1 } });
+    expect(res.status).toBe(202);
+    const { rows } = await pool.query(
+      `SELECT ae.metadata FROM audit_events ae JOIN action_runs ar ON ar.id = ae.action_run_id
+       WHERE ar.correlation_id = $1 AND ae.event_type = 'escalated'`,
+      [res.body.correlation_id],
+    );
+    const verdicts = rows[0]!.metadata.policy as Array<{ rule: string; outcome: string }>;
+    expect(verdicts.find(v => v.rule === 'rateCap')?.outcome).toBe('allow');
+    const { rows: rc } = await pool.query(
+      `SELECT 1 FROM rate_cap WHERE actor_id = $1 AND tool_name = 'rate_write_tool'`, [AGENT_ID],
+    );
+    expect(rc).toHaveLength(0);
   });
 });
 

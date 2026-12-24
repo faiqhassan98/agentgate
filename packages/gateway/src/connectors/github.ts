@@ -8,6 +8,7 @@
  *   classic PAT minimum:  repo
  */
 import type { ConnectorResult, GitHubConnector } from './types';
+import { sanitizeFailureMessage } from './sanitize';
 
 const GITHUB_API = 'https://api.github.com';
 
@@ -42,11 +43,17 @@ async function ghFetch(
     const data: unknown = await res.json().catch(() => null);
     if (res.ok) return { ok: true, data };
     const transient = res.status >= 500;
-    return { ok: false, transient, statusCode: res.status, message: `GitHub API ${res.status}: ${res.statusText}` };
+    const ghMessage = (data as { message?: unknown } | null)?.message;
+    const raw = typeof ghMessage === 'string' && ghMessage.length > 0 ? ghMessage : res.statusText;
+    return {
+      ok: false, transient, statusCode: res.status,
+      message: sanitizeFailureMessage(raw) || `HTTP ${res.status}`,
+    };
   } catch (err) {
     clearTimeout(timer);
-    const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, transient: true, message: msg };
+    // Fixed text: raw network errors can carry internal hostnames or addresses.
+    const timedOut = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    return { ok: false, transient: true, message: timedOut ? 'GitHub request timed out' : 'GitHub request failed' };
   }
 }
 

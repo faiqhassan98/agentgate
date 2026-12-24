@@ -51,26 +51,30 @@ function uniqueKey() { return `key-${Date.now()}-${Math.random().toString(36).sl
 const SEED_TOOL        = 'test_write';
 const SEED_PAYLOAD_OBJ = { seeded: true } as const;
 
-async function seedPendingRun(actorId = AGENT_ID): Promise<{ id: string; correlationId: string; hash: string }> {
+async function seedPendingRun(
+  actorId = AGENT_ID,
+  tool: { name: string; actionClass: 'write' | 'destructive'; payload: Record<string, unknown> } =
+    { name: SEED_TOOL, actionClass: 'write', payload: SEED_PAYLOAD_OBJ },
+): Promise<{ id: string; correlationId: string; hash: string }> {
   const idemKey  = uniqueKey();
   const catalogVersion = null;
   const ttlAt    = new Date(Date.now() + 5 * 60 * 1000);
-  const aad      = makeAad(actorId, idemKey, SEED_TOOL, catalogVersion);
-  const hash     = bindingHash(SEED_TOOL, catalogVersion, SEED_PAYLOAD_OBJ);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(SEED_PAYLOAD_OBJ), aad);
+  const aad      = makeAad(actorId, idemKey, tool.name, catalogVersion);
+  const hash     = bindingHash(tool.name, catalogVersion, tool.payload);
+  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(tool.payload), aad);
   const { rows } = await pool.query<{ id: string; correlation_id: string }>(
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
         payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
+     VALUES ($1, $2, $3, $10, $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
      RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), SEED_TOOL, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
+    [idemKey, randomUUID(), tool.name, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion, tool.actionClass],
   );
   return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id, hash };
 }
 
 /** Build a valid Slack interactive payload body */
-function makeSlackBody(correlationId: string, actionId: 'approve' | 'reject', slackUserId = SLACK_USER_ID, messageTs = '1234567890.123'): string {
+function makeSlackBody(correlationId: string, actionId: 'approve' | 'reject' | 'open_ui', slackUserId = SLACK_USER_ID, messageTs = '1234567890.123'): string {
   const payload = {
     type: 'block_actions',
     user: { id: slackUserId },
@@ -178,6 +182,57 @@ it('POST /slack/interactive reject → 200, run state = rejected', async () => {
     [correlationId],
   );
   expect(rows[0]?.current_state).toBe('rejected');
+});
+
+// ---------------------------------------------------------------------------
+// Destructive actions cannot be approved from Slack
+// ---------------------------------------------------------------------------
+const DESTRUCTIVE = { name: 'test_destructive', actionClass: 'destructive' as const, payload: { d: 1 } };
+
+async function stateOf(correlationId: string): Promise<string | undefined> {
+  const { rows } = await pool.query<{ current_state: string }>(
+    'SELECT current_state FROM action_runs WHERE correlation_id = $1', [correlationId],
+  );
+  return rows[0]?.current_state;
+}
+
+it('POST /slack/interactive approve on a destructive run → refused, run stays pending_approval, no approval audit', async () => {
+  const { id, correlationId } = await seedPendingRun(AGENT_ID, DESTRUCTIVE);
+  const body = makeSlackBody(correlationId, 'approve');
+  const res = await request(makeApp()).post('/slack/interactive').set(slackHeaders(body)).send(body);
+
+  expect(res.status).toBe(200);
+  expect(res.body.text).toBe('Destructive actions can only be approved in the Pactra UI.');
+  expect(await stateOf(correlationId)).toBe('pending_approval');
+  const { rows } = await pool.query<{ cnt: string }>(
+    `SELECT count(*) AS cnt FROM audit_events WHERE action_run_id = $1 AND event_type = 'approved'`, [id],
+  );
+  expect(Number(rows[0]!.cnt)).toBe(0);
+});
+
+it('POST /slack/interactive reject on a destructive run → still allowed', async () => {
+  const { correlationId } = await seedPendingRun(AGENT_ID, DESTRUCTIVE);
+  const body = makeSlackBody(correlationId, 'reject');
+  const res = await request(makeApp()).post('/slack/interactive').set(slackHeaders(body)).send(body);
+  expect(res.status).toBe(200);
+  expect(await stateOf(correlationId)).toBe('rejected');
+});
+
+it('POST /slack/interactive open_ui (link button) → 200 {} and no state change', async () => {
+  const { correlationId } = await seedPendingRun(AGENT_ID, DESTRUCTIVE);
+  const body = makeSlackBody(correlationId, 'open_ui');
+  const res = await request(makeApp()).post('/slack/interactive').set(slackHeaders(body)).send(body);
+  expect(res.status).toBe(200);
+  expect(res.body).toEqual({});
+  expect(await stateOf(correlationId)).toBe('pending_approval');
+});
+
+it('POST /slack/interactive open_ui with a bad signature → 401 (signature checked first)', async () => {
+  const body = makeSlackBody(randomUUID(), 'open_ui');
+  const res = await request(makeApp()).post('/slack/interactive')
+    .set(slackHeaders(body, Math.floor(Date.now() / 1000), 'wrong-secret-wrong-secret-wrong!!'))
+    .send(body);
+  expect(res.status).toBe(401);
 });
 
 // ---------------------------------------------------------------------------

@@ -82,18 +82,25 @@ Do NOT return on the first escalate — a write with a bad schema must be blocke
 Order matters only for which reason is reported first and for short-circuiting cheap blocks.
 
 1. `circuitBreakerRule` — tool tripped → block `BLOCKED_CIRCUIT_OPEN`
-2. `actionClassRule` — destructive → block `BLOCKED_DESTRUCTIVE` (unless allowlisted); write → escalate
+2. `actionClassRule` — destructive → escalate `ESCALATED_DESTRUCTIVE_ACTION`; write → escalate
+   `ESCALATED_WRITE_ACTION`; read → allow. A destructive action against a target that is not
+   allowlisted is still blocked by rule 4, so only allowlisted destructive actions reach a human.
 3. `parameterSchemaRule` — invalid → block `BLOCKED_SCHEMA_INVALID`
 4. `resourceAllowlistRule` — target not allowed → block `BLOCKED_RESOURCE_NOT_ALLOWED`
 5. `escalationCapRule` — ≥10 escalations / actor / 5 min → block `BLOCKED_ESCALATION_CAP`;
-   >50 new idempotency keys / actor / 10 min → block `BLOCKED_IDEMPOTENCY_GRIND`
-6. `rateCapRule` — over cap → escalate `ESCALATED_RATE_CAP`
-   (read 100/min, write 20/min, destructive 5/min)
+   >50 new write/destructive runs / actor / 10 min → block `BLOCKED_IDEMPOTENCY_GRIND`
+   (reads are not counted and never grind-blocked)
+6. `rateCapRule` — reads only: >200 / actor / tool / min → escalate `ESCALATED_RATE_CAP`.
+   No write or destructive rate cap: those always escalate, so the escalation cap bounds them.
    Atomic: `INSERT ... ON CONFLICT DO UPDATE SET action_count = rate_cap.action_count + 1 RETURNING action_count`
 7. `piiFieldCheckRule` — PII to out-of-scope tool → escalate `ESCALATED_PII_OUT_OF_SCOPE`.
    Key match is normalised + substring (`userEmail`, `e_mail`). Free-text fields (`description`, PR body)
    are pattern-scanned, not flagged by key name. Heuristic only — documented as such.
 8. `advisorySignalRule` — confidence < threshold → escalate `ESCALATED_ADVISORY_SIGNAL`. Never allows.
+
+Before any rule runs, a pre-INSERT flood guard rejects the proposal with `429 RATE_LIMITED`
+and writes nothing (no run row, no audit event) when the actor has >1000 runs of any class in
+the last 10 min. It is a cheap backstop; the in-transaction caps above stay authoritative.
 
 All rule verdicts are stored in `audit_events.metadata.policy` on the event that leaves `proposed`
 (`executing`, `escalated` or `blocked`). Weekend 2: also add a `proposed` audit event when the run

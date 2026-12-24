@@ -1,4 +1,5 @@
 import { logger } from '@gateway/logger';
+import type { ActionClass } from '@gateway/tools/registry';
 
 export interface SlackNotifyConfig {
   botToken: string;
@@ -9,6 +10,7 @@ export interface PendingRunNotifyInfo {
   correlationId: string;
   toolName: string;
   actorId: string;
+  actionClass: ActionClass;
   ttlExpiresAt: Date;
 }
 
@@ -20,38 +22,10 @@ export interface PendingRunNotifyInfo {
 export async function postPendingRun(
   cfg: SlackNotifyConfig,
   run: PendingRunNotifyInfo,
+  publicUiUrl?: string,
 ): Promise<string | null> {
-  const expireSecs = Math.floor(run.ttlExpiresAt.getTime() / 1000);
   const text = `Approval required: \`${run.toolName}\` by actor \`${run.actorId}\``;
-  const blocks = [
-    {
-      type: 'section',
-      text: {
-        type: 'mrkdwn',
-        text: `*Approval required*\nTool: \`${run.toolName}\`\nActor: \`${run.actorId}\`\nExpires: <!date^${expireSecs}^{date_short_pretty} {time}|${run.ttlExpiresAt.toISOString()}>`,
-      },
-    },
-    {
-      type: 'actions',
-      block_id: `agentgate:${run.correlationId}`,
-      elements: [
-        {
-          type: 'button',
-          text: { type: 'plain_text', text: 'Approve' },
-          style: 'primary',
-          action_id: 'approve',
-          value: run.correlationId,
-        },
-        {
-          type: 'button',
-          text: { type: 'plain_text', text: 'Reject' },
-          style: 'danger',
-          action_id: 'reject',
-          value: run.correlationId,
-        },
-      ],
-    },
-  ];
+  const blocks = buildPendingRunBlocks(run, publicUiUrl);
 
   try {
     const res = await fetch('https://slack.com/api/chat.postMessage', {
@@ -72,6 +46,63 @@ export async function postPendingRun(
     logger.warn({ err: (err as Error).message, correlationId: run.correlationId }, 'slack: postPendingRun: fetch failed');
     return null;
   }
+}
+
+/**
+ * Destructive runs get no Approve/Reject buttons: they can only be decided in the UI,
+ * and the Slack endpoint refuses to approve them as well.
+ */
+export function buildPendingRunBlocks(run: PendingRunNotifyInfo, publicUiUrl?: string): unknown[] {
+  const expireSecs = Math.floor(run.ttlExpiresAt.getTime() / 1000);
+  const destructive = run.actionClass === 'destructive';
+  const header = destructive ? '*Approval required (destructive action)*' : '*Approval required*';
+  const section = {
+    type: 'section',
+    text: {
+      type: 'mrkdwn',
+      text: `${header}\nTool: \`${run.toolName}\`\nActor: \`${run.actorId}\`\nExpires: <!date^${expireSecs}^{date_short_pretty} {time}|${run.ttlExpiresAt.toISOString()}>`,
+    },
+  };
+
+  if (destructive) {
+    if (publicUiUrl) {
+      return [section, {
+        type: 'actions',
+        block_id: `agentgate:${run.correlationId}`,
+        elements: [{
+          type: 'button',
+          text: { type: 'plain_text', text: 'Review in Pactra' },
+          action_id: 'open_ui',
+          url: `${publicUiUrl}/`,
+        }],
+      }];
+    }
+    return [section, {
+      type: 'context',
+      elements: [{ type: 'mrkdwn', text: 'Destructive actions can only be approved in the Pactra UI.' }],
+    }];
+  }
+
+  return [section, {
+    type: 'actions',
+    block_id: `agentgate:${run.correlationId}`,
+    elements: [
+      {
+        type: 'button',
+        text: { type: 'plain_text', text: 'Approve' },
+        style: 'primary',
+        action_id: 'approve',
+        value: run.correlationId,
+      },
+      {
+        type: 'button',
+        text: { type: 'plain_text', text: 'Reject' },
+        style: 'danger',
+        action_id: 'reject',
+        value: run.correlationId,
+      },
+    ],
+  }];
 }
 
 /**

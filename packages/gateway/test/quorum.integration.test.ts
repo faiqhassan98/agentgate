@@ -435,6 +435,7 @@ it('Test 8: start_execution re-validates quorum — run with 0 votes in approved
     redactionHmacKey: config.redactionHmacKey,
     retentionDays: config.retentionDays,
     circuitBreakerResetSecs: config.circuitBreakerResetSecs,
+    resultRetentionHours:    config.resultRetentionHours,
   };
 
   // Find all OTHER approved runs so we can skip them and force the worker to claim only our run.

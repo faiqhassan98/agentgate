@@ -62,9 +62,27 @@ describe('GET /catalog — auth', () => {
     expect(res.status).toBe(401);
   });
 
-  it('returns 403 for agent token', async () => {
+  it('returns 200 for agent token with only name, action_class and schema per tool', async () => {
     const res = await request(makeApp()).get('/catalog').set(agentHeaders());
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(Object.keys(res.body)).toEqual(['tools']);
+
+    const tools = res.body.tools as Array<Record<string, unknown>>;
+    expect(tools.map(t => t['name'])).toEqual(expect.arrayContaining(['test_read', 'test_write', 'test_destructive']));
+    for (const tool of tools) {
+      expect(Object.keys(tool).sort()).toEqual(['action_class', 'name', 'schema']);
+      expect(['read', 'write', 'destructive']).toContain(tool['action_class']);
+      expect(typeof tool['schema']).toBe('object');
+    }
+  });
+
+  it('approver response is unchanged: catalog_version plus name, action_class, risk_tier, schema', async () => {
+    const res = await request(makeApp()).get('/catalog').set(approverHeaders());
+    expect(Object.keys(res.body).sort()).toEqual(['catalog_version', 'tools']);
+    for (const tool of res.body.tools as Array<Record<string, unknown>>) {
+      expect(Object.keys(tool).sort()).toEqual(['action_class', 'name', 'risk_tier', 'schema']);
+    }
   });
 
   it('returns 200 for approver token', async () => {

@@ -20,6 +20,7 @@ const arbEvent: fc.Arbitrary<Event> = fc.oneof(
   fc.constant<Event>({ type: 'execution_failed', error: 'boom' }),
   fc.constant<Event>({ type: 'catalog_mismatch' }),
   fc.constant<Event>({ type: 'mark_stale' }),
+  fc.constant<Event>({ type: 'execution_outcome_unknown' }),
 );
 
 describe('state machine invariants (property-based)', () => {
@@ -55,6 +56,9 @@ describe('state machine invariants (property-based)', () => {
             && ev.type === 'start_execution' && ev.payloadHash === before.payloadHash;
           expect(viaAuto || viaHuman).toBe(true);
         }
+        // 2b. outcome_unknown is only ever entered from executing.
+        if (run.state === 'outcome_unknown' && before.state !== 'outcome_unknown')
+          expect(before.state).toBe('executing');
         // 3. Nobody approves their own action.
         if (run.approvedBy !== null) expect(run.approvedBy).not.toBe(run.actorId);
         // 4. Approval only happens before TTL.

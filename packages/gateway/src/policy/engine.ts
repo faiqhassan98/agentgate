@@ -67,7 +67,7 @@ export function createPolicyEngine(config: GatewayConfig, catalog: ToolCatalog):
     verdicts.push(resourceAllowlistRule(toolName, payload, catalog));
 
     // Rule 5: escalation cap + grind cap (returns two verdicts)
-    verdicts.push(...await escalationCapRule(client, actorId, clockOverride));
+    verdicts.push(...await escalationCapRule(client, actorId, actionClass, clockOverride));
 
     // rateCapRule increments the counter even when another rule has already returned a block.
     // This is intentional (all rules run per spec §6). A blocked call still consumes quota,

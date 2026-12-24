@@ -27,7 +27,8 @@ export type Event =
   | { type: 'execution_succeeded' }
   | { type: 'execution_failed'; error: string }
   | { type: 'catalog_mismatch' }
-  | { type: 'mark_stale' };
+  | { type: 'mark_stale' }
+  | { type: 'execution_outcome_unknown' };
 
 /**
  * Repository-layer input variant: approve and expire omit `now` because the
@@ -46,7 +47,8 @@ export type RepositoryEvent =
   | { type: 'execution_succeeded' }
   | { type: 'execution_failed'; error: string }
   | { type: 'catalog_mismatch' }
-  | { type: 'mark_stale' };
+  | { type: 'mark_stale' }
+  | { type: 'execution_outcome_unknown' };
 
 /** The facts about a run that transitions are allowed to depend on. */
 export interface RunSnapshot {
@@ -122,6 +124,8 @@ export function transition(run: RunSnapshot, ev: Event): TransitionResult {
       if (ev.type === 'execution_succeeded') return to('executed', 'executed');
       if (ev.type === 'execution_failed') return to('failed', 'failed', {}, ReasonCode.EXECUTION_FAILED);
       if (ev.type === 'mark_stale') return to('outcome_unknown', 'outcome_unknown');
+      // Connector could not tell whether a side-effecting call took effect (timeout / network / 5xx).
+      if (ev.type === 'execution_outcome_unknown') return to('outcome_unknown', 'outcome_unknown', {}, ReasonCode.EXECUTION_OUTCOME_UNKNOWN);
       break;
   }
   return fail(ReasonCode.INVALID_TRANSITION);

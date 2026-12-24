@@ -25,6 +25,7 @@ const baseConfig = {
   redactionHmacKey: REDACT_KEY,
   retentionDays: 30,
   circuitBreakerResetSecs: 300,
+  resultRetentionHours: 24,
 };
 
 // ---- Catalog ---------------------------------------------------------------

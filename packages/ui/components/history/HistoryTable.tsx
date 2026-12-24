@@ -3,6 +3,8 @@
 import useSWR from 'swr';
 import { useState } from 'react';
 import { HistoryDetailPanel } from './HistoryDetailPanel';
+import { LoadError } from '@/components/ui/LoadError';
+import { fetchJson } from '@/lib/fetchJson';
 
 const TERMINAL_STATES = [
   'approved', 'rejected', 'blocked', 'expired', 'failed', 'executed', 'outcome_unknown',
@@ -28,7 +30,7 @@ interface RunsResponse {
   next_cursor: string | null;
 }
 
-const fetcher = (url: string) => fetch(url).then(r => r.json() as Promise<RunsResponse>);
+const fetcher = (url: string) => fetchJson<RunsResponse>(url);
 
 // Outcome badge — reuses verified design-system color tokens from risk-tier badges.
 const OUTCOME_BADGE: Record<string, string> = {
@@ -110,7 +112,7 @@ export function HistoryTable() {
     ? `/api/runs?state=${TERMINAL_STATES}&sort=updated_at_desc&limit=25&cursor=${encodeURIComponent(lastCursor)}`
     : `/api/runs?state=${TERMINAL_STATES}&sort=updated_at_desc&limit=25`;
 
-  const { data, isLoading } = useSWR<RunsResponse>(url, fetcher, {
+  const { data, error, isLoading, mutate } = useSWR<RunsResponse>(url, fetcher, {
     revalidateOnFocus: false,
   });
 
@@ -129,6 +131,15 @@ export function HistoryTable() {
 
   return (
     <div>
+      {error !== undefined && runs.length > 0 && (
+        <LoadError
+          compact
+          title="Could not refresh history. Showing the last loaded results."
+          error={error}
+          onRetry={() => { void mutate(); }}
+        />
+      )}
+
       <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 shadow-card dark:shadow-none overflow-hidden">
         <table className="w-full text-sm">
           <thead className="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
@@ -142,7 +153,17 @@ export function HistoryTable() {
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-            {isLoading && runs.length === 0 ? (
+            {error !== undefined && runs.length === 0 ? (
+              <tr>
+                <td colSpan={6}>
+                  <LoadError
+                    title="Could not load history."
+                    error={error}
+                    onRetry={() => { void mutate(); }}
+                  />
+                </td>
+              </tr>
+            ) : isLoading && runs.length === 0 ? (
               <SkeletonRows />
             ) : runs.length === 0 ? (
               <tr>

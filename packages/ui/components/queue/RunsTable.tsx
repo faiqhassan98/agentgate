@@ -4,6 +4,8 @@ import useSWR from 'swr';
 import { useState, useRef } from 'react';
 import { RunRow } from './RunRow';
 import { ActionDetailPanel } from './ActionDetailPanel';
+import { LoadError } from '@/components/ui/LoadError';
+import { assertOk, fetchJson } from '@/lib/fetchJson';
 
 interface CatalogTool {
   name: string;
@@ -14,15 +16,17 @@ interface CatalogResponse {
   tools: CatalogTool[];
 }
 
-function useBlockedTools(): string[] {
-  const { data } = useSWR<CatalogResponse>('/api/catalog', (url: string) =>
-    fetch(url).then(r => r.json() as Promise<CatalogResponse>),
+function useBlockedTools(): { blockedTools: string[]; catalogError: unknown; retryCatalog: () => void } {
+  const { data, error, mutate } = useSWR<CatalogResponse>('/api/catalog', (url: string) =>
+    fetchJson<CatalogResponse>(url),
     { revalidateOnFocus: false },
   );
-  if (!data) return [];
-  return data.tools
-    .filter(t => 'resourceAllowlist' in t && (t.resourceAllowlist ?? []).length === 0)
-    .map(t => t.name);
+  const blockedTools = data
+    ? data.tools
+      .filter(t => 'resourceAllowlist' in t && (t.resourceAllowlist ?? []).length === 0)
+      .map(t => t.name)
+    : [];
+  return { blockedTools, catalogError: error, retryCatalog: () => { void mutate(); } };
 }
 
 interface Run {
@@ -48,7 +52,7 @@ type FetchResult = { data: RunsResponse; fetchStart: number; clientReceiveTime: 
 function buildFetcher(serverDateRef: React.MutableRefObject<string | null>) {
   return async (url: string): Promise<FetchResult> => {
     const fetchStart = Date.now();
-    const res = await fetch(url);
+    const res = await assertOk(await fetch(url));
     const clientReceiveTime = Date.now();
     serverDateRef.current = res.headers.get('date');
     const data = await res.json() as RunsResponse;
@@ -92,7 +96,7 @@ function EmptyState() {
 }
 
 export function RunsTable() {
-  const blockedTools = useBlockedTools();
+  const { blockedTools, catalogError, retryCatalog } = useBlockedTools();
   const [selectedRun, setSelectedRun] = useState<Run | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [cursors, setCursors] = useState<string[]>([]);
@@ -106,7 +110,7 @@ export function RunsTable() {
     ? `/api/runs?state=pending_approval&limit=25&cursor=${encodeURIComponent(lastCursor)}`
     : '/api/runs?state=pending_approval&limit=25';
 
-  const { data: swrData, isLoading } = useSWR<FetchResult>(
+  const { data: swrData, error: runsError, isLoading, mutate: retryRuns } = useSWR<FetchResult>(
     url,
     fetcher,
     {
@@ -133,6 +137,24 @@ export function RunsTable() {
 
   return (
     <div>
+      {catalogError !== undefined && (
+        <LoadError
+          compact
+          title="Could not load the tool catalog."
+          error={catalogError}
+          onRetry={retryCatalog}
+        />
+      )}
+
+      {runsError !== undefined && runs.length > 0 && (
+        <LoadError
+          compact
+          title="Could not refresh the queue. Showing the last loaded results."
+          error={runsError}
+          onRetry={() => { void retryRuns(); }}
+        />
+      )}
+
       {blockedTools.length > 0 && (
         <div className="mb-4 rounded-md border-l-4 border-warning dark:border-warning-dark bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-sm text-warning dark:text-warning-dark">
           The following tools have no allowlisted resources and will block every write/destructive
@@ -155,7 +177,17 @@ export function RunsTable() {
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-            {isLoading && runs.length === 0 ? (
+            {runsError !== undefined && runs.length === 0 ? (
+              <tr>
+                <td colSpan={6}>
+                  <LoadError
+                    title="Could not load the approval queue."
+                    error={runsError}
+                    onRetry={() => { void retryRuns(); }}
+                  />
+                </td>
+              </tr>
+            ) : isLoading && runs.length === 0 ? (
               <SkeletonRows />
             ) : runs.length === 0 ? (
               <tr>

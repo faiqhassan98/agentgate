@@ -47,6 +47,7 @@ function execConfig() {
     redactionHmacKey:        config.redactionHmacKey,
     retentionDays:           config.retentionDays,
     circuitBreakerResetSecs: config.circuitBreakerResetSecs,
+    resultRetentionHours:    config.resultRetentionHours,
   };
 }
 

@@ -32,7 +32,7 @@ import {
   GRIND_CAP, GRIND_WINDOW_MS,
   PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS,
   MISMATCH_CAP, MISMATCH_WINDOW_MS,
-  RATE_CAPS,
+  READ_RATE_CAP,
 } from '../src/policy/limits';
 import { bindingHash } from '../src/audit/canonical';
 
@@ -99,6 +99,7 @@ const svcConfig: GatewayConfig = {
   executorPollMs: 2000,
   executorBatchSize: 5,
   circuitBreakerResetSecs: 300,
+  resultRetentionHours: 24,
   executorEnabled: false,
   tier3ApprovalQuorum: 1,
 };
@@ -433,7 +434,7 @@ test('escalation cap: event inside window is counted (inside boundary)', async (
   try {
     await c.query('BEGIN');
     await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [actor]);
-    const verdicts = await escalationCapRule(c, actor, null);
+    const verdicts = await escalationCapRule(c, actor, 'write', null);
     await c.query('COMMIT');
     expect(verdicts.find(v => v.rule === 'escalationCap')?.outcome).toBe('block');
   } finally { c.release(); }
@@ -447,7 +448,7 @@ test('escalation cap: event outside window is not counted (outside boundary)', a
   try {
     await c.query('BEGIN');
     await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [actor]);
-    const verdicts = await escalationCapRule(c, actor, null);
+    const verdicts = await escalationCapRule(c, actor, 'write', null);
     await c.query('COMMIT');
     expect(verdicts.find(v => v.rule === 'escalationCap')?.outcome).toBe('allow');
   } finally { c.release(); }
@@ -464,7 +465,7 @@ test('grind cap: runs inside window are counted (inside boundary)', async () => 
   try {
     await c.query('BEGIN');
     await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [actor]);
-    const verdicts = await escalationCapRule(c, actor, null);
+    const verdicts = await escalationCapRule(c, actor, 'write', null);
     await c.query('COMMIT');
     expect(verdicts.find(v => v.rule === 'grindCap')?.outcome).toBe('block');
   } finally { c.release(); }
@@ -478,7 +479,7 @@ test('grind cap: runs outside window are not counted (outside boundary)', async 
   try {
     await c.query('BEGIN');
     await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [actor]);
-    const verdicts = await escalationCapRule(c, actor, null);
+    const verdicts = await escalationCapRule(c, actor, 'write', null);
     await c.query('COMMIT');
     expect(verdicts.find(v => v.rule === 'grindCap')?.outcome).toBe('allow');
   } finally { c.release(); }
@@ -553,20 +554,20 @@ test('mismatch cap: events outside window do not trigger cap (outside boundary)'
 
 test('rate-cap: current-minute count at capacity triggers escalate (inside boundary)', async () => {
   const actor = 'bnd-rc-in';
-  const tool  = 'dbc_write';
+  const tool  = 'dbc_read';
 
   const c = await gw.connect();
   try {
     await c.query('BEGIN');
-    // Seed current-minute bucket at RATE_CAPS['write'] (capacity).
+    // Seed current-minute bucket at READ_RATE_CAP (capacity).
     await c.query(
       `INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
        VALUES ($1, $2, DATE_TRUNC('minute', clock_timestamp()), $3)
        ON CONFLICT (actor_id, tool_name, window_start) DO UPDATE SET action_count = $3`,
-      [actor, tool, RATE_CAPS['write']],
+      [actor, tool, READ_RATE_CAP],
     );
-    // One more call → increments to RATE_CAPS['write'] + 1 → escalate.
-    const verdict = await rateCapRule(c, actor, tool, 'write', null);
+    // One more call → increments to READ_RATE_CAP + 1 → escalate.
+    const verdict = await rateCapRule(c, actor, tool, 'read', null);
     await c.query('COMMIT');
     expect(verdict.outcome).toBe('escalate');
   } finally { c.release(); }
@@ -574,7 +575,7 @@ test('rate-cap: current-minute count at capacity triggers escalate (inside bound
 
 test('rate-cap: previous-minute count does not affect current bucket (outside boundary)', async () => {
   const actor = 'bnd-rc-out';
-  const tool  = 'dbc_write';
+  const tool  = 'dbc_read';
 
   const c = await gw.connect();
   try {
@@ -584,10 +585,10 @@ test('rate-cap: previous-minute count does not affect current bucket (outside bo
       `INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
        VALUES ($1, $2, DATE_TRUNC('minute', clock_timestamp()) - interval '1 minute', $3)
        ON CONFLICT (actor_id, tool_name, window_start) DO UPDATE SET action_count = $3`,
-      [actor, tool, RATE_CAPS['write']],
+      [actor, tool, READ_RATE_CAP],
     );
     // Rule creates a fresh row for the current minute with count=1 → allow.
-    const verdict = await rateCapRule(c, actor, tool, 'write', null);
+    const verdict = await rateCapRule(c, actor, tool, 'read', null);
     await c.query('COMMIT');
     expect(verdict.outcome).toBe('allow');
   } finally { c.release(); }

@@ -4,10 +4,13 @@ import { getIronSession } from 'iron-session';
 import { sessionOptions, type SessionData } from '@/lib/session';
 import { cookies } from 'next/headers';
 
+// Static assets the logged-out login page needs. Exact paths only; public/ has other files.
+const PUBLIC_ASSETS = new Set(['/pactra-loader.gif', '/icon.svg', '/favicon.ico']);
+
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
-  if (pathname === '/login' || pathname.startsWith('/api/auth/')) {
+  if (pathname === '/login' || pathname.startsWith('/api/auth/') || PUBLIC_ASSETS.has(pathname)) {
     return NextResponse.next();
   }
 

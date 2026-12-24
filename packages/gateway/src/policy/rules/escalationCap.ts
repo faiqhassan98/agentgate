@@ -3,11 +3,13 @@ import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
 import { ESCALATION_CAP, ESCALATION_WINDOW_MS, GRIND_CAP, GRIND_WINDOW_MS } from '../limits';
 import { coalesceNow, intervalSecs } from '@gateway/db/time';
+import type { ActionClass } from '@gateway/tools/registry';
 
 /**
  * Dual-check rule.
  * Escalation cap: ≥10 escalated events / actor / 5 min → block BLOCKED_ESCALATION_CAP.
- * Grind cap:     >50 new action_runs  / actor / 10 min → block BLOCKED_IDEMPOTENCY_GRIND.
+ * Grind cap:     >50 new write/destructive action_runs / actor / 10 min → block
+ *                BLOCKED_IDEMPOTENCY_GRIND. Reads are exempt (READ_RATE_CAP bounds them).
  *
  * Both run against the in-progress transaction, so the counts include the current run.
  *
@@ -19,6 +21,7 @@ import { coalesceNow, intervalSecs } from '@gateway/db/time';
 export async function escalationCapRule(
   client: PoolClient,
   actorId: string,
+  actionClass: ActionClass,
   clockOverride: Date | null,
 ): Promise<PolicyVerdict[]> {
   const verdicts: PolicyVerdict[] = [];
@@ -35,9 +38,15 @@ export async function escalationCapRule(
     verdicts.push({ rule: 'escalationCap', outcome: 'allow' });
   }
 
+  if (actionClass === 'read') {
+    verdicts.push({ rule: 'grindCap', outcome: 'allow' });
+    return verdicts;
+  }
+
   const { rows: grindRows } = await client.query<{ cnt: string }>(
     `SELECT count(*) AS cnt FROM action_runs
      WHERE actor_id = $1
+       AND action_class <> 'read'
        AND created_at > ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
     [actorId, clockOverride, GRIND_WINDOW_MS / 1000],
   );

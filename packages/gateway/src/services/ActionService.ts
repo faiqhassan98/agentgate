@@ -69,9 +69,9 @@ async function propose(
   const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, canonical, aad);
   const correlationId = randomUUID();
 
-  // Cheap pre-INSERT check: if this actor has more than 2× the grind cap
-  // (PRE_CHECK_CAP runs) in the last 10 minutes, reject with no writes — no run row,
-  // no audit event.  The in-transaction grind cap remains authoritative.
+  // Cheap pre-INSERT flood guard: if this actor has more than PRE_CHECK_CAP runs of any
+  // class in the last 10 minutes, reject with no writes — no run row, no audit event.
+  // The in-transaction caps (grind, escalation, read rate cap) remain authoritative.
   // Uses DB time so instances with skewed JS clocks agree on the window boundary.
   const { rows: preCheckRows } = await pool.query<{ cnt: string }>(
     `SELECT COUNT(*) AS cnt FROM action_runs
@@ -164,8 +164,9 @@ async function propose(
           correlationId: run.correlation_id,
           toolName,
           actorId,
+          actionClass: toolDef.actionClass,
           ttlExpiresAt: run.ttl_expires_at,
-        }).catch((err: unknown) => {
+        }, config.publicUiUrl).catch((err: unknown) => {
           logger.error({ err: (err as Error).message, correlationId: run.correlation_id }, 'slack: postPendingRun unexpected error');
         });
       }

@@ -114,6 +114,10 @@ export interface GatewayConfig {
   executingStaleSeconds: number;
   /** Days to retain terminal runs before purge (RETENTION_DAYS, default 30, min 1). */
   retentionDays: number;
+  /** Hours the encrypted tool output stays readable by the agent (RESULT_RETENTION_HOURS, default 24, min 1). */
+  resultRetentionHours: number;
+  /** Base URL of the approver UI, used for links in Slack cards (PUBLIC_UI_URL, optional, http/https). */
+  publicUiUrl?: string;
   /** Number of trusted reverse-proxy hops for req.ip (TRUST_PROXY_HOPS, default 0 = off). */
   trustProxyHops: number;
   /** Max auth-failure tokens per IP before 429 (AUTH_FAIL_BURST, default 10). */
@@ -452,6 +456,27 @@ export function loadConfig(): GatewayConfig {
     throw new Error('RETENTION_DAYS must be an integer >= 1');
   }
 
+  const resultRetentionRaw = get('RESULT_RETENTION_HOURS');
+  const resultRetentionHours = resultRetentionRaw ? Number(resultRetentionRaw) : 24;
+  if (!Number.isInteger(resultRetentionHours) || resultRetentionHours < 1) {
+    throw new Error('RESULT_RETENTION_HOURS must be an integer >= 1');
+  }
+
+  const publicUiUrlRaw = get('PUBLIC_UI_URL');
+  let publicUiUrl: string | undefined;
+  if (publicUiUrlRaw) {
+    let parsed: URL;
+    try {
+      parsed = new URL(publicUiUrlRaw);
+    } catch {
+      throw new Error('PUBLIC_UI_URL must be an absolute http(s) URL');
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('PUBLIC_UI_URL must be an absolute http(s) URL');
+    }
+    publicUiUrl = parsed.origin + parsed.pathname.replace(/\/$/, '');
+  }
+
   const trustProxyRaw = get('TRUST_PROXY_HOPS');
   const trustProxyHops = trustProxyRaw ? Number(trustProxyRaw) : 0;
   if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
@@ -607,6 +632,7 @@ export function loadConfig(): GatewayConfig {
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
     dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
     sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
+    resultRetentionHours, publicUiUrl,
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,
     githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, executorEnabled,

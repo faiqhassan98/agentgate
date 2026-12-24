@@ -10,6 +10,7 @@ import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 import { adminSeed } from './helpers/adminSeed';
 import { IDEM_MISMATCH_LOCK_NS } from '../src/services/ActionService';
+import { PRE_CHECK_CAP, GRIND_CAP } from '../src/policy/limits';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -402,32 +403,44 @@ describe('POST /actions — validation', () => {
 // ---------------------------------------------------------------------------
 // Pre-INSERT rate limit
 // ---------------------------------------------------------------------------
-describe('POST /actions — pre-INSERT rate limit', () => {
-  it('returns 429 RATE_LIMITED and writes nothing when actor has > 100 runs in 10 min', async () => {
-    // Use a dedicated actor so the seed rows do not contaminate other tests.
+describe('POST /actions — pre-INSERT rate limit and grind cap', () => {
+  async function seedRuns(actor: string, count: number, tool: string, actionClass: string) {
+    await pool.query(
+      `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+         payload_hash, current_state, risk_tier, ttl_expires_at)
+       SELECT gen_random_uuid()::text, gen_random_uuid()::text, $1, $2, $3,
+              $4, 'proposed', 2, NOW() + interval '5 minutes'
+       FROM generate_series(1, $5)`,
+      [tool, actionClass, actor, 'a'.repeat(64), count],
+    );
+  }
+
+  async function appFor(actor: string) {
+    const { EnvTokenIdentityProvider } = await import('../src/auth/identity');
+    const idp = new EnvTokenIdentityProvider({ ...config, agentId: actor });
+    return createApp(config, pool, catalog, undefined, undefined, idp);
+  }
+
+  async function lastVerdicts(correlationId: string): Promise<Array<{ rule: string; outcome: string; reason?: string }>> {
+    const { rows } = await pool.query<{ metadata: { policy?: Array<{ rule: string; outcome: string; reason?: string }> } }>(
+      `SELECT ae.metadata FROM audit_events ae JOIN action_runs ar ON ar.id = ae.action_run_id
+        WHERE ar.correlation_id = $1 AND ae.metadata ? 'policy'
+        ORDER BY ae.seq_no DESC LIMIT 1`,
+      [correlationId],
+    );
+    return rows[0]?.metadata.policy ?? [];
+  }
+
+  it(`returns 429 RATE_LIMITED and writes nothing when actor has > PRE_CHECK_CAP (${PRE_CHECK_CAP}) runs in 10 min`, async () => {
     const RL_ACTOR = 'pre-rate-limit-actor';
-    for (let i = 0; i < 101; i++) {
-      await pool.query(
-        `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-           payload_hash, current_state, risk_tier, ttl_expires_at)
-         VALUES ($1, gen_random_uuid()::text, 'test_write', 'write', $2,
-           $3, 'proposed', 2, NOW() + interval '5 minutes')`,
-        [`pre-rate-limit-${i}`, RL_ACTOR, 'a'.repeat(64)],
-      );
-    }
+    await seedRuns(RL_ACTOR, PRE_CHECK_CAP + 1, 'test_write', 'write');
 
     const { rows: beforeRuns } = await pool.query<{ cnt: string }>(
       'SELECT COUNT(*) AS cnt FROM action_runs WHERE actor_id = $1', [RL_ACTOR],
     );
     const { rows: beforeAudit } = await pool.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM audit_events');
 
-    // Create an app that maps AGENT_TOKEN to RL_ACTOR via a custom IdentityProvider.
-    const { EnvTokenIdentityProvider } = await import('../src/auth/identity');
-    const rlConfig = { ...config, agentId: RL_ACTOR };
-    const rlIdp = new EnvTokenIdentityProvider(rlConfig);
-    const app = createApp(config, pool, catalog, undefined, undefined, rlIdp);
-
-    const res = await request(app).post('/actions')
+    const res = await request(await appFor(RL_ACTOR)).post('/actions')
       .set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { x: 1 } });
 
@@ -441,6 +454,50 @@ describe('POST /actions — pre-INSERT rate limit', () => {
 
     expect(afterRuns[0]!.cnt).toBe(beforeRuns[0]!.cnt); // no new run row
     expect(afterAudit[0]!.cnt).toBe(beforeAudit[0]!.cnt); // no new audit event
+  }, 15_000);
+
+  it('reads count toward the pre-check: > PRE_CHECK_CAP reads → 429 even for a read', async () => {
+    const actor = 'pre-check-reads-over';
+    await seedRuns(actor, PRE_CHECK_CAP + 1, 'test_read', 'read');
+    const res = await request(await appFor(actor)).post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_read', payload: { q: 1 } });
+    expect(res.status).toBe(429);
+    expect(res.body.error).toBe(ReasonCode.RATE_LIMITED);
+  }, 15_000);
+
+  it('150 reads in 10 min: the next read is not 429 and not grind-blocked', async () => {
+    const actor = 'pre-check-reads-150';
+    await seedRuns(actor, 150, 'test_read', 'read');
+    const res = await request(await appFor(actor)).post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_read', payload: { q: 1 } });
+    expect(res.status).not.toBe(429);
+    expect(res.body.status).not.toBe('blocked');
+    const grind = (await lastVerdicts(res.body.correlation_id)).find(v => v.rule === 'grindCap');
+    expect(grind?.outcome).toBe('allow');
+  }, 15_000);
+
+  it(`grind cap still blocks a write after > GRIND_CAP (${GRIND_CAP}) writes`, async () => {
+    const actor = 'grind-writes-over';
+    await seedRuns(actor, GRIND_CAP + 1, 'test_write', 'write');
+    const res = await request(await appFor(actor)).post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { x: 1 } });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('blocked');
+    expect(res.body.reason).toBe(ReasonCode.BLOCKED_IDEMPOTENCY_GRIND);
+  }, 15_000);
+
+  it('reads do not count toward the grind cap for a later write', async () => {
+    const actor = 'grind-reads-then-write';
+    await seedRuns(actor, GRIND_CAP + 50, 'test_read', 'read');
+    const res = await request(await appFor(actor)).post('/actions')
+      .set(agentHeaders())
+      .send({ idempotency_key: uniqueKey(), tool_name: 'test_write', payload: { x: 1 } });
+    expect(res.status).toBe(202);
+    const grind = (await lastVerdicts(res.body.correlation_id)).find(v => v.rule === 'grindCap');
+    expect(grind?.outcome).toBe('allow');
   }, 15_000);
 });
 

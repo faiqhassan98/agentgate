@@ -21,6 +21,14 @@ export function makeAad(
 }
 
 /**
+ * AAD for stored tool output. The "result:v1" prefix keeps it disjoint from payload AADs, so a
+ * payload ciphertext can never decrypt as a result; the run id binds it to one row.
+ */
+export function makeResultAad(runId: string, actorId: string, toolName: string): string {
+  return `result:v1|${Buffer.byteLength(runId, 'utf8')}:${runId}${Buffer.byteLength(actorId, 'utf8')}:${actorId}${Buffer.byteLength(toolName, 'utf8')}:${toolName}`;
+}
+
+/**
  * Encrypts a canonical-JSON string with AES-256-GCM using the ring's active key.
  * Output layout: [12-byte IV][ciphertext][16-byte auth tag].
  * Returns the ciphertext buffer and the key ID used, so callers can store it.

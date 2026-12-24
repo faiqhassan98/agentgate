@@ -113,6 +113,15 @@ export function actionsRouter(service: ActionService, evidenceService?: Evidence
       if (result.reasonCode !== undefined) body['reason_code'] = result.reasonCode;
       if (result.rejectionNote !== undefined) body['rejection_note'] = result.rejectionNote;
       if (result.receipt !== undefined) body['receipt'] = result.receipt;
+      if ('output' in result) body['output'] = result.output;
+      if (result.outputUnavailable !== undefined) body['output_unavailable'] = result.outputUnavailable;
+      if (result.failure !== undefined) {
+        body['failure'] = {
+          ...(result.failure.statusCode !== undefined ? { status_code: result.failure.statusCode } : {}),
+          message: result.failure.message,
+        };
+      }
+      res.setHeader('Cache-Control', 'no-store');
       res.json(body);
     } catch (err) {
       next(err);

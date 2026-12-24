@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
 import { logger } from '../logger';
-import { decryptPayload, makeAad, rehashStoredPayload } from '../crypto/payload';
+import { decryptPayload, makeAad, makeResultAad, rehashStoredPayload } from '../crypto/payload';
 import { bindingHash } from '../audit/canonical';
 import { appendAuditEvent } from '../audit/writer';
 import { applyEvent, applyEventTx } from '../state-machine/repository';
@@ -43,7 +43,7 @@ export function createApprovalService(
     approve:   (input) => approve(pool, config, clock, input),
     reject:    (input) => reject(pool, config, input),
     getReceipt: (correlationId) => getReceipt(pool, correlationId),
-    getRunResult: (correlationId, actorId) => getRunResult(pool, correlationId, actorId),
+    getRunResult: (correlationId, actorId) => getRunResult(pool, config, correlationId, actorId),
   };
 }
 
@@ -638,11 +638,24 @@ async function castQuorumVote(
 
 async function getRunResult(
   pool: Pool,
+  config: GatewayConfig,
   correlationId: string,
   actorId: string,
 ): Promise<GetRunResultResult> {
-  const { rows } = await pool.query<{ current_state: string; reason_code: string | null; rejection_note: string | null }>(
-    `SELECT ar.current_state,
+  const { rows } = await pool.query<{
+    id: string; current_state: string; tool_name: string;
+    reason_code: string | null; rejection_note: string | null;
+    result_encrypted: Buffer | null; result_key_id: string | null;
+    result_live: boolean; result_expired: boolean; result_too_large: boolean;
+    failure_status: number | null; failure_message: string | null;
+  }>(
+    `SELECT ar.id, ar.current_state, ar.tool_name,
+            ar.result_encrypted, ar.result_key_id, ar.result_too_large,
+            ar.failure_status, ar.failure_message,
+            -- Expiry is checked here with DB time, so output stops being served even if the
+            -- sweeper has not purged it yet.
+            COALESCE(ar.result_expires_at >  clock_timestamp(), false) AS result_live,
+            COALESCE(ar.result_expires_at <= clock_timestamp(), false) AS result_expired,
             ae.metadata->>'reason' AS reason_code,
             rej.metadata->>'rejection_note' AS rejection_note
      FROM action_runs ar
@@ -661,11 +674,38 @@ async function getRunResult(
     [correlationId, actorId],
   );
   if (!rows[0]) return { kind: 'not_found' };
-  const { current_state, reason_code, rejection_note } = rows[0];
+  const r = rows[0];
 
-  const result: GetRunResultResult & { kind: 'found' } = { kind: 'found', state: current_state };
-  if (reason_code) result.reasonCode = reason_code;
-  if (rejection_note) result.rejectionNote = rejection_note;
+  const result: GetRunResultResult & { kind: 'found' } = { kind: 'found', state: r.current_state };
+  if (r.reason_code) result.reasonCode = r.reason_code;
+  if (r.rejection_note) result.rejectionNote = r.rejection_note;
+  if (r.failure_message !== null) {
+    result.failure = {
+      ...(r.failure_status !== null ? { statusCode: r.failure_status } : {}),
+      message: r.failure_message,
+    };
+  }
+
+  if (r.current_state === 'executed') {
+    let output: unknown;
+    let haveOutput = false;
+    if (r.result_live && r.result_encrypted && r.result_key_id) {
+      try {
+        const plaintext = decryptPayload(
+          config.payloadKeys, r.result_key_id, r.result_encrypted,
+          makeResultAad(r.id, actorId, r.tool_name),
+        );
+        output = JSON.parse(plaintext);
+        haveOutput = true;
+      } catch (err) {
+        logger.error({ correlationId, err: (err as Error).message }, 'getRunResult: stored output failed to decrypt');
+      }
+    }
+    if (haveOutput) result.output = output;
+    else if (r.result_expired) result.outputUnavailable = 'expired';
+    else if (r.result_too_large) result.outputUnavailable = 'too_large';
+    else result.outputUnavailable = 'not_stored';
+  }
 
   // Fetch the signed receipt for any terminal state — it may exist for approved or rejected.
   const receiptResult = await getReceipt(pool, correlationId);
