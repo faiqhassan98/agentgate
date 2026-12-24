@@ -2,23 +2,33 @@
 
 import { useState } from 'react';
 import { AuditTable } from './AuditTable';
+import { useDebouncedValue } from '@/lib/useDebouncedValue';
 
-const EVENT_TYPES = [
+// Mirrors AUDIT_EVENT_TYPES in packages/gateway/src/audit/chain.ts.
+export const EVENT_TYPES = [
   'approval_hash_mismatch', 'approved', 'blocked', 'detail_viewed',
-  'escalated', 'executed', 'executing', 'expired', 'failed',
+  'escalated', 'evidence_exported', 'executed', 'executing', 'expired', 'failed',
   'idempotency_mismatch', 'idempotency_mismatch_capped',
   'identity_committed', 'identity_created', 'identity_disabled', 'identity_rotated',
-  'outcome_unknown', 'proposed', 'rejected',
+  'outcome_unknown', 'proposed', 'quorum_vote', 'receipt_write_failed', 'rejected',
 ];
+
+/** Text filters wait this long after the last keystroke before querying. */
+export const TEXT_FILTER_DEBOUNCE_MS = 300;
 
 export function AuditFilters() {
   const [toolName, setToolName] = useState('');
   const [actorId, setActorId] = useState('');
   const [eventType, setEventType] = useState('');
 
+  // Inputs update immediately; the query waits until typing pauses.
+  // The event type select is a single choice, so it applies at once.
+  const debouncedToolName = useDebouncedValue(toolName.trim(), TEXT_FILTER_DEBOUNCE_MS);
+  const debouncedActorId = useDebouncedValue(actorId.trim(), TEXT_FILTER_DEBOUNCE_MS);
+
   const filters = {
-    tool_name: toolName || undefined,
-    actor_id: actorId || undefined,
+    tool_name: debouncedToolName || undefined,
+    actor_id: debouncedActorId || undefined,
     event_type: eventType || undefined,
   };
 

@@ -6,6 +6,7 @@ import { HistoryDetailPanel } from '@/components/history/HistoryDetailPanel';
 import type { HistoryRun } from '@/components/history/HistoryTable';
 import { ChainStatusBanner } from '@/components/audit/ChainStatusBanner';
 import { AuditTable } from '@/components/audit/AuditTable';
+import { AuditFilters, TEXT_FILTER_DEBOUNCE_MS } from '@/components/audit/AuditFilters';
 
 // Own SWR cache per test, no dedupe, no polling, no automatic retry.
 const SWR_TEST_CONFIG = {
@@ -206,38 +207,44 @@ function auditEv(seq: number, tool: string) {
 }
 
 describe('AuditTable', () => {
-  it('the refresh re-requests every loaded page, so a new event on the last page appears', async () => {
+  it('newest first: after "Load more" then a refresh, new rows appear on top with no duplicates or gaps', async () => {
     // Fake only the timers SWR's refresh uses; promises and fetch stay real.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
     try {
-      let lastPage = [auditEv(2, 'a-second')];
+      // A tiny gateway: order=desc, two events per page, cursor = last seq_no seen.
+      const log = [1, 2, 3, 4, 5];
       handler = (url) => {
+        expect(url.searchParams.get('order')).toBe('desc');
         const cursor = url.searchParams.get('cursor');
-        if (!cursor) return json(200, { events: [auditEv(1, 'a-first')], next_cursor: 'a-c1' });
-        if (cursor === 'a-c1') return json(200, { events: lastPage, next_cursor: null });
-        throw new Error(`unexpected ${url.toString()}`);
+        const below = cursor === null ? Infinity : Number(cursor);
+        const rows = log.filter(n => n < below).sort((x, y) => y - x);
+        const page = rows.slice(0, 2);
+        return json(200, {
+          events: page.map(n => auditEv(n, `tool-${n}`)),
+          next_cursor: rows.length > 2 ? String(page[page.length - 1]) : null,
+        });
       };
+      const shownSeqs = () => screen.getAllByRole('row').slice(1).map(r => Number(r.querySelector('td')!.textContent));
 
-      render(<AuditTable filters={{ tool_name: 'a' }} />, { wrapper: Wrapper });
-      await screen.findByText('a-first');
+      render(<AuditTable filters={{}} />, { wrapper: Wrapper });
+      await screen.findByText('tool-5');
+      expect(shownSeqs()).toEqual([5, 4]);
       fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
-      await screen.findByText('a-second');
+      await screen.findByText('tool-3');
+      expect(shownSeqs()).toEqual([5, 4, 3, 2]);
 
-      // A new event lands at the end of the log, i.e. on the last loaded page.
-      lastPage = [auditEv(2, 'a-second'), auditEv(3, 'a-new')];
-      const firstPageCalls = () => calls().filter(u => !u.searchParams.has('cursor')).length;
-      const lastPageCalls = () => calls().filter(u => u.searchParams.get('cursor') === 'a-c1').length;
-      const firstBefore = firstPageCalls();
-      const lastBefore = lastPageCalls();
+      // Two new events arrive; the 30 s refresh runs.
+      log.push(6, 7);
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      await screen.findByText('tool-7');
+      await waitFor(() => expect(shownSeqs()).toEqual([7, 6, 5, 4]));
 
-      // The refresh did run (page 1 was re-requested) ...
-      await waitFor(() => expect(firstPageCalls()).toBeGreaterThan(firstBefore));
-      // ... and it re-requested the last page too.
-      await waitFor(() => expect(lastPageCalls()).toBeGreaterThan(lastBefore));
-      await waitFor(() => expect(screen.getByText('a-new')).toBeInTheDocument());
-      expect(screen.getByText('a-first')).toBeInTheDocument();
-      expect(screen.getByText('a-second')).toBeInTheDocument();
+      // Paging on from there continues exactly where the list ends.
+      fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+      await waitFor(() => expect(shownSeqs()).toEqual([7, 6, 5, 4, 3, 2]));
+      fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+      await waitFor(() => expect(shownSeqs()).toEqual([7, 6, 5, 4, 3, 2, 1]));
+      expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
@@ -309,5 +316,46 @@ describe('AuditTable', () => {
     await waitFor(() => expect(screen.getByText('a-row')).toBeInTheDocument());
     expect(screen.queryByText('b-row')).not.toBeInTheDocument();
     expect(seen.some(t => t.includes('No audit events'))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Audit filters
+// ---------------------------------------------------------------------------
+
+describe('AuditFilters', () => {
+  it('debounces text filters: typing sends one request for the final value', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+    try {
+      handler = (url) => json(200, {
+        events: [auditEv(1, url.searchParams.get('tool_name') ?? 'unfiltered')],
+        next_cursor: null,
+      });
+      render(<AuditFilters />, { wrapper: Wrapper });
+      await screen.findByText('unfiltered');
+
+      const input = screen.getByPlaceholderText('Tool name');
+      for (const v of ['c', 'cr', 'cre', 'crea', 'create']) {
+        fireEvent.change(input, { target: { value: v } });
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      }
+      const toolCalls = () => calls().filter(u => u.searchParams.has('tool_name'));
+      expect(toolCalls()).toHaveLength(0);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(TEXT_FILTER_DEBOUNCE_MS); });
+      await screen.findByText('create');
+      expect(toolCalls().map(u => u.searchParams.get('tool_name'))).toEqual(['create']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lists evidence_exported, receipt_write_failed and quorum_vote', () => {
+    handler = () => json(200, { events: [], next_cursor: null });
+    render(<AuditFilters />, { wrapper: Wrapper });
+    const options = screen.getAllByRole('option').map(o => (o as HTMLOptionElement).value);
+    for (const t of ['evidence_exported', 'receipt_write_failed', 'quorum_vote']) {
+      expect(options).toContain(t);
+    }
   });
 });

@@ -32,6 +32,10 @@ function buildUrl(filters: Filters, cursor?: string): string {
   if (filters.tool_name) params.set('tool_name', filters.tool_name);
   if (filters.actor_id) params.set('actor_id', filters.actor_id);
   if (filters.event_type) params.set('event_type', filters.event_type);
+  // Newest first. A refresh re-requests page 1, which is where new events land;
+  // later pages are keyed by the cursor of the page before, so if page 1 moves
+  // they are re-fetched from the new cursor (no gaps, no duplicates).
+  params.set('order', 'desc');
   if (cursor) params.set('cursor', cursor);
   const qs = params.toString();
   return `/api/audit${qs ? `?${qs}` : ''}`;
@@ -56,9 +60,7 @@ export function AuditTable({ filters }: { filters: Filters }) {
   const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<AuditResponse>(
     getKey,
     fetchJson<AuditResponse>,
-    // The log is oldest first, so new events land on the last loaded page:
-    // re-request every loaded page on refresh, not just page 1.
-    { refreshInterval: 30000, revalidateAll: true },
+    { refreshInterval: 30000 },
   );
 
   const allEvents = pages?.flatMap(p => p.events) ?? [];

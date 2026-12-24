@@ -271,6 +271,126 @@ describe('GET /audit — pagination', () => {
 });
 
 // ---------------------------------------------------------------------------
+// GET /audit — order
+// ---------------------------------------------------------------------------
+
+describe('GET /audit — order', () => {
+  /** Walks every page for the query and returns the seq_nos in the order received. */
+  async function walk(qs: string): Promise<number[]> {
+    const seen: number[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 50; i++) {
+      const url: string = `/audit?${qs}${cursor ? `&cursor=${cursor}` : ''}`;
+      const res = await request(makeApp()).get(url).set(approverHeaders());
+      expect(res.status).toBe(200);
+      seen.push(...(res.body.events as Array<{ seq_no: number }>).map(e => e.seq_no));
+      cursor = res.body.next_cursor as string | null;
+      if (cursor === null) return seen;
+    }
+    throw new Error('pagination did not terminate');
+  }
+
+  async function seedTool(n: number): Promise<{ tool: string; seqs: number[] }> {
+    const tool = `order-tool-${randomUUID().slice(0, 8)}`;
+    const seqs: number[] = [];
+    for (let i = 0; i < n; i++) seqs.push(await seedAuditEvent({ eventType: 'proposed', toolName: tool }));
+    return { tool, seqs };
+  }
+
+  it('defaults to ascending; order=asc is the same', async () => {
+    const { tool, seqs } = await seedTool(3);
+    expect(await walk(`tool_name=${tool}&limit=2`)).toEqual(seqs);
+    expect(await walk(`tool_name=${tool}&limit=2&order=asc`)).toEqual(seqs);
+  });
+
+  it('order=desc returns newest first and the cursor walks every row once, in order', async () => {
+    const { tool, seqs } = await seedTool(5);
+    expect(await walk(`tool_name=${tool}&limit=2&order=desc`)).toEqual([...seqs].reverse());
+  });
+
+  it('order=desc first page picks up an event appended after an earlier read', async () => {
+    const { tool, seqs } = await seedTool(2);
+    const before = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&order=desc`).set(approverHeaders());
+    expect((before.body.events as Array<{ seq_no: number }>)[0]!.seq_no).toBe(seqs[1]);
+
+    const newest = await seedAuditEvent({ eventType: 'approved', toolName: tool });
+    const after = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&order=desc`).set(approverHeaders());
+    expect((after.body.events as Array<{ seq_no: number }>).map(e => e.seq_no))
+      .toEqual([newest, seqs[1], seqs[0]]);
+  });
+
+  it('order=desc with a cursor continues below it even after new events arrive', async () => {
+    const { tool, seqs } = await seedTool(4);
+    const page1 = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&order=desc&limit=2`).set(approverHeaders());
+    await seedAuditEvent({ eventType: 'proposed', toolName: tool }); // newer than everything
+    const page2 = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&order=desc&limit=2&cursor=${page1.body.next_cursor as string}`)
+      .set(approverHeaders());
+    expect((page2.body.events as Array<{ seq_no: number }>).map(e => e.seq_no)).toEqual([seqs[1], seqs[0]]);
+    expect(page2.body.next_cursor).toBeNull();
+  });
+
+  it('order=desc combines with correlation_id', async () => {
+    const r = await insertRun();
+    const a = await seedAuditEvent({ eventType: 'proposed', actionRunId: r.id });
+    await seedAuditEvent({ eventType: 'proposed' }); // another run, in between
+    const b = await seedAuditEvent({ eventType: 'approved', actionRunId: r.id });
+    expect(await walk(`correlation_id=${r.correlationId}&order=desc&limit=1`)).toEqual([b, a]);
+  });
+
+  it.each([['up'], ['DESC'], ['']])('returns 400 for order=%j', async (bad) => {
+    const res = await request(makeApp())
+      .get(`/audit?order=${encodeURIComponent(bad)}`).set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ error: 'INVALID_FIELD', field: 'order' });
+  });
+
+  it('returns 400 when order is repeated', async () => {
+    const res = await request(makeApp()).get('/audit?order=asc&order=desc').set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ field: 'order' });
+  });
+
+  it('rejects a cursor used with the other order', async () => {
+    const { tool } = await seedTool(3);
+    const desc1 = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&order=desc&limit=1`).set(approverHeaders());
+    const asc1 = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&limit=1`).set(approverHeaders());
+
+    const descCursorAsAsc = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&limit=1&cursor=${desc1.body.next_cursor as string}`)
+      .set(approverHeaders());
+    expect(descCursorAsAsc.status).toBe(400);
+    expect(descCursorAsAsc.body).toMatchObject({ field: 'cursor' });
+
+    const ascCursorAsDesc = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&order=desc&limit=1&cursor=${asc1.body.next_cursor as string}`)
+      .set(approverHeaders());
+    expect(ascCursorAsDesc.status).toBe(400);
+    expect(ascCursorAsDesc.body).toMatchObject({ field: 'cursor' });
+  });
+
+  it('keeps the ascending cursor format unchanged ({ seq_no } only)', async () => {
+    const { tool } = await seedTool(2);
+    const res = await request(makeApp())
+      .get(`/audit?tool_name=${tool}&limit=1`).set(approverHeaders());
+    const decoded = JSON.parse(Buffer.from(res.body.next_cursor as string, 'base64url').toString('utf8')) as unknown;
+    expect(Object.keys(decoded as object)).toEqual(['seq_no']);
+  });
+
+  it('rejects a cursor with an unknown dir', async () => {
+    const bad = Buffer.from(JSON.stringify({ seq_no: 5, dir: 'sideways' })).toString('base64url');
+    const res = await request(makeApp()).get(`/audit?cursor=${bad}`).set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ field: 'cursor' });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // GET /audit — correlation_id filter
 // ---------------------------------------------------------------------------
 

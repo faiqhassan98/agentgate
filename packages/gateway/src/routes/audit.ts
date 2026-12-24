@@ -10,7 +10,12 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Cursor helpers
 // ---------------------------------------------------------------------------
 
-interface AuditCursor { seq_no: number }
+type AuditOrder = 'asc' | 'desc';
+
+// asc cursors keep their original shape ({ seq_no }) so cursors already held by
+// clients stay valid. desc cursors carry dir: 'desc' so a cursor can't be
+// replayed in the other direction (which would silently skip or repeat rows).
+interface AuditCursor { seq_no: number; dir: AuditOrder }
 
 function decodeCursor(raw: string): AuditCursor | null {
   try {
@@ -20,15 +25,47 @@ function decodeCursor(raw: string): AuditCursor | null {
     const p = parsed as Record<string, unknown>;
     if (typeof p['seq_no'] !== 'number') return null;
     if (!Number.isInteger(p['seq_no'] as number) || (p['seq_no'] as number) < 0) return null;
-    return { seq_no: p['seq_no'] as number };
+    const dir = p['dir'];
+    if (dir !== undefined && dir !== 'desc') return null;
+    return { seq_no: p['seq_no'] as number, dir: dir === 'desc' ? 'desc' : 'asc' };
   } catch {
     return null;
   }
 }
 
-function encodeCursor(seq_no: number): string {
-  return Buffer.from(JSON.stringify({ seq_no })).toString('base64url');
+function encodeCursor(seq_no: number, dir: AuditOrder): string {
+  const body = dir === 'desc' ? { seq_no, dir } : { seq_no };
+  return Buffer.from(JSON.stringify(body)).toString('base64url');
 }
+
+// Two fixed query texts (chosen by order, never built from input) so each
+// direction keeps a plain range condition on seq_no.
+const AUDIT_FILTERS_SQL = `
+           AND ($2::varchar IS NULL OR tool_name = $2)
+           AND ($3::varchar IS NULL OR actor_id = $3)
+           AND ($4::varchar IS NULL OR event_type = $4)
+           -- Unknown correlation_id: the subquery yields NULL, "= NULL" matches
+           -- nothing, so the result is empty (never the unfiltered log). A run
+           -- removed by retention also returns empty here.
+           AND ($6::varchar IS NULL OR action_run_id =
+                (SELECT id FROM action_runs WHERE correlation_id = $6))`;
+
+const AUDIT_SELECT_SQL = `SELECT seq_no, action_run_id, event_type, actor_id, tool_name,
+                payload_redacted, metadata, created_at
+         FROM audit_events`;
+
+const AUDIT_QUERY: Record<AuditOrder, string> = {
+  // $1 = last seq_no seen (0 = from the start)
+  asc: `${AUDIT_SELECT_SQL}
+         WHERE seq_no > $1${AUDIT_FILTERS_SQL}
+         ORDER BY seq_no ASC
+         LIMIT $5`,
+  // $1 = last seq_no seen (NULL = from the newest)
+  desc: `${AUDIT_SELECT_SQL}
+         WHERE ($1::bigint IS NULL OR seq_no < $1)${AUDIT_FILTERS_SQL}
+         ORDER BY seq_no DESC
+         LIMIT $5`,
+};
 
 // ---------------------------------------------------------------------------
 // GET /audit — paginated, filterable audit event list
@@ -46,6 +83,7 @@ export function auditRouter(pool: Pool): express.Router {
       const correlationId = q['correlation_id'];
       const limitRaw  = q['limit'];
       const cursorRaw = q['cursor'];
+      const orderRaw  = q['order'];
 
       const limitNum = limitRaw !== undefined ? parseInt(limitRaw, 10) : 50;
       if (!Number.isInteger(limitNum) || limitNum < 1 || limitNum > 200) {
@@ -75,6 +113,16 @@ export function auditRouter(pool: Pool): express.Router {
         return;
       }
 
+      if (orderRaw !== undefined && orderRaw !== 'asc' && orderRaw !== 'desc') {
+        res.status(400).json({
+          error: 'INVALID_FIELD',
+          field: 'order',
+          detail: 'must be asc or desc',
+        });
+        return;
+      }
+      const order: AuditOrder = orderRaw === 'desc' ? 'desc' : 'asc';
+
       let cursor: AuditCursor | null = null;
       if (cursorRaw !== undefined) {
         cursor = decodeCursor(cursorRaw);
@@ -88,27 +136,23 @@ export function auditRouter(pool: Pool): express.Router {
         }
       }
 
-      const cursorSeqNo = cursor?.seq_no ?? 0;
+      if (cursor !== null && cursor.dir !== order) {
+        res.status(400).json({
+          error: 'INVALID_FIELD',
+          field: 'cursor',
+          detail: `cursor was issued for order=${cursor.dir}`,
+        });
+        return;
+      }
+
+      const cursorSeqNo = order === 'asc' ? (cursor?.seq_no ?? 0) : (cursor?.seq_no ?? null);
 
       const { rows } = await pool.query<{
         seq_no: string; action_run_id: string; event_type: string;
         actor_id: string; tool_name: string; payload_redacted: unknown;
         metadata: unknown; created_at: Date;
       }>(
-        `SELECT seq_no, action_run_id, event_type, actor_id, tool_name,
-                payload_redacted, metadata, created_at
-         FROM audit_events
-         WHERE seq_no > $1
-           AND ($2::varchar IS NULL OR tool_name = $2)
-           AND ($3::varchar IS NULL OR actor_id = $3)
-           AND ($4::varchar IS NULL OR event_type = $4)
-           -- Unknown correlation_id: the subquery yields NULL, "= NULL" matches
-           -- nothing, so the result is empty (never the unfiltered log). A run
-           -- removed by retention also returns empty here.
-           AND ($6::varchar IS NULL OR action_run_id =
-                (SELECT id FROM action_runs WHERE correlation_id = $6))
-         ORDER BY seq_no ASC
-         LIMIT $5`,
+        AUDIT_QUERY[order],
         [cursorSeqNo, toolName ?? null, actorId ?? null, eventType ?? null, limitNum + 1,
          correlationId ?? null],
       );
@@ -116,7 +160,7 @@ export function auditRouter(pool: Pool): express.Router {
       const hasMore = rows.length > limitNum;
       const page    = hasMore ? rows.slice(0, limitNum) : rows;
       const nextCursor = hasMore
-        ? encodeCursor(Number(page[page.length - 1]!.seq_no))
+        ? encodeCursor(Number(page[page.length - 1]!.seq_no), order)
         : null;
 
       res.status(200).json({
