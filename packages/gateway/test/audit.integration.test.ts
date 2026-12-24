@@ -271,6 +271,123 @@ describe('GET /audit — pagination', () => {
 });
 
 // ---------------------------------------------------------------------------
+// GET /audit — correlation_id filter
+// ---------------------------------------------------------------------------
+
+/** Inserts a minimal action_runs row and returns its id and correlation_id. */
+async function insertRun(): Promise<{ id: string; correlationId: string }> {
+  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
+    `INSERT INTO action_runs
+       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier,
+        ttl_expires_at, catalog_version)
+     VALUES ($1, $2, 'test_write', 'write', $3, $4, '\\x00', 'k1', 'pending_approval', 2,
+             now() + interval '5 minutes', 'v-test')
+     RETURNING id, correlation_id`,
+    [randomUUID(), randomUUID(), AGENT_ID, '0'.repeat(64)],
+  );
+  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id };
+}
+
+describe('GET /audit — correlation_id filter', () => {
+  let runA: { id: string; correlationId: string };
+  let runB: { id: string; correlationId: string };
+  let seqsA: number[];
+  let seqsB: number[];
+
+  beforeAll(async () => {
+    runA = await insertRun();
+    runB = await insertRun();
+    // Interleave the two runs' events so seq_no order alone can't separate them.
+    seqsA = [];
+    seqsB = [];
+    seqsA.push(await seedAuditEvent({ eventType: 'proposed', actionRunId: runA.id }));
+    seqsB.push(await seedAuditEvent({ eventType: 'proposed', actionRunId: runB.id }));
+    seqsA.push(await seedAuditEvent({ eventType: 'escalated', actionRunId: runA.id }));
+    seqsB.push(await seedAuditEvent({ eventType: 'escalated', actionRunId: runB.id }));
+    seqsA.push(await seedAuditEvent({ eventType: 'approved', actionRunId: runA.id }));
+  });
+
+  it("returns only that run's events, in order", async () => {
+    const res = await request(makeApp())
+      .get(`/audit?correlation_id=${runA.correlationId}`)
+      .set(approverHeaders());
+    expect(res.status).toBe(200);
+    const events = res.body.events as Array<{ seq_no: number; action_run_id: string }>;
+    expect(events.map(e => e.seq_no)).toEqual(seqsA);
+    expect(events.every(e => e.action_run_id === runA.id)).toBe(true);
+    expect(res.body.next_cursor).toBeNull();
+
+    const resB = await request(makeApp())
+      .get(`/audit?correlation_id=${runB.correlationId}`)
+      .set(approverHeaders());
+    expect((resB.body.events as Array<{ seq_no: number }>).map(e => e.seq_no)).toEqual(seqsB);
+  });
+
+  it('returns an empty list for an unknown correlation_id, not the unfiltered log', async () => {
+    const all = await request(makeApp()).get('/audit').set(approverHeaders());
+    expect((all.body.events as unknown[]).length).toBeGreaterThan(0);
+
+    const res = await request(makeApp())
+      .get(`/audit?correlation_id=${randomUUID()}`)
+      .set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body.events).toEqual([]);
+    expect(res.body.next_cursor).toBeNull();
+  });
+
+  it.each([
+    ['not-a-uuid'],
+    [''],
+    ['00000000-0000-0000-0000-00000000000'],   // one hex digit short
+    ['00000000-0000-0000-0000-0000000000000'], // one hex digit long
+  ])('returns 400 for malformed correlation_id %j', async (bad) => {
+    const res = await request(makeApp())
+      .get(`/audit?correlation_id=${encodeURIComponent(bad)}`)
+      .set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ error: 'INVALID_FIELD', field: 'correlation_id' });
+  });
+
+  it('returns 400 when correlation_id is repeated', async () => {
+    const res = await request(makeApp())
+      .get(`/audit?correlation_id=${runA.correlationId}&correlation_id=${runB.correlationId}`)
+      .set(approverHeaders());
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ field: 'correlation_id' });
+  });
+
+  it('combines with event_type', async () => {
+    const res = await request(makeApp())
+      .get(`/audit?correlation_id=${runA.correlationId}&event_type=approved`)
+      .set(approverHeaders());
+    expect(res.status).toBe(200);
+    expect((res.body.events as Array<{ seq_no: number }>).map(e => e.seq_no)).toEqual([seqsA[2]]);
+  });
+
+  it("cursor pagination walks only that run's events", async () => {
+    const seen: number[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 10; i++) {
+      const qs: string = `correlation_id=${runA.correlationId}&limit=1${cursor ? `&cursor=${cursor}` : ''}`;
+      const res = await request(makeApp()).get(`/audit?${qs}`).set(approverHeaders());
+      expect(res.status).toBe(200);
+      seen.push(...(res.body.events as Array<{ seq_no: number }>).map(e => e.seq_no));
+      cursor = res.body.next_cursor as string | null;
+      if (cursor === null) break;
+    }
+    expect(seen).toEqual(seqsA);
+  });
+
+  it('still requires the approver role', async () => {
+    const res = await request(makeApp())
+      .get(`/audit?correlation_id=${runA.correlationId}`)
+      .set(agentHeaders());
+    expect(res.status).toBe(403);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // GET /audit/chain-status — auth
 // ---------------------------------------------------------------------------
 

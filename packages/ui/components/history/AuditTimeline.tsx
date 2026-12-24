@@ -1,28 +1,10 @@
 'use client';
 
-import { useEffect } from 'react';
-import useSWR from 'swr';
-
-interface AuditEvent {
-  seq_no: number;
-  event_type: string;
-  actor_id: string;
-  tool_name: string;
-  payload_redacted: Record<string, unknown> | null;
-  created_at: string;
-}
-
-interface AuditResponse {
-  events: AuditEvent[];
-}
+import type { RunAuditEvent } from '@/lib/runAudit';
 
 interface Props {
-  correlationId: string;
-  // The proposed event's payload_redacted is exposed here so callers can render it.
-  onProposedPayload?: (payload: Record<string, unknown>) => void;
+  events: RunAuditEvent[];
 }
-
-const fetcher = (url: string) => fetch(url).then(r => r.json() as Promise<AuditResponse>);
 
 // Bullet colors match design-system outcome palette.
 const EVENT_COLOR: Record<string, string> = {
@@ -44,40 +26,24 @@ function formatTs(iso: string) {
   });
 }
 
-export function AuditTimeline({ correlationId, onProposedPayload }: Props) {
-  const { data, isLoading } = useSWR<AuditResponse>(
-    `/api/audit?correlation_id=${encodeURIComponent(correlationId)}&limit=50`,
-    fetcher,
-    { revalidateOnFocus: false },
-  );
-
-  const events = data?.events ?? [];
-
-  // Fire callback once when proposed event's payload is available.
-  useEffect(() => {
-    if (!onProposedPayload || !data) return;
-    const proposed = data.events.find(e => e.event_type === 'proposed');
-    if (proposed?.payload_redacted) {
-      onProposedPayload(proposed.payload_redacted);
-    }
-  }, [data, onProposedPayload]);
-
-  if (isLoading) {
-    return (
-      <div className="space-y-3">
-        {[...Array(3)].map((_, i) => (
-          <div key={i} className="flex items-start gap-3">
-            <div className="mt-1 w-2.5 h-2.5 rounded-full animate-pulse bg-zinc-200 dark:bg-zinc-700 shrink-0" />
-            <div className="flex-1 space-y-1">
-              <div className="animate-pulse h-3.5 w-24 rounded bg-zinc-100 dark:bg-zinc-800" />
-              <div className="animate-pulse h-3 w-32 rounded bg-zinc-100 dark:bg-zinc-800" />
-            </div>
+export function AuditTimelineSkeleton() {
+  return (
+    <div className="space-y-3">
+      {[...Array(3)].map((_, i) => (
+        <div key={i} className="flex items-start gap-3">
+          <div className="mt-1 w-2.5 h-2.5 rounded-full animate-pulse bg-zinc-200 dark:bg-zinc-700 shrink-0" />
+          <div className="flex-1 space-y-1">
+            <div className="animate-pulse h-3.5 w-24 rounded bg-zinc-100 dark:bg-zinc-800" />
+            <div className="animate-pulse h-3 w-32 rounded bg-zinc-100 dark:bg-zinc-800" />
           </div>
-        ))}
-      </div>
-    );
-  }
+        </div>
+      ))}
+    </div>
+  );
+}
 
+/** Presentational only: the caller loads the run's events (see fetchRunAudit). */
+export function AuditTimeline({ events }: Props) {
   if (events.length === 0) {
     return (
       <p className="text-xs text-zinc-500 dark:text-zinc-500 italic">No audit events found.</p>

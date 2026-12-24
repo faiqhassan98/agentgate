@@ -1,0 +1,313 @@
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { vi, beforeEach, afterEach } from 'vitest';
+import { SWRConfig } from 'swr';
+import type { ReactNode } from 'react';
+import { HistoryDetailPanel } from '@/components/history/HistoryDetailPanel';
+import type { HistoryRun } from '@/components/history/HistoryTable';
+import { ChainStatusBanner } from '@/components/audit/ChainStatusBanner';
+import { AuditTable } from '@/components/audit/AuditTable';
+
+// Own SWR cache per test, no dedupe, no polling, no automatic retry.
+const SWR_TEST_CONFIG = {
+  provider: () => new Map(),
+  dedupingInterval: 0,
+  refreshInterval: 0,
+  shouldRetryOnError: false,
+};
+function Wrapper({ children }: { children: ReactNode }) {
+  return <SWRConfig value={SWR_TEST_CONFIG}>{children}</SWRConfig>;
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+type Handler = (url: URL) => Response | Promise<Response>;
+let handler: Handler;
+const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
+  return handler(url);
+});
+
+beforeEach(() => {
+  handler = (url) => { throw new Error(`unexpected fetch ${url.toString()}`); };
+  fetchMock.mockClear();
+  vi.stubGlobal('fetch', fetchMock);
+});
+afterEach(() => { vi.unstubAllGlobals(); });
+
+function calls(): URL[] {
+  return fetchMock.mock.calls.map(([u]) => new URL(String(u), 'http://localhost'));
+}
+
+/** Records every text the container ever shows, so a test can assert something never appeared. */
+function watchText(container: HTMLElement): string[] {
+  const seen: string[] = [container.textContent ?? ''];
+  const obs = new MutationObserver(() => { seen.push(container.textContent ?? ''); });
+  obs.observe(container, { subtree: true, childList: true, characterData: true });
+  return seen;
+}
+
+// ---------------------------------------------------------------------------
+// Item 2 — History detail: every event of the selected run, payload from it
+// ---------------------------------------------------------------------------
+
+const RUN_A_ID = '00000000-0000-4000-8000-00000000000a';
+const RUN_B_ID = '00000000-0000-4000-8000-00000000000b';
+
+function run(correlationId: string): HistoryRun {
+  return {
+    id: correlationId,
+    correlation_id: correlationId,
+    tool_name: 'create_issue',
+    actor_id: 'agent-001',
+    current_state: 'executed',
+    risk_tier: 2,
+    ttl_expires_at: null,
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:01:00.000Z',
+    approved_by: 'approver-001',
+  };
+}
+
+function ev(seq: number, type: string, payload: Record<string, unknown> | null = null) {
+  return {
+    seq_no: seq, event_type: type, actor_id: 'agent-001', tool_name: 'create_issue',
+    payload_redacted: payload, created_at: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+describe('HistoryDetailPanel audit trail', () => {
+  it("loads every page for the run, shows that run's payload, and clears it on run change", async () => {
+    handler = (url) => {
+      expect(url.pathname).toBe('/api/audit');
+      const id = url.searchParams.get('correlation_id');
+      const cursor = url.searchParams.get('cursor');
+      if (id === RUN_A_ID && !cursor) {
+        return json(200, { events: [ev(1, 'proposed', { title: 'payload-of-A' })], next_cursor: 'page2' });
+      }
+      if (id === RUN_A_ID && cursor === 'page2') {
+        return json(200, { events: [ev(5, 'executed')], next_cursor: null });
+      }
+      if (id === RUN_B_ID) {
+        return json(200, { events: [ev(2, 'proposed', { title: 'payload-of-B' })], next_cursor: null });
+      }
+      throw new Error(`unexpected ${url.toString()}`);
+    };
+
+    const { rerender } = render(
+      <HistoryDetailPanel run={run(RUN_A_ID)} isOpen onClose={() => {}} />, { wrapper: Wrapper },
+    );
+
+    await screen.findByText(/payload-of-A/);
+    // Second page was followed: its event is in the timeline.
+    expect(screen.getByText('executed', { selector: 'span.font-mono' })).toBeInTheDocument();
+    expect(calls().filter(u => u.searchParams.get('correlation_id') === RUN_A_ID)).toHaveLength(2);
+
+    rerender(<HistoryDetailPanel run={run(RUN_B_ID)} isOpen onClose={() => {}} />);
+    // A's payload is gone immediately, before B's data arrives.
+    expect(screen.queryByText(/payload-of-A/)).not.toBeInTheDocument();
+    await screen.findByText(/payload-of-B/);
+    expect(screen.queryByText(/payload-of-A/)).not.toBeInTheDocument();
+  });
+
+  it('failed load → error with Retry, never "No audit events" or an endless loading line', async () => {
+    let fail = true;
+    handler = () => fail
+      ? json(502, { error: 'GATEWAY_UNREACHABLE' })
+      : json(200, { events: [ev(1, 'proposed', { title: 'after-retry' })], next_cursor: null });
+
+    render(<HistoryDetailPanel run={run(RUN_A_ID)} isOpen onClose={() => {}} />, { wrapper: Wrapper });
+
+    await screen.findByText("Couldn't load this run's audit trail");
+    expect(screen.getByText(/GATEWAY_UNREACHABLE \(HTTP 502\)/)).toBeInTheDocument();
+    expect(screen.queryByText('No audit events found.')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Loading from audit log/)).not.toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText(/after-retry/);
+    expect(screen.queryByText("Couldn't load this run's audit trail")).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Item 3 — Chain banner
+// ---------------------------------------------------------------------------
+
+const CHAIN_OK = {
+  head_seq_no: 42, head_event_hash: 'h', head_event_type: 'approved', head_created_at: null,
+  head_matches_events_table: true, checked_at: '2026-01-01T00:00:00.000Z',
+  note: 'lightweight check only — run verify-chain CLI for full integrity verification',
+};
+
+describe('ChainStatusBanner', () => {
+  it('non-ok (502) → "Chain status unavailable" with Retry, never FAILED; Retry recovers', async () => {
+    let fail = true;
+    handler = () => fail ? json(502, { error: 'GATEWAY_UNREACHABLE' }) : json(200, CHAIN_OK);
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+
+    await screen.findByText('Chain status unavailable');
+    expect(screen.queryByText(/FAILED/)).not.toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText(/Chain integrity: OK/);
+  });
+
+  it('401 → unavailable, not FAILED', async () => {
+    handler = () => json(401, { error: 'UNAUTHORIZED' });
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText('Chain status unavailable');
+    expect(screen.queryByText(/FAILED/)).not.toBeInTheDocument();
+  });
+
+  it('503 CHAIN_HEAD_MISSING → FAILED, chain head is missing', async () => {
+    handler = () => json(503, { error: 'CHAIN_HEAD_MISSING' });
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText(/Chain integrity check FAILED: chain head is missing/);
+    expect(screen.queryByText('Chain status unavailable')).not.toBeInTheDocument();
+  });
+
+  it('503 with another code → unavailable, not FAILED', async () => {
+    handler = () => json(503, { error: 'DB_UNAVAILABLE' });
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText('Chain status unavailable');
+    expect(screen.queryByText(/FAILED/)).not.toBeInTheDocument();
+  });
+
+  it('ok with head_matches_events_table=false → FAILED at that seq', async () => {
+    handler = () => json(200, { ...CHAIN_OK, head_matches_events_table: false });
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText(/Chain integrity check FAILED at seq #42/);
+  });
+
+  it("ok with head_matches_events_table=true → OK plus the gateway's note", async () => {
+    handler = () => json(200, CHAIN_OK);
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText(/Chain integrity: OK — head seq #42/);
+    expect(screen.getByText(CHAIN_OK.note)).toBeInTheDocument();
+    expect(screen.queryByText(/FAILED/)).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Item 4 — Audit table
+// ---------------------------------------------------------------------------
+
+function auditEv(seq: number, tool: string) {
+  return {
+    seq_no: seq, action_run_id: 'r', event_type: 'proposed', actor_id: 'agent-001',
+    tool_name: tool, payload_redacted: null, metadata: null, created_at: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+describe('AuditTable', () => {
+  it('the refresh re-requests every loaded page, so a new event on the last page appears', async () => {
+    // Fake only the timers SWR's refresh uses; promises and fetch stay real.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+    try {
+      let lastPage = [auditEv(2, 'a-second')];
+      handler = (url) => {
+        const cursor = url.searchParams.get('cursor');
+        if (!cursor) return json(200, { events: [auditEv(1, 'a-first')], next_cursor: 'a-c1' });
+        if (cursor === 'a-c1') return json(200, { events: lastPage, next_cursor: null });
+        throw new Error(`unexpected ${url.toString()}`);
+      };
+
+      render(<AuditTable filters={{ tool_name: 'a' }} />, { wrapper: Wrapper });
+      await screen.findByText('a-first');
+      fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+      await screen.findByText('a-second');
+
+      // A new event lands at the end of the log, i.e. on the last loaded page.
+      lastPage = [auditEv(2, 'a-second'), auditEv(3, 'a-new')];
+      const firstPageCalls = () => calls().filter(u => !u.searchParams.has('cursor')).length;
+      const lastPageCalls = () => calls().filter(u => u.searchParams.get('cursor') === 'a-c1').length;
+      const firstBefore = firstPageCalls();
+      const lastBefore = lastPageCalls();
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+
+      // The refresh did run (page 1 was re-requested) ...
+      await waitFor(() => expect(firstPageCalls()).toBeGreaterThan(firstBefore));
+      // ... and it re-requested the last page too.
+      await waitFor(() => expect(lastPageCalls()).toBeGreaterThan(lastBefore));
+      await waitFor(() => expect(screen.getByText('a-new')).toBeInTheDocument());
+      expect(screen.getByText('a-first')).toBeInTheDocument();
+      expect(screen.getByText('a-second')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('failed load → error with Retry, never "No audit events"; Retry recovers', async () => {
+    let fail = true;
+    handler = () => fail
+      ? json(502, { error: 'GATEWAY_UNREACHABLE' })
+      : json(200, { events: [auditEv(1, 'tool_ok')], next_cursor: null });
+
+    const { container } = render(<AuditTable filters={{}} />, { wrapper: Wrapper });
+    const seen = watchText(container);
+
+    await screen.findByText("Couldn't load the audit log");
+    fail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('tool_ok');
+    expect(seen.some(t => t.includes('No audit events'))).toBe(false);
+  });
+
+  it('a filter change starts at page 1 (no cursor carried over)', async () => {
+    handler = (url) => {
+      const tool = url.searchParams.get('tool_name');
+      const cursor = url.searchParams.get('cursor');
+      if (tool === 'a' && !cursor) return json(200, { events: [auditEv(1, 'a-first')], next_cursor: 'a-c1' });
+      if (tool === 'a' && cursor === 'a-c1') return json(200, { events: [auditEv(2, 'a-second')], next_cursor: null });
+      if (tool === 'b') return json(200, { events: [auditEv(3, 'b-first')], next_cursor: null });
+      throw new Error(`unexpected ${url.toString()}`);
+    };
+
+    const { rerender } = render(<AuditTable filters={{ tool_name: 'a' }} />, { wrapper: Wrapper });
+    await screen.findByText('a-first');
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await screen.findByText('a-second');
+
+    rerender(<AuditTable filters={{ tool_name: 'b' }} />);
+    await screen.findByText('b-first');
+    const bCalls = calls().filter(u => u.searchParams.get('tool_name') === 'b');
+    expect(bCalls.length).toBeGreaterThan(0);
+    expect(bCalls.every(u => !u.searchParams.has('cursor'))).toBe(true);
+    expect(screen.queryByText('a-first')).not.toBeInTheDocument();
+  });
+
+  it('filter A, then B, then straight back to A → A rows show, never "No audit events"', async () => {
+    let releaseB: () => void = () => {};
+    handler = (url) => {
+      const tool = url.searchParams.get('tool_name');
+      if (tool === 'a') return json(200, { events: [auditEv(1, 'a-row')], next_cursor: null });
+      if (tool === 'b') {
+        // B is slow: it answers only after we have switched back to A.
+        return new Promise<Response>(resolve => {
+          releaseB = () => resolve(json(200, { events: [auditEv(2, 'b-row')], next_cursor: null }));
+        });
+      }
+      throw new Error(`unexpected ${url.toString()}`);
+    };
+
+    const { container, rerender } = render(<AuditTable filters={{ tool_name: 'a' }} />, { wrapper: Wrapper });
+    const seen = watchText(container);
+    await screen.findByText('a-row');
+
+    rerender(<AuditTable filters={{ tool_name: 'b' }} />);
+    rerender(<AuditTable filters={{ tool_name: 'a' }} />);
+    await screen.findByText('a-row');
+
+    // Let B's late answer land; A must still be what's shown.
+    await act(async () => { releaseB(); await Promise.resolve(); });
+    await waitFor(() => expect(screen.getByText('a-row')).toBeInTheDocument());
+    expect(screen.queryByText('b-row')).not.toBeInTheDocument();
+    expect(seen.some(t => t.includes('No audit events'))).toBe(false);
+  });
+});

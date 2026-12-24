@@ -1,8 +1,9 @@
 'use client';
 
-import useSWR from 'swr';
-import { useState } from 'react';
+import useSWRInfinite from 'swr/infinite';
 import { auditSeverity } from '@/lib/auditSeverity';
+import { fetchJson } from '@/lib/fetchJson';
+import { LoadError } from '@/components/ui/LoadError';
 
 interface AuditEvent {
   seq_no: number;
@@ -43,42 +44,44 @@ const SEVERITY_CLASSES: Record<string, string> = {
   neutral:  'text-zinc-600 dark:text-zinc-400',
 };
 
-const fetcher = (url: string) => fetch(url).then(r => r.json()) as Promise<AuditResponse>;
-
 export function AuditTable({ filters }: { filters: Filters }) {
-  const [cursors, setCursors] = useState<string[]>([]);
-  const [allEvents, setAllEvents] = useState<AuditEvent[]>([]);
+  // Page keys are built from the filters, so a filter change gives a new first
+  // key and useSWRInfinite starts again at page 1; no cursor state to reset.
+  const getKey = (index: number, prev: AuditResponse | null): string | null => {
+    if (index === 0) return buildUrl(filters);
+    if (!prev?.next_cursor) return null;
+    return buildUrl(filters, prev.next_cursor);
+  };
 
-  const lastCursor = cursors[cursors.length - 1];
-  const url = buildUrl(filters, lastCursor);
+  const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<AuditResponse>(
+    getKey,
+    fetchJson<AuditResponse>,
+    // The log is oldest first, so new events land on the last loaded page:
+    // re-request every loaded page on refresh, not just page 1.
+    { refreshInterval: 30000, revalidateAll: true },
+  );
 
-  const { data: latestPage, isLoading } = useSWR<AuditResponse>(url, fetcher, {
-    refreshInterval: 30000,
-    onSuccess: (data) => {
-      if (!lastCursor) {
-        setAllEvents(data.events);
-      } else {
-        setAllEvents(prev => {
-          const existing = new Set(prev.map(e => e.seq_no));
-          const newEvents = data.events.filter(e => !existing.has(e.seq_no));
-          return [...prev, ...newEvents];
-        });
-      }
-    },
-  });
+  const allEvents = pages?.flatMap(p => p.events) ?? [];
+  const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
+  const isLoadingMore = !error && size > 0 && pages !== undefined && pages[size - 1] === undefined;
 
-  const nextCursor = latestPage?.next_cursor ?? null;
+  if (error && allEvents.length === 0) {
+    return <LoadError title="Couldn't load the audit log" error={error} onRetry={() => void mutate()} />;
+  }
 
-  if (isLoading && allEvents.length === 0) {
+  if (isLoading || pages === undefined) {
     return <div className="text-sm text-zinc-500 dark:text-zinc-400 py-4">Loading…</div>;
   }
 
-  if (!isLoading && allEvents.length === 0) {
+  if (allEvents.length === 0) {
     return <div className="text-sm text-zinc-500 dark:text-zinc-400 py-4">No audit events.</div>;
   }
 
   return (
     <div>
+      {error && (
+        <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} />
+      )}
       <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden">
         <table className="w-full text-sm">
           <thead className="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
@@ -110,13 +113,14 @@ export function AuditTable({ filters }: { filters: Filters }) {
           </tbody>
         </table>
       </div>
-      {nextCursor && (
+      {nextCursor && !error && (
         <div className="mt-4 flex justify-center">
           <button
-            onClick={() => setCursors(prev => [...prev, nextCursor])}
+            onClick={() => void setSize(size + 1)}
+            disabled={isLoadingMore}
             className="rounded-md border border-zinc-300 dark:border-zinc-700 px-4 py-2 text-sm text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 motion-safe:transition-colors motion-safe:duration-150"
           >
-            Load more
+            {isLoadingMore ? 'Loading…' : 'Load more'}
           </button>
         </div>
       )}

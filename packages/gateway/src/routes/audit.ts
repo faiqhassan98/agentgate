@@ -3,6 +3,9 @@ import type { Pool } from 'pg';
 import { requireRole } from '../auth/middleware';
 import { AUDIT_EVENT_TYPES } from '../audit/chain';
 
+// Correlation ids are randomUUID() values. Fixed-length pattern, no unbounded quantifiers.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // ---------------------------------------------------------------------------
 // Cursor helpers
 // ---------------------------------------------------------------------------
@@ -40,6 +43,7 @@ export function auditRouter(pool: Pool): express.Router {
       const toolName  = q['tool_name'];
       const actorId   = q['actor_id'];
       const eventType = q['event_type'];
+      const correlationId = q['correlation_id'];
       const limitRaw  = q['limit'];
       const cursorRaw = q['cursor'];
 
@@ -58,6 +62,15 @@ export function auditRouter(pool: Pool): express.Router {
           error: 'INVALID_FIELD',
           field: 'event_type',
           detail: `must be one of: ${[...AUDIT_EVENT_TYPES].join(', ')}`,
+        });
+        return;
+      }
+
+      if (correlationId !== undefined && (typeof correlationId !== 'string' || !UUID_RE.test(correlationId))) {
+        res.status(400).json({
+          error: 'INVALID_FIELD',
+          field: 'correlation_id',
+          detail: 'must be a UUID',
         });
         return;
       }
@@ -89,9 +102,15 @@ export function auditRouter(pool: Pool): express.Router {
            AND ($2::varchar IS NULL OR tool_name = $2)
            AND ($3::varchar IS NULL OR actor_id = $3)
            AND ($4::varchar IS NULL OR event_type = $4)
+           -- Unknown correlation_id: the subquery yields NULL, "= NULL" matches
+           -- nothing, so the result is empty (never the unfiltered log). A run
+           -- removed by retention also returns empty here.
+           AND ($6::varchar IS NULL OR action_run_id =
+                (SELECT id FROM action_runs WHERE correlation_id = $6))
          ORDER BY seq_no ASC
          LIMIT $5`,
-        [cursorSeqNo, toolName ?? null, actorId ?? null, eventType ?? null, limitNum + 1],
+        [cursorSeqNo, toolName ?? null, actorId ?? null, eventType ?? null, limitNum + 1,
+         correlationId ?? null],
       );
 
       const hasMore = rows.length > limitNum;

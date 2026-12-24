@@ -1,7 +1,9 @@
 'use client';
 
-import { useState, useCallback } from 'react';
-import { AuditTimeline } from './AuditTimeline';
+import useSWR from 'swr';
+import { AuditTimeline, AuditTimelineSkeleton } from './AuditTimeline';
+import { LoadError } from '@/components/ui/LoadError';
+import { fetchRunAudit } from '@/lib/runAudit';
 import type { HistoryRun } from './HistoryTable';
 
 const RISK_TIER_BADGE: Record<1 | 2 | 3, string> = {
@@ -37,11 +39,14 @@ interface Props {
 }
 
 export function HistoryDetailPanel({ run, isOpen, onClose }: Props) {
-  const [proposedPayload, setProposedPayload] = useState<Record<string, unknown> | null>(null);
-
-  const handleProposedPayload = useCallback((payload: Record<string, unknown>) => {
-    setProposedPayload(prev => prev ?? payload);
-  }, []);
+  // Keyed by run: selecting another run starts from no data, so nothing from
+  // the previous run (timeline or payload) can carry over.
+  const { data: events, error, isLoading, mutate } = useSWR(
+    ['run-audit', run.correlation_id],
+    ([, id]: [string, string]) => fetchRunAudit(id),
+    { revalidateOnFocus: false },
+  );
+  const proposedPayload = events?.find(e => e.event_type === 'proposed')?.payload_redacted ?? null;
 
   const outcomeCls = OUTCOME_BADGE[run.current_state] ?? OUTCOME_BADGE['outcome_unknown']!;
 
@@ -127,7 +132,11 @@ export function HistoryDetailPanel({ run, isOpen, onClose }: Props) {
               Payload{' '}
               <span className="font-normal text-zinc-400 dark:text-zinc-500">(redacted — sensitive values HMAC-masked)</span>
             </div>
-            {proposedPayload ? (
+            {error ? (
+              <p className="text-xs text-zinc-400 dark:text-zinc-500 italic">Unavailable — see the error below.</p>
+            ) : isLoading || !events ? (
+              <div className="animate-pulse h-20 rounded-md bg-zinc-100 dark:bg-zinc-800" aria-label="Loading payload" />
+            ) : proposedPayload ? (
               <div>
                 <pre className="text-xs font-mono text-zinc-800 dark:text-zinc-200 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-md p-3 overflow-x-auto">
                   {JSON.stringify(proposedPayload, null, 2)}
@@ -140,21 +149,27 @@ export function HistoryDetailPanel({ run, isOpen, onClose }: Props) {
                 </button>
               </div>
             ) : (
-              <p className="text-xs text-zinc-400 dark:text-zinc-500 italic">
-                Loading from audit log…
-              </p>
+              <p className="text-xs text-zinc-400 dark:text-zinc-500 italic">No payload recorded.</p>
             )}
           </div>
 
-          {/* Audit timeline — also surfaces the payload via callback */}
+          {/* Audit timeline */}
           <div>
             <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-3">
               Audit timeline
             </div>
-            <AuditTimeline
-              correlationId={run.correlation_id}
-              onProposedPayload={handleProposedPayload}
-            />
+            {error ? (
+              <LoadError
+                compact
+                title="Couldn't load this run's audit trail"
+                error={error}
+                onRetry={() => void mutate()}
+              />
+            ) : isLoading || !events ? (
+              <AuditTimelineSkeleton />
+            ) : (
+              <AuditTimeline events={events} />
+            )}
           </div>
         </div>
       </div>
