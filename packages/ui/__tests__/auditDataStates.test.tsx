@@ -192,6 +192,10 @@ describe('ChainStatusBanner', () => {
     await screen.findByText(/Chain integrity: OK — head seq #42/);
     expect(screen.getByText(CHAIN_OK.note)).toBeInTheDocument();
     expect(screen.queryByText(/FAILED/)).not.toBeInTheDocument();
+    // Green tint and border when OK.
+    const banner = document.querySelector('[data-chain-status="ok"]')!;
+    expect(banner.className).toMatch(/\bbg-success\/10\b/);
+    expect(banner.className).toMatch(/\bborder-success\/40\b/);
   });
 });
 

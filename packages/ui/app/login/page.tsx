@@ -2,41 +2,42 @@
 
 import { useState, useEffect, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
-import { Spinner } from '@/components/ui/Spinner';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
+import { Wordmark } from '@/components/brand/Wordmark';
+import { Button } from '@/components/ui/Button';
 
 // ── Feature list icons ────────────────────────────────────────────────────────
 
 function IconCheck() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0 mt-0.5">
-      <path d="M3 8.5L6.5 12 13 5" stroke="#39ff6a" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="mt-0.5 shrink-0 text-success">
+      <path d="M3 8.5L6.5 12 13 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
     </svg>
   );
 }
 
 function IconShield() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0 mt-0.5">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="mt-0.5 shrink-0 text-success">
       {/* Pentagon-shield: flat shoulders, curved bottom point */}
       <path d="M8,1.5 L13.5,4 L13.5,9 C13.5,12.5 11,14.5 8,15.5 C5,14.5 2.5,12.5 2.5,9 L2.5,4 Z"
-        stroke="#39ff6a" strokeWidth="1.5" strokeLinejoin="round"/>
+        stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
     </svg>
   );
 }
 
 function IconDoc() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0 mt-0.5">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="mt-0.5 shrink-0 text-success">
       {/* Document body with dog-ear top-right corner */}
       <path d="M4,1.5 L10.5,1.5 L13.5,4.5 L13.5,14.5 L2.5,14.5 L2.5,1.5 Z"
-        stroke="#39ff6a" strokeWidth="1.4" strokeLinejoin="round"/>
+        stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"/>
       {/* Fold line */}
       <path d="M10.5,1.5 L10.5,4.5 L13.5,4.5"
-        stroke="#39ff6a" strokeWidth="1.4" strokeLinejoin="round"/>
+        stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"/>
       {/* Text lines */}
-      <path d="M5,7h5M5,9.5h5M5,12h3.5" stroke="#39ff6a" strokeWidth="1.2" strokeLinecap="round"/>
+      <path d="M5,7h5M5,9.5h5M5,12h3.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/>
     </svg>
   );
 }
@@ -53,9 +54,8 @@ function FlowLines() {
     >
       <defs>
         <linearGradient id="flowGradient" x1="0" y1="0" x2="1000" y2="1000" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#c026fc" />
-          <stop offset="50%" stopColor="#6d28d9" />
-          <stop offset="100%" stopColor="#3a6186" />
+          <stop offset="0%" style={{ stopColor: 'rgb(var(--brand-magenta))' }} />
+          <stop offset="100%" style={{ stopColor: 'rgb(var(--brand-violet))' }} />
         </linearGradient>
         <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
           <feGaussianBlur stdDeviation="3" result="blur" />
@@ -159,21 +159,18 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="flex flex-col lg:flex-row h-screen overflow-hidden">
+    <div className="flex h-screen flex-col overflow-hidden lg:flex-row">
 
-        {/* ── Left panel: brand / story ──────────────────────────────────── */}
-        <div
-          className="relative overflow-hidden lg:w-[58%] h-20 lg:h-full"
-          style={{ background: '#09090b' }}
-        >
+        {/* ── Left panel: brand / story. Always dark: the `dark` class scopes the dark tokens here. ── */}
+        <div className="dark relative h-20 overflow-hidden bg-canvas lg:h-full lg:w-[58%]">
           {/* Gradient depth washes */}
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0"
             style={{
               background: [
-                'radial-gradient(ellipse 70% 60% at 5% 5%, rgba(109,40,217,0.18) 0%, transparent 60%)',
-                'radial-gradient(ellipse 60% 50% at 95% 95%, rgba(58,97,134,0.14) 0%, transparent 60%)',
+                'radial-gradient(ellipse 70% 60% at 5% 5%, rgb(var(--brand-violet) / 0.16) 0%, transparent 60%)',
+                'radial-gradient(ellipse 60% 50% at 95% 95%, rgb(var(--brand-magenta) / 0.12) 0%, transparent 60%)',
               ].join(', '),
             }}
           />
@@ -181,87 +178,70 @@ export default function LoginPage() {
           {/* SVG flow lines — desktop only, skipped entirely on mobile to avoid paint cost */}
           {isDesktop && <FlowLines />}
 
-          {/* Content layer */}
-          <div className="relative z-10 h-full flex flex-col justify-between p-6 lg:p-10">
-
-            {/* Wordmark — always visible (compact header on mobile, anchor on desktop) */}
-            {/* white on #09090b: 20.6:1 AAA ✓ */}
-            <div className="flex items-center h-8 lg:h-auto">
-              <span className="font-space-grotesk font-semibold tracking-[0.14em] text-[22px] text-white select-none">
-                PACTRA
-              </span>
+          <div className="relative z-10 flex h-full flex-col justify-between p-6 lg:p-10">
+            <div className="flex h-8 items-center lg:h-auto">
+              <Wordmark className="text-[22px]" />
             </div>
 
-            {/* Mid content — desktop only */}
-            <div className="hidden lg:flex flex-col justify-center flex-1 py-12">
-              {/* h1 unconstrained — bounded only by left panel width so the phrase reads naturally */}
-              {/* clamp scales headline between laptop and large-desktop widths without a breakpoint jump */}
+            <div className="hidden flex-1 flex-col justify-center py-12 lg:flex">
+              {/* Two fixed lines at lg+. The size tracks the column's content width
+                  (58vw minus 2 x 40px padding) so the longer line never wraps or
+                  reaches the edge. The longer line is about 14.5em wide in Bricolage
+                  semibold, so dividing by 16 fills about 91% of the column. */}
               <h1
-                className="font-space-grotesk font-semibold text-white leading-tight"
-                style={{ fontSize: 'clamp(32px, 3.5vw, 56px)' }}
+                data-login-headline
+                className="font-display font-semibold leading-tight text-fg"
+                style={{ fontSize: 'clamp(24px, calc((58vw - 80px) / 16), 60px)' }}
               >
-                Every action your agents take, verified before it runs.
+                <span className="block whitespace-nowrap">Every action your agents take,</span>
+                <span className="block whitespace-nowrap">verified before it runs.</span>
               </h1>
-              {/* zinc-400 on #09090b: 8.1:1 AAA ✓ */}
-              <p className="mt-4 text-base text-zinc-400 leading-relaxed max-w-[560px]">
+              <p className="mt-4 max-w-[560px] text-base leading-relaxed text-fg-muted">
                 Pactra is a policy gateway for AI tool calls — every action is evaluated
                 against deterministic rules, approved by a human, and chained into an
                 auditable log.
               </p>
-              {/* zinc-300 on #09090b: 14.1:1 AAA ✓; #39ff6a on #09090b: 15.4:1 AAA ✓ */}
-              <ul className="mt-8 space-y-4 max-w-[560px]">
-                <li className="flex items-start gap-3 text-base leading-relaxed text-zinc-300">
+              <ul className="mt-8 max-w-[560px] space-y-4">
+                <li className="flex items-start gap-3 text-base leading-relaxed text-fg">
                   <IconCheck />
                   Deterministic policy gates on every tool call
                 </li>
-                <li className="flex items-start gap-3 text-base leading-relaxed text-zinc-300">
+                <li className="flex items-start gap-3 text-base leading-relaxed text-fg">
                   <IconShield />
                   Approval bound to the exact payload hash + TTL
                 </li>
-                <li className="flex items-start gap-3 text-base leading-relaxed text-zinc-300">
+                <li className="flex items-start gap-3 text-base leading-relaxed text-fg">
                   <IconDoc />
                   HMAC-chained, tamper-evident audit log
                 </li>
               </ul>
             </div>
 
-            {/* Copyright — desktop only. zinc-500 on #09090b: 5.6:1 AA ✓ */}
-            <p className="hidden lg:block text-xs text-zinc-500 select-none">
+            <p className="hidden select-none text-xs text-fg-subtle lg:block">
               © 2026 Pactra. All rights reserved.
             </p>
           </div>
         </div>
 
-        {/* ── Right panel: form ──────────────────────────────────────────── */}
-        <div className="flex-1 lg:w-[42%] flex flex-col items-center justify-center bg-white dark:bg-zinc-950 relative overflow-y-auto">
-
-          {/* ThemeToggle — top-right of this panel */}
-          <div className="absolute top-4 right-4">
+        {/* ── Right panel: form (follows the chosen theme) ── */}
+        <div className="relative flex flex-1 flex-col items-center justify-center overflow-y-auto bg-surface lg:w-[42%]">
+          <div className="absolute right-4 top-4">
             <ThemeToggle />
           </div>
 
-          {/* Form container — max-width centers on wide viewports, full-width on narrow */}
           <div className="w-full max-w-[360px] px-4 py-8">
-
-            {/* Panel heading */}
-            {/* zinc-900 on white: 17.1:1 AAA ✓; zinc-50 on zinc-950: ~18.1:1 AAA ✓ */}
-            <h2 className="font-space-grotesk font-semibold text-4xl text-zinc-900 dark:text-zinc-50">
+            <h2 className="font-display text-4xl font-semibold text-fg">
               Welcome back
             </h2>
-            {/* zinc-500 on white: 4.6:1 AA ✓; zinc-400 on zinc-950: 8.1:1 AAA ✓ */}
-            <p className="mt-1 mb-6 text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="mb-6 mt-1 text-sm text-fg-muted">
               Sign in with your approver token to continue.
             </p>
 
             <form onSubmit={handleSubmit} className="space-y-6">
               <div>
-                <label
-                  htmlFor="token"
-                  className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1.5"
-                >
+                <label htmlFor="token" className="mb-1.5 block text-sm font-medium text-fg">
                   Approver token
                 </label>
-                {/* py-2.5: 40px height — passes WCAG 2.5.5 AA (24px min) ✓ */}
                 <input
                   id="token"
                   type="password"
@@ -269,30 +249,24 @@ export default function LoginPage() {
                   value={token}
                   onChange={e => setToken(e.target.value)}
                   required
-                  className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 px-3 py-2.5 text-sm font-mono text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 focus-visible:border-brand-500 dark:focus-visible:border-brand-300 motion-safe:transition-shadow motion-safe:duration-150"
+                  aria-describedby="token-hint"
+                  className="w-full rounded-md border border-line-strong bg-surface-2 px-3 py-2.5 font-mono text-sm text-fg focus:outline-none focus-visible:border-focus focus-visible:ring-2 focus-visible:ring-focus motion-safe:transition-shadow motion-safe:duration-150"
                 />
-                <p className="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+                <p id="token-hint" className="mt-1.5 text-xs text-fg-muted">
                   Enter the token from your .env file
                 </p>
               </div>
 
               {error && (
-                <p className="text-sm text-danger dark:text-danger-dark">{error}</p>
+                <p role="alert" className="text-sm text-danger">{error}</p>
               )}
 
-              {/* py-3: 44px height — meets WCAG 2.5.5 AAA touch target ✓ */}
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full inline-flex items-center justify-center gap-2 rounded bg-gradient-to-r from-violet-700 to-brand-700 hover:from-violet-600 hover:to-brand-600 text-white text-sm font-medium py-3 px-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 focus-visible:ring-offset-2 disabled:opacity-50 motion-safe:transition-[background,box-shadow] motion-safe:duration-200 motion-safe:hover:shadow-violet-glow"
-              >
-                {loading && <Spinner className="w-4 h-4" />}
+              <Button type="submit" variant="primary" size="lg" disabled={loading} loading={loading} className="w-full">
                 {loading ? 'Signing in…' : 'Sign in'}
-              </button>
+              </Button>
             </form>
 
-            {/* zinc-500 on white: 4.6:1 AA ✓; zinc-500 on zinc-950: 5.6:1 AA ✓ */}
-            <p className="mt-6 text-xs text-zinc-500 dark:text-zinc-500">
+            <p className="mt-6 text-xs text-fg-muted">
               Having trouble? Contact your workspace admin.
             </p>
           </div>

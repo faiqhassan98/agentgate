@@ -15,8 +15,8 @@ function renderValue(value: unknown, type: string | undefined): JSX.Element {
     return (
       <span className={`inline-block rounded px-1.5 py-0.5 text-xs font-medium font-mono ${
         value
-          ? 'bg-green-100 dark:bg-green-900/30 text-[#166534] dark:text-[#4ade80]'
-          : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400'
+          ? 'bg-success/10 text-success'
+          : 'bg-surface-2 text-fg-muted'
       }`}>
         {String(value)}
       </span>
@@ -25,17 +25,17 @@ function renderValue(value: unknown, type: string | undefined): JSX.Element {
   if (type === 'object' || (typeof value === 'object' && value !== null)) {
     return (
       <details className="mt-1">
-        <summary className="text-xs text-zinc-500 dark:text-zinc-400 cursor-pointer">
+        <summary className="cursor-pointer rounded text-xs text-fg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
           {'{...}'}
         </summary>
-        <pre className="mt-1 text-xs font-mono text-zinc-800 dark:text-zinc-200 bg-zinc-50 dark:bg-zinc-800 rounded p-2 overflow-x-auto">
+        <pre className="mt-1 overflow-x-auto rounded bg-surface-2 p-2 font-mono text-xs text-fg">
           {JSON.stringify(value, null, 2)}
         </pre>
       </details>
     );
   }
   return (
-    <span className="text-zinc-800 dark:text-zinc-200 text-sm font-mono">
+    <span className="font-mono text-sm text-fg">
       {String(value ?? '')}
     </span>
   );
@@ -53,16 +53,16 @@ export function SchemaFieldRenderer({ schema, payload }: Props) {
         return (
           <div key={key} className="flex flex-col gap-0.5">
             <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400 font-mono">
+              <span className="font-mono text-xs font-medium text-fg-muted">
                 {key}
               </span>
               {isUnrecognized && (
-                <span className="inline-block rounded px-1.5 py-0.5 text-xs font-medium bg-amber-100 dark:bg-amber-900/30 text-[#92400e] dark:text-[#fbbf24]">
+                <span className="inline-block rounded bg-warning/10 px-1.5 py-0.5 text-xs font-medium text-warning">
                   unrecognized field
                 </span>
               )}
               {fieldDef?.description && (
-                <span className="text-xs text-zinc-400 dark:text-zinc-500">
+                <span className="text-xs text-fg-subtle">
                   {fieldDef.description}
                 </span>
               )}

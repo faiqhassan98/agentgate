@@ -131,4 +131,30 @@ describe('DestructiveConfirm', () => {
     );
     expect(screen.getByLabelText(/rejection note/i)).toHaveAttribute('maxLength', '500');
   });
+
+  it('Approve uses the danger button with a warning icon, and keeps its label', async () => {
+    const user = userEvent.setup();
+    render(
+      <DestructiveConfirm
+        toolName="delete_bucket"
+        bindingHash="abc"
+        onApprove={mockApprove}
+        onReject={mockReject}
+        disabled={false}
+      />
+    );
+    const approve = screen.getByRole('button', { name: 'Approve' });
+    expect(approve).toHaveAttribute('data-variant', 'danger');
+    expect(approve.className).toContain('bg-danger');
+    expect(approve.className).not.toContain('shadow-glow');
+    const icon = approve.querySelector('svg[data-icon="warning"]');
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute('aria-hidden', 'true');
+    // Type-to-confirm still gates it.
+    expect(approve).toBeDisabled();
+    await user.type(screen.getByLabelText(/type the tool name/i), 'delete_bucket');
+    expect(approve).not.toBeDisabled();
+    // Reject stays a plain secondary button.
+    expect(screen.getByRole('button', { name: /reject/i })).toHaveAttribute('data-variant', 'secondary');
+  });
 });

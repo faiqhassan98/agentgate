@@ -1,17 +1,21 @@
-export type AuditSeverity = 'critical' | 'warning' | 'info' | 'neutral';
+export type AuditSeverity = 'danger' | 'warning' | 'success' | 'neutral';
 
-const CRITICAL = new Set(['approval_hash_mismatch']);
+// Needs a look: the outcome is uncertain or the request didn't match what was approved.
 const WARNING = new Set([
+  'escalated',
+  'outcome_unknown',
+  'approval_hash_mismatch',
   'idempotency_mismatch',
   'idempotency_mismatch_capped',
-  'outcome_unknown',
-  'failed',
 ]);
-const INFO = new Set(['blocked', 'escalated', 'rejected', 'expired']);
+// The action did not happen.
+const DANGER = new Set(['rejected', 'blocked', 'failed']);
+// The action went ahead.
+const SUCCESS = new Set(['approved', 'executed']);
 
 export function auditSeverity(eventType: string): AuditSeverity {
-  if (CRITICAL.has(eventType)) return 'critical';
   if (WARNING.has(eventType)) return 'warning';
-  if (INFO.has(eventType)) return 'info';
+  if (DANGER.has(eventType)) return 'danger';
+  if (SUCCESS.has(eventType)) return 'success';
   return 'neutral';
 }

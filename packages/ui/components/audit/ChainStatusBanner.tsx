@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import useSWR from 'swr';
 import { fetchJson, FetchError } from '@/lib/fetchJson';
 import { LoadError } from '@/components/ui/LoadError';
+import { Skeleton } from '@/components/ui/Skeleton';
 
 interface ChainStatus {
   head_seq_no: number;
@@ -17,8 +18,11 @@ interface ChainStatus {
 
 function FailedBanner({ children }: { children: ReactNode }) {
   return (
-    <div role="alert" className="w-full rounded-md bg-red-700 px-4 py-3 text-sm text-white font-bold">
-      ⚠ {children} Run verify-chain CLI immediately.
+    <div role="alert" className="flex w-full items-start gap-2.5 rounded-lg border border-danger/50 bg-danger/10 px-4 py-3 text-sm font-semibold text-danger">
+      <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="mt-0.5 shrink-0">
+        <path d="M10 2 2 17h16L10 2Z" /><path d="M10 8v4M10 15h.01" />
+      </svg>
+      <p>{children} Run verify-chain CLI immediately.</p>
     </div>
   );
 }
@@ -47,7 +51,7 @@ export function ChainStatusBanner() {
     );
   }
 
-  if (isLoading || !data) return null;
+  if (isLoading || !data) return <Skeleton className="h-12 w-full rounded-lg" />;
 
   if (data.head_matches_events_table === false) {
     return <FailedBanner>Chain integrity check FAILED at seq #{data.head_seq_no}.</FailedBanner>;
@@ -55,14 +59,19 @@ export function ChainStatusBanner() {
 
   if (data.head_matches_events_table === true) {
     return (
-      <div className="w-full rounded-md bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 px-4 py-3 text-sm text-zinc-700 dark:text-zinc-300">
+      <div data-chain-status="ok" className="flex w-full items-start gap-2.5 rounded-lg border border-success/40 bg-success/10 px-4 py-3 text-sm text-fg">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true" className="mt-0.5 shrink-0 text-success">
+          <path d="M4 10.5 8 14.5 16 5.5" />
+        </svg>
+        <div>
         <p>
           Chain integrity: OK — head seq #{data.head_seq_no}
           {data.head_event_type && ` (${data.head_event_type})`}
         </p>
         {data.note && (
-          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">{data.note}</p>
+          <p className="mt-1 text-xs text-fg-muted">{data.note}</p>
         )}
+        </div>
       </div>
     );
   }

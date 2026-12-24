@@ -38,21 +38,24 @@ export function AuditFilters() {
         <input
           type="text"
           placeholder="Tool name"
+          aria-label="Filter by tool name"
           value={toolName}
           onChange={e => setToolName(e.target.value)}
-          className="rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-1.5 text-sm text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300"
+          className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
         />
         <input
           type="text"
           placeholder="Actor ID"
+          aria-label="Filter by actor ID"
           value={actorId}
           onChange={e => setActorId(e.target.value)}
-          className="rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-1.5 text-sm text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300"
+          className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
         />
         <select
+          aria-label="Filter by event type"
           value={eventType}
           onChange={e => setEventType(e.target.value)}
-          className="rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-1.5 text-sm text-zinc-900 dark:text-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300"
+          className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
         >
           <option value="">All event types</option>
           {EVENT_TYPES.map(et => (

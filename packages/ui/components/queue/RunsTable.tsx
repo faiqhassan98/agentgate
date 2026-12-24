@@ -5,7 +5,12 @@ import { useState, useRef } from 'react';
 import { RunRow } from './RunRow';
 import { ActionDetailPanel } from './ActionDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
+import { Button } from '@/components/ui/Button';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { Skeleton } from '@/components/ui/Skeleton';
+import { Table, TBody, TH, THead } from '@/components/ui/Table';
 import { assertOk, fetchJson } from '@/lib/fetchJson';
+import { findRowOpener } from '@/lib/runDisplay';
 
 interface CatalogTool {
   name: string;
@@ -67,7 +72,7 @@ function SkeletonRows() {
         <tr key={i} className="border-l-4 border-l-transparent">
           {[...Array(6)].map((_, j) => (
             <td key={j} className="px-4 py-3">
-              <div className={`animate-pulse rounded bg-zinc-100 dark:bg-zinc-800 h-4 ${j === 0 ? 'w-32' : j === 1 ? 'w-24' : j === 4 ? 'w-28' : 'w-12'}`} />
+              <Skeleton className={`h-4 ${j === 0 ? 'w-32' : j === 1 ? 'w-24' : j === 4 ? 'w-28' : 'w-12'}`} />
             </td>
           ))}
         </tr>
@@ -76,24 +81,11 @@ function SkeletonRows() {
   );
 }
 
-function EmptyState() {
-  return (
-    <div className="flex flex-col items-center justify-center py-16 px-4">
-      <svg
-        className="w-10 h-10 text-zinc-300 dark:text-zinc-700 mb-4"
-        fill="none"
-        viewBox="0 0 24 24"
-        stroke="currentColor"
-        strokeWidth={1.5}
-        aria-hidden="true"
-      >
-        <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
-      </svg>
-      <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">Queue is clear</p>
-      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-500">No actions are pending approval right now</p>
-    </div>
-  );
-}
+const QUEUE_EMPTY_ICON = (
+  <svg className="h-10 w-10" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+    <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+  </svg>
+);
 
 export function RunsTable() {
   const { blockedTools, catalogError, retryCatalog } = useBlockedTools();
@@ -156,7 +148,7 @@ export function RunsTable() {
       )}
 
       {blockedTools.length > 0 && (
-        <div className="mb-4 rounded-md border-l-4 border-warning dark:border-warning-dark bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-sm text-warning dark:text-warning-dark">
+        <div className="mb-4 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
           The following tools have no allowlisted resources and will block every write/destructive
           action:{' '}
           <span className="font-mono font-medium">{blockedTools.join(', ')}</span>.{' '}
@@ -164,62 +156,55 @@ export function RunsTable() {
         </div>
       )}
 
-      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 shadow-card dark:shadow-none overflow-hidden">
-        <table className="w-full text-sm">
-          <thead className="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
+      <Table>
+        <THead>
+          <tr>
+            <TH>Tool</TH>
+            <TH>Actor</TH>
+            <TH>Risk</TH>
+            <TH>TTL</TH>
+            <TH>Created</TH>
+            <TH>Votes</TH>
+          </tr>
+        </THead>
+        <TBody>
+          {runsError !== undefined && runs.length === 0 ? (
             <tr>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Tool</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Actor</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Risk</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">TTL</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Created</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Votes</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-            {runsError !== undefined && runs.length === 0 ? (
-              <tr>
-                <td colSpan={6}>
-                  <LoadError
-                    title="Could not load the approval queue."
-                    error={runsError}
-                    onRetry={() => { void retryRuns(); }}
-                  />
-                </td>
-              </tr>
-            ) : isLoading && runs.length === 0 ? (
-              <SkeletonRows />
-            ) : runs.length === 0 ? (
-              <tr>
-                <td colSpan={6}>
-                  <EmptyState />
-                </td>
-              </tr>
-            ) : (
-              runs.map(run => (
-                <RunRow
-                  key={run.id}
-                  run={run}
-                  serverDate={serverDateRef.current}
-                  fetchStart={fetchStartRef.current}
-                  clientReceiveTime={clientReceiveRef.current}
-                  isSelected={selectedRun?.correlation_id === run.correlation_id}
-                  onClick={() => openPanel(run)}
+              <td colSpan={6}>
+                <LoadError
+                  title="Could not load the approval queue."
+                  error={runsError}
+                  onRetry={() => { void retryRuns(); }}
                 />
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+              </td>
+            </tr>
+          ) : isLoading && runs.length === 0 ? (
+            <SkeletonRows />
+          ) : runs.length === 0 ? (
+            <tr>
+              <td colSpan={6}>
+                <EmptyState icon={QUEUE_EMPTY_ICON} title="Queue is clear" description="No actions are pending approval right now" />
+              </td>
+            </tr>
+          ) : (
+            runs.map(run => (
+              <RunRow
+                key={run.id}
+                run={run}
+                serverDate={serverDateRef.current}
+                fetchStart={fetchStartRef.current}
+                clientReceiveTime={clientReceiveRef.current}
+                isSelected={selectedRun?.correlation_id === run.correlation_id}
+                onClick={() => openPanel(run)}
+              />
+            ))
+          )}
+        </TBody>
+      </Table>
 
       {nextCursor && (
         <div className="mt-4 flex justify-center">
-          <button
-            onClick={() => setCursors(prev => [...prev, nextCursor])}
-            className="rounded-md border border-zinc-300 dark:border-zinc-700 px-4 py-2 text-sm text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:focus-visible:ring-brand-300 motion-safe:transition-colors motion-safe:duration-150"
-          >
-            Load more
-          </button>
+          <Button onClick={() => setCursors(prev => [...prev, nextCursor])}>Load more</Button>
         </div>
       )}
 
@@ -229,6 +214,7 @@ export function RunsTable() {
           run={selectedRun}
           isOpen={panelOpen}
           onClose={closePanel}
+          returnFocus={() => findRowOpener(selectedRun.correlation_id)}
         />
       )}
     </div>

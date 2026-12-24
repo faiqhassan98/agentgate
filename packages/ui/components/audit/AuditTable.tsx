@@ -1,9 +1,14 @@
 'use client';
 
 import useSWRInfinite from 'swr/infinite';
-import { auditSeverity } from '@/lib/auditSeverity';
+import { auditSeverity, type AuditSeverity } from '@/lib/auditSeverity';
 import { fetchJson } from '@/lib/fetchJson';
 import { LoadError } from '@/components/ui/LoadError';
+import { Button } from '@/components/ui/Button';
+import { Card } from '@/components/ui/Card';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { Skeleton } from '@/components/ui/Skeleton';
+import { Table, TBody, TD, TH, THead } from '@/components/ui/Table';
 
 interface AuditEvent {
   seq_no: number;
@@ -41,12 +46,26 @@ function buildUrl(filters: Filters, cursor?: string): string {
   return `/api/audit${qs ? `?${qs}` : ''}`;
 }
 
-const SEVERITY_CLASSES: Record<string, string> = {
-  critical: 'text-[#991b1b] dark:text-[#f87171] font-semibold',
-  warning:  'text-[#92400e] dark:text-[#fbbf24]',
-  info:     'text-[#1e40af] dark:text-[#60a5fa]',
-  neutral:  'text-zinc-600 dark:text-zinc-400',
+const SEVERITY_CLASSES: Record<AuditSeverity, string> = {
+  danger:  'text-danger font-semibold',
+  warning: 'text-warning font-semibold',
+  success: 'text-success',
+  neutral: 'text-fg-muted',
 };
+
+function AuditHead() {
+  return (
+    <THead>
+      <tr>
+        <TH className="font-mono">Seq</TH>
+        <TH>Event type</TH>
+        <TH>Tool</TH>
+        <TH>Actor</TH>
+        <TH>Time</TH>
+      </tr>
+    </THead>
+  );
+}
 
 export function AuditTable({ filters }: { filters: Filters }) {
   // Page keys are built from the filters, so a filter change gives a new first
@@ -72,11 +91,28 @@ export function AuditTable({ filters }: { filters: Filters }) {
   }
 
   if (isLoading || pages === undefined) {
-    return <div className="text-sm text-zinc-500 dark:text-zinc-400 py-4">Loading…</div>;
+    return (
+      <Table aria-busy="true" aria-label="Loading audit log">
+        <AuditHead />
+        <TBody>
+          {[...Array(6)].map((_, i) => (
+            <tr key={i}>
+              {[...Array(5)].map((_, j) => (
+                <td key={j} className="px-4 py-3"><Skeleton className={`h-3.5 ${j === 0 ? 'w-8' : j === 1 ? 'w-32' : 'w-24'}`} /></td>
+              ))}
+            </tr>
+          ))}
+        </TBody>
+      </Table>
+    );
   }
 
   if (allEvents.length === 0) {
-    return <div className="text-sm text-zinc-500 dark:text-zinc-400 py-4">No audit events.</div>;
+    return (
+      <Card>
+        <EmptyState title="No audit events." description="Nothing matches these filters yet." />
+      </Card>
+    );
   }
 
   return (
@@ -84,46 +120,28 @@ export function AuditTable({ filters }: { filters: Filters }) {
       {error && (
         <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} />
       )}
-      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden">
-        <table className="w-full text-sm">
-          <thead className="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
-            <tr>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400 font-mono">seq</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Event type</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Tool</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Actor</th>
-              <th className="px-4 py-3 text-left font-medium text-zinc-600 dark:text-zinc-400">Time</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-            {allEvents.map(ev => {
-              const sev = auditSeverity(ev.event_type);
-              return (
-                <tr key={ev.seq_no} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
-                  <td className="px-4 py-3 font-mono text-xs text-zinc-500 dark:text-zinc-400">{ev.seq_no}</td>
-                  <td className={`px-4 py-3 font-mono text-xs ${SEVERITY_CLASSES[sev]}`}>
-                    {ev.event_type}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-zinc-700 dark:text-zinc-300">{ev.tool_name}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-zinc-600 dark:text-zinc-400">{ev.actor_id}</td>
-                  <td className="px-4 py-3 text-xs text-zinc-500 dark:text-zinc-400">
-                    {new Date(ev.created_at).toLocaleString()}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+      <Table>
+        <AuditHead />
+        <TBody>
+          {allEvents.map(ev => {
+            const sev = auditSeverity(ev.event_type);
+            return (
+              <tr key={ev.seq_no} className="hover:bg-surface-2">
+                <TD className="font-mono text-xs text-fg-subtle">{ev.seq_no}</TD>
+                <TD className={`font-mono text-xs ${SEVERITY_CLASSES[sev]}`}>{ev.event_type}</TD>
+                <TD className="font-mono text-xs text-fg">{ev.tool_name}</TD>
+                <TD className="font-mono text-xs text-fg-muted">{ev.actor_id}</TD>
+                <TD className="text-xs text-fg-muted">{new Date(ev.created_at).toLocaleString()}</TD>
+              </tr>
+            );
+          })}
+        </TBody>
+      </Table>
       {nextCursor && !error && (
         <div className="mt-4 flex justify-center">
-          <button
-            onClick={() => void setSize(size + 1)}
-            disabled={isLoadingMore}
-            className="rounded-md border border-zinc-300 dark:border-zinc-700 px-4 py-2 text-sm text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 motion-safe:transition-colors motion-safe:duration-150"
-          >
+          <Button onClick={() => void setSize(size + 1)} disabled={isLoadingMore}>
             {isLoadingMore ? 'Loading…' : 'Load more'}
-          </button>
+          </Button>
         </div>
       )}
     </div>
