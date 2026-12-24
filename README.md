@@ -92,23 +92,30 @@ Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOK
 
 **Seed a pending run for smoke testing**
 
+The default catalog (`packages/gateway/config/tools.json`) is deny-all: `get_issue` has no `resourceAllowlist` and `create_pull_request` / `close_issue` have `[]`, and both mean every call is blocked with `BLOCKED_RESOURCE_NOT_ALLOWED` before it reaches the queue. To try the approval flow locally, start the gateway with the demo catalog, which allowlists `demo-org/demo-repo` for all three tools:
+
+```bash
+cd packages/gateway
+CATALOG_PATH="$PWD/config/tools.demo.json" npm start
+```
+
+Then seed a write, which always escalates to a human:
+
 ```bash
 # Replace <AGENT_TOKEN> with the value from your gateway .env.
-# The tool name must match an entry in packages/gateway/config/tools.json.
 curl -s -X POST http://localhost:3000/actions \
   -H "Authorization: Bearer <AGENT_TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"idempotency_key":"smoke-1","tool_name":"get_issue","payload":{"owner":"demo-org","repo":"demo-repo","number":1}}' \
+  -d '{"idempotency_key":"smoke-1","tool_name":"create_pull_request","payload":{"owner":"demo-org","repo":"demo-repo","title":"Smoke test","head":"feature","base":"main"}}' \
   | jq .
 ```
 
-The run will appear in the pending queue in the UI within 5 seconds (SWR poll interval).
+It returns `202` with `status: "pending_approval"` and appears in the pending queue in the UI within 5 seconds (SWR poll interval).
 
-> **Note:** `create_pull_request` and `close_issue` have an empty `resourceAllowlist` by default (deny-all until explicitly configured). Seeding an action with either of those tools returns `BLOCKED_RESOURCE_NOT_ALLOWED` immediately and the run never reaches `pending_approval` — the queue stays empty. To test the approval flow locally, either use `get_issue` (which has no allowlist — allow-all) or add an entry to `config/tools.json`:
-> ```json
-> "resourceAllowlist": ["your-org/your-repo"]
-> ```
-> The pending-queue page shows a banner naming any tools that are currently blocked this way.
+- `get_issue` is a read: against `demo-org/demo-repo` it is auto-allowed and goes straight to `executing`, so it never appears in the queue.
+- With `EXECUTOR_ENABLED=false`, an approved run stays `approved`; nothing is sent to GitHub.
+- `demo-org/demo-repo` isn't a real repo to write to, so with the executor on, approving that run ends as `failed` with a GitHub error; use your own test repo to see it succeed.
+- To use your own repo, copy the catalog, add it to `resourceAllowlist` (exact match, e.g. `"your-org/your-repo"`), and point `CATALOG_PATH` at the copy. Don't commit personal repos to `config/tools.json`.
 
 **Optional: set up the `verifier_dev` login for `verify-chain` CLI testing**
 

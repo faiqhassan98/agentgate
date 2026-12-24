@@ -257,6 +257,8 @@ export class ToolCatalog {
   /**
    * Logs a structured warning for every registered tool that declares
    * resourceField or resourceKey but has a missing or empty resourceAllowlist.
+   * resourceAllowlistRule treats that as deny-all, so every call to such a tool is
+   * blocked with BLOCKED_RESOURCE_NOT_ALLOWED until an allowlist is configured.
    * Call once at boot after all tools are registered.
    */
   warnIfMissingAllowlist(): void {
@@ -269,7 +271,7 @@ export class ToolCatalog {
     if (tools.length > 0) {
       console.warn(JSON.stringify({
         level: 'warn',
-        msg: 'tools with resourceField/resourceKey but no resourceAllowlist (allowlist enforcement disabled)',
+        msg: 'tools with resourceField/resourceKey but no resourceAllowlist: all calls to these tools will be blocked (BLOCKED_RESOURCE_NOT_ALLOWED) until an allowlist is configured',
         tools,
       }));
     }

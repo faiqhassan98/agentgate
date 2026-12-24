@@ -863,9 +863,13 @@ describe('ToolCatalog.warnIfMissingAllowlist', () => {
       c.warnIfMissingAllowlist();
       expect(warnSpy).toHaveBeenCalledTimes(1);
       const arg = warnSpy.mock.calls[0]?.[0] as string;
-      const parsed = JSON.parse(arg) as { tools: string[] };
+      const parsed = JSON.parse(arg) as { tools: string[]; msg: string };
       expect(parsed.tools).toEqual(['needs_allowlist']);
       expect(parsed.tools).not.toContain('has_allowlist');
+      // The rule denies all calls when the allowlist is missing/empty; the warning must say so.
+      expect(parsed.msg).toContain('will be blocked');
+      expect(parsed.msg).toContain('BLOCKED_RESOURCE_NOT_ALLOWED');
+      expect(parsed.msg).not.toContain('enforcement disabled');
     } finally {
       warnSpy.mockRestore();
     }

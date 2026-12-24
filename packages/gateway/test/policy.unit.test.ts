@@ -6,6 +6,8 @@ import { resourceAllowlistRule } from '../src/policy/rules/resourceAllowlist';
 import { piiFieldCheckRule } from '../src/policy/rules/piiFieldCheck';
 import { advisorySignalRule } from '../src/policy/rules/advisorySignal';
 import { ToolCatalog } from '../src/tools/registry';
+import { loadCatalog } from '../src/tools/catalog';
+import { join } from 'node:path';
 import { ReasonCode } from '../src/errors/codes';
 import type { PolicyVerdict } from '../src/policy/types';
 
@@ -751,5 +753,35 @@ describe('ToolCatalog — duplicate and immutability', () => {
     const stored = localCatalog.lookup('_immut_allowlist');
     expect(stored?.resourceAllowlist).not.toContain('injected');
     localCatalog.clear();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resourceAllowlistRule against the shipped catalogs
+// ---------------------------------------------------------------------------
+describe('resourceAllowlistRule — shipped catalogs', () => {
+  const CONFIG_DIR = join(__dirname, '..', 'config');
+  const CALLS: Array<[string, Record<string, unknown>]> = [
+    ['get_issue',           { owner: 'octocat', repo: 'hello-world', number: 1 }],
+    ['create_pull_request', { owner: 'octocat', repo: 'hello-world', title: 't', head: 'h', base: 'main' }],
+    ['close_issue',         { owner: 'octocat', repo: 'hello-world', number: 1 }],
+  ];
+
+  it('config/tools.json: get_issue has no resourceAllowlist key (missing, not empty)', () => {
+    const def = loadCatalog(join(CONFIG_DIR, 'tools.json')).catalog.lookup('get_issue');
+    expect(def?.resourceKey).toBeDefined();
+    expect(def?.resourceAllowlist).toBeUndefined();
+  });
+
+  it.each(CALLS)('config/tools.json: %s with no allowlist entries → block BLOCKED_RESOURCE_NOT_ALLOWED', (tool, payload) => {
+    const { catalog: shipped } = loadCatalog(join(CONFIG_DIR, 'tools.json'));
+    const v = resourceAllowlistRule(tool, payload, shipped);
+    expect(v.outcome).toBe('block');
+    expect(v.reason).toBe(ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED);
+  });
+
+  it.each(CALLS)('config/tools.demo.json: %s on demo-org/demo-repo → allow', (tool, payload) => {
+    const { catalog: demo } = loadCatalog(join(CONFIG_DIR, 'tools.demo.json'));
+    expect(resourceAllowlistRule(tool, { ...payload, owner: 'demo-org', repo: 'demo-repo' }, demo).outcome).toBe('allow');
   });
 });
