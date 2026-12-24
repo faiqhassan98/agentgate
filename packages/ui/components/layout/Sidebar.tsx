@@ -2,10 +2,12 @@
 
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/cn';
 import { useDialogFocus } from '@/lib/useDialogFocus';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
+import { useToast } from '@/components/ui/Toast';
+import { hardNavigate } from '@/lib/hardNavigate';
 import { Wordmark } from '@/components/brand/Wordmark';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { Spinner } from '@/components/ui/Spinner';
@@ -81,24 +83,38 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
 }
 
 function SignOutButton({ collapsed }: { collapsed: boolean }) {
-  const router = useRouter();
-  const { show } = useBrandLoader();
+  const { show, hide } = useBrandLoader();
+  const toast = useToast();
   const [signingOut, setSigningOut] = useState(false);
+
+  // Back after signing out can restore this page from the bfcache with the
+  // button still in its "Signing out…" state.
+  useEffect(() => {
+    const onPageShow = (e: PageTransitionEvent) => { if (e.persisted) setSigningOut(false); };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, []);
 
   async function handleSignOut() {
     setSigningOut(true);
-    const start = Date.now();
-    show();
+    // No safety timeout: the loader stays up until /login replaces this page,
+    // however long logout and /login take, so the old page never flashes.
+    show({ untilUnload: true });
+    let ok = false;
     try {
-      await fetch('/api/auth/logout', { method: 'POST' });
-    } finally {
-      const elapsed = Date.now() - start;
-      // Navigate while overlay is still opaque; /login's mount effect calls hide()
-      setTimeout(() => {
-        router.push('/login');
-        setSigningOut(false);
-      }, Math.max(0, 900 - elapsed));
+      ok = (await fetch('/api/auth/logout', { method: 'POST' })).ok;
+    } catch {
+      ok = false;
     }
+    if (ok) {
+      // Full page load so client caches (router, SWR) are dropped too.
+      hardNavigate('/login');
+      return;
+    }
+    // The session is still active: stay here and say so.
+    hide();
+    setSigningOut(false);
+    toast.error('Sign out failed');
   }
 
   return (

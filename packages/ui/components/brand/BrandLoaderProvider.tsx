@@ -5,8 +5,17 @@ import { usePathname } from 'next/navigation';
 import { useTheme } from 'next-themes';
 import { BrandLoader } from './BrandLoader';
 
+export interface ShowOptions {
+  /**
+   * Keep the loader up until the document is replaced by a full page load
+   * (sign-out). No safety timeout: hiding early would flash the old page.
+   * The caller must hide() itself if it ends up not navigating.
+   */
+  untilUnload?: boolean;
+}
+
 interface BrandLoaderCtx {
-  show: (minHoldMs?: number) => void;
+  show: (opts?: ShowOptions) => void;
   hide: () => void;
 }
 
@@ -18,7 +27,7 @@ export function useBrandLoader() {
 
 /** Shortest time a show()n loader stays up, so a fast page change doesn't flicker. */
 export const LOADER_MIN_VISIBLE_MS = 300;
-/** Safety net: a show()n loader always goes away, even if navigation never lands. */
+/** Safety net for page changes: a show()n loader goes away even if navigation never lands. Not used with untilUnload. */
 export const LOADER_MAX_VISIBLE_MS = 8000;
 
 export function BrandLoaderProvider({ children }: { children: React.ReactNode }) {
@@ -58,16 +67,30 @@ export function BrandLoaderProvider({ children }: { children: React.ReactNode })
   }, []);
 
   // show(): sets visible, cancels initial-load timer so it can't race with caller's hide()
-  // minHoldMs is advisory — callers use it to know when to navigate + call hide()
-  const show = useCallback((_minHoldMs?: number) => {
+  const show = useCallback((opts?: ShowOptions) => {
     if (initialTimerRef.current) {
       clearTimeout(initialTimerRef.current);
       initialTimerRef.current = null;
     }
     clearTimers();
     shownAtRef.current = Date.now();
-    maxTimerRef.current = setTimeout(() => { clearTimers(); setVisible(false); }, LOADER_MAX_VISIBLE_MS);
+    if (!opts?.untilUnload) {
+      maxTimerRef.current = setTimeout(() => { clearTimers(); setVisible(false); }, LOADER_MAX_VISIBLE_MS);
+    }
     setVisible(true);
+  }, []);
+
+  // Back/forward cache: the browser can restore this page exactly as it was
+  // left, loader up included (e.g. Back after signing out). Take it down.
+  useEffect(() => {
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (!e.persisted) return;
+      clearTimers();
+      if (initialTimerRef.current) { clearTimeout(initialTimerRef.current); initialTimerRef.current = null; }
+      setVisible(false);
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
   }, []);
 
   // Any completed route change hides the loader, including when the new page

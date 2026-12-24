@@ -1,15 +1,21 @@
 'use client';
 
+import { cn } from '@/lib/cn';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 
-interface ToastItem { id: number; message: string }
+type Tone = 'success' | 'error';
+interface ToastItem { id: number; message: string; tone: Tone }
 
 interface ToastApi {
-  /** Success messages only; errors stay inline next to what failed. */
   success: (message: string) => void;
+  /**
+   * For failures with nowhere inline to show them (e.g. sign-out, whose button
+   * sits in the sidebar). Errors next to a form or table stay inline.
+   */
+  error: (message: string) => void;
 }
 
-const ToastCtx = createContext<ToastApi>({ success: () => {} });
+const ToastCtx = createContext<ToastApi>({ success: () => {}, error: () => {} });
 
 export function useToast(): ToastApi {
   return useContext(ToastCtx);
@@ -38,11 +44,22 @@ function Toast({ item, onDismiss }: { item: ToastItem; onDismiss: (id: number) =
       onMouseLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
-      className="pointer-events-auto flex items-start gap-3 rounded-lg border border-success/30 bg-surface px-4 py-3 text-sm text-fg shadow-panel"
+      data-toast={item.tone}
+      role={item.tone === 'error' ? 'alert' : undefined}
+      className={cn(
+        'pointer-events-auto flex items-start gap-3 rounded-lg border bg-surface px-4 py-3 text-sm text-fg shadow-panel',
+        item.tone === 'error' ? 'border-danger/40' : 'border-success/30',
+      )}
     >
-      <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true" className="mt-0.5 shrink-0 text-success">
-        <path d="M4 10.5 8 14.5 16 5.5" />
-      </svg>
+      {item.tone === 'error' ? (
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="mt-0.5 shrink-0 text-danger">
+          <path d="M10 2 2 17h16L10 2Z" /><path d="M10 8v4M10 15h.01" />
+        </svg>
+      ) : (
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true" className="mt-0.5 shrink-0 text-success">
+          <path d="M4 10.5 8 14.5 16 5.5" />
+        </svg>
+      )}
       <p className="flex-1">{item.message}</p>
       <button
         type="button"
@@ -63,20 +80,25 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const nextId = useRef(1);
 
   const dismiss = useCallback((id: number) => setItems(prev => prev.filter(t => t.id !== id)), []);
-  const success = useCallback((message: string) => {
+  const push = useCallback((tone: Tone, message: string) => {
     const id = nextId.current++;
-    setItems(prev => [...prev, { id, message }]);
+    setItems(prev => [...prev, { id, message, tone }]);
   }, []);
+  const success = useCallback((message: string) => push('success', message), [push]);
+  const error = useCallback((message: string) => push('error', message), [push]);
 
   return (
-    <ToastCtx.Provider value={{ success }}>
+    <ToastCtx.Provider value={{ success, error }}>
       {children}
-      <div
-        role="status"
-        aria-live="polite"
-        className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2"
-      >
-        {items.map(item => <Toast key={item.id} item={item} onDismiss={dismiss} />)}
+      <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2">
+        {/* Each error toast is its own role=alert, announced when it appears;
+            successes go through the polite status region. */}
+        <div className="flex flex-col gap-2">
+          {items.filter(i => i.tone === 'error').map(item => <Toast key={item.id} item={item} onDismiss={dismiss} />)}
+        </div>
+        <div role="status" aria-live="polite" className="flex flex-col gap-2">
+          {items.filter(i => i.tone === 'success').map(item => <Toast key={item.id} item={item} onDismiss={dismiss} />)}
+        </div>
       </div>
     </ToastCtx.Provider>
   );
