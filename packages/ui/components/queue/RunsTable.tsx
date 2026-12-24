@@ -1,7 +1,8 @@
 'use client';
 
 import useSWR from 'swr';
-import { useState, useRef } from 'react';
+import useSWRInfinite from 'swr/infinite';
+import { useState } from 'react';
 import { RunRow } from './RunRow';
 import { ActionDetailPanel } from './ActionDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
@@ -52,17 +53,51 @@ interface RunsResponse {
   next_cursor: string | null;
 }
 
-type FetchResult = { data: RunsResponse; fetchStart: number; clientReceiveTime: number };
+/** One page plus the timing of the request that fetched it, for that page's TTL countdowns. */
+export interface RunsPage {
+  data: RunsResponse;
+  serverDate: string | null;
+  fetchStart: number;
+  clientReceiveTime: number;
+}
 
-function buildFetcher(serverDateRef: React.MutableRefObject<string | null>) {
-  return async (url: string): Promise<FetchResult> => {
-    const fetchStart = Date.now();
-    const res = await assertOk(await fetch(url));
-    const clientReceiveTime = Date.now();
-    serverDateRef.current = res.headers.get('date');
-    const data = await res.json() as RunsResponse;
-    return { data, fetchStart, clientReceiveTime };
-  };
+async function fetchRunsPage(url: string): Promise<RunsPage> {
+  const fetchStart = Date.now();
+  const res = await assertOk(await fetch(url));
+  const clientReceiveTime = Date.now();
+  const serverDate = res.headers.get('date');
+  const data = await res.json() as RunsResponse;
+  return { data, serverDate, fetchStart, clientReceiveTime };
+}
+
+const QUEUE_URL = '/api/runs?state=pending_approval&limit=25';
+
+// Oldest first, keyset cursor on (created_at, id). Page N's key comes from page
+// N-1's next_cursor, and SWR rebuilds the keys from freshly fetched pages on
+// every refresh, so if a run leaves page 1 the later pages shift with it.
+export function queueKey(index: number, prev: RunsPage | null): string | null {
+  if (index === 0) return QUEUE_URL;
+  const cursor = prev?.data.next_cursor;
+  return cursor ? `${QUEUE_URL}&cursor=${encodeURIComponent(cursor)}` : null;
+}
+
+interface QueueRow {
+  run: Run;
+  page: RunsPage;
+}
+
+/** Pages in order, each run once (first sighting wins), with the page it came from. */
+function flattenPages(pages: RunsPage[] | undefined): QueueRow[] {
+  const seen = new Set<string>();
+  const rows: QueueRow[] = [];
+  for (const page of pages ?? []) {
+    for (const run of page.data.runs) {
+      if (seen.has(run.id)) continue;
+      seen.add(run.id);
+      rows.push({ run, page });
+    }
+  }
+  return rows;
 }
 
 function SkeletonRows() {
@@ -91,31 +126,24 @@ export function RunsTable() {
   const { blockedTools, catalogError, retryCatalog } = useBlockedTools();
   const [selectedRun, setSelectedRun] = useState<Run | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
-  const [cursors, setCursors] = useState<string[]>([]);
-  const serverDateRef = useRef<string | null>(null);
-  const fetchStartRef = useRef<number>(0);
-  const clientReceiveRef = useRef<number>(0);
-  const fetcher = buildFetcher(serverDateRef);
 
-  const lastCursor = cursors[cursors.length - 1];
-  const url = lastCursor
-    ? `/api/runs?state=pending_approval&limit=25&cursor=${encodeURIComponent(lastCursor)}`
-    : '/api/runs?state=pending_approval&limit=25';
-
-  const { data: swrData, error: runsError, isLoading, mutate: retryRuns } = useSWR<FetchResult>(
-    url,
-    fetcher,
+  const { data: pages, error: runsError, isLoading, size, setSize, mutate: retryRuns } = useSWRInfinite<RunsPage>(
+    queueKey,
+    fetchRunsPage,
     {
       refreshInterval: 5000,
-      onSuccess: (d) => {
-        fetchStartRef.current = d.fetchStart;
-        clientReceiveRef.current = d.clientReceiveTime;
-      },
+      // Runs can be decided or expire on any page, not just the first: refresh
+      // every loaded page so no decided run lingers and no pending run is skipped.
+      revalidateAll: true,
     },
   );
 
-  const runs = swrData?.data.runs ?? [];
-  const nextCursor = swrData?.data.next_cursor ?? null;
+  const rows = flattenPages(pages);
+  const runs = rows.map(r => r.run);
+  const nextCursor = pages?.[pages.length - 1]?.data.next_cursor ?? null;
+  // A page was asked for (Load more) but isn't there: still loading, or it failed.
+  const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
+  const loadMoreFailed = runsError !== undefined && morePending;
 
   function openPanel(run: Run) {
     setSelectedRun(run);
@@ -141,7 +169,9 @@ export function RunsTable() {
       {runsError !== undefined && runs.length > 0 && (
         <LoadError
           compact
-          title="Could not refresh the queue. Showing the last loaded results."
+          title={loadMoreFailed
+            ? 'Could not load more runs.'
+            : 'Could not refresh the queue. Showing the last loaded results.'}
           error={runsError}
           onRetry={() => { void retryRuns(); }}
         />
@@ -187,13 +217,13 @@ export function RunsTable() {
               </td>
             </tr>
           ) : (
-            runs.map(run => (
+            rows.map(({ run, page }) => (
               <RunRow
                 key={run.id}
                 run={run}
-                serverDate={serverDateRef.current}
-                fetchStart={fetchStartRef.current}
-                clientReceiveTime={clientReceiveRef.current}
+                serverDate={page.serverDate}
+                fetchStart={page.fetchStart}
+                clientReceiveTime={page.clientReceiveTime}
                 isSelected={selectedRun?.correlation_id === run.correlation_id}
                 onClick={() => openPanel(run)}
               />
@@ -202,9 +232,11 @@ export function RunsTable() {
         </TBody>
       </Table>
 
-      {nextCursor && (
+      {nextCursor && runsError === undefined && (
         <div className="mt-4 flex justify-center">
-          <Button onClick={() => setCursors(prev => [...prev, nextCursor])}>Load more</Button>
+          <Button onClick={() => void setSize(size + 1)} disabled={morePending}>
+            {morePending ? 'Loading…' : 'Load more'}
+          </Button>
         </div>
       )}
 

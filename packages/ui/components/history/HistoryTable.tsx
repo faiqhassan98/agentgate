@@ -1,6 +1,6 @@
 'use client';
 
-import useSWR from 'swr';
+import useSWRInfinite from 'swr/infinite';
 import { useState } from 'react';
 import { HistoryDetailPanel } from './HistoryDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
@@ -39,6 +39,30 @@ interface RunsResponse {
 
 const fetcher = (url: string) => fetchJson<RunsResponse>(url);
 
+const HISTORY_URL = `/api/runs?state=${TERMINAL_STATES}&sort=updated_at_desc&limit=25`;
+
+// Newest decision first, keyset cursor on (updated_at, id). Page N's key comes
+// from page N-1's next_cursor, so when page 1 is fetched again (Load more,
+// Retry) later pages follow its new cursor.
+export function historyKey(index: number, prev: RunsResponse | null): string | null {
+  if (index === 0) return HISTORY_URL;
+  return prev?.next_cursor ? `${HISTORY_URL}&cursor=${encodeURIComponent(prev.next_cursor)}` : null;
+}
+
+/** Pages in order, each run once. A run updated between page fetches can show up twice. */
+function flattenPages(pages: RunsResponse[] | undefined): HistoryRun[] {
+  const seen = new Set<string>();
+  const runs: HistoryRun[] = [];
+  for (const page of pages ?? []) {
+    for (const run of page.runs) {
+      if (seen.has(run.id)) continue;
+      seen.add(run.id);
+      runs.push(run);
+    }
+  }
+  return runs;
+}
+
 function formatAbsDate(iso: string): string {
   return new Date(iso).toLocaleString(undefined, {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
@@ -70,19 +94,15 @@ const HISTORY_EMPTY_ICON = (
 export function HistoryTable() {
   const [selectedRun, setSelectedRun] = useState<HistoryRun | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
-  const [cursors, setCursors] = useState<string[]>([]);
 
-  const lastCursor = cursors[cursors.length - 1];
-  const url = lastCursor
-    ? `/api/runs?state=${TERMINAL_STATES}&sort=updated_at_desc&limit=25&cursor=${encodeURIComponent(lastCursor)}`
-    : `/api/runs?state=${TERMINAL_STATES}&sort=updated_at_desc&limit=25`;
-
-  const { data, error, isLoading, mutate } = useSWR<RunsResponse>(url, fetcher, {
+  const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<RunsResponse>(historyKey, fetcher, {
     revalidateOnFocus: false,
   });
 
-  const runs = data?.runs ?? [];
-  const nextCursor = data?.next_cursor ?? null;
+  const runs = flattenPages(pages);
+  const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
+  const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
+  const loadMoreFailed = error !== undefined && morePending;
 
   function openPanel(run: HistoryRun) {
     setSelectedRun(run);
@@ -99,7 +119,9 @@ export function HistoryTable() {
       {error !== undefined && runs.length > 0 && (
         <LoadError
           compact
-          title="Could not refresh history. Showing the last loaded results."
+          title={loadMoreFailed
+            ? 'Could not load more decisions.'
+            : 'Could not refresh history. Showing the last loaded results.'}
           error={error}
           onRetry={() => { void mutate(); }}
         />
@@ -173,9 +195,11 @@ export function HistoryTable() {
         </TBody>
       </Table>
 
-      {nextCursor && (
+      {nextCursor && error === undefined && (
         <div className="mt-4 flex justify-center">
-          <Button onClick={() => setCursors(prev => [...prev, nextCursor])}>Load more</Button>
+          <Button onClick={() => void setSize(size + 1)} disabled={morePending}>
+            {morePending ? 'Loading…' : 'Load more'}
+          </Button>
         </div>
       )}
 

@@ -2,8 +2,9 @@ import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig, useSWRConfig } from 'swr';
+import { unstable_serialize } from 'swr/infinite';
 import type { ReactNode } from 'react';
-import { RunsTable } from '@/components/queue/RunsTable';
+import { RunsTable, queueKey } from '@/components/queue/RunsTable';
 import { HistoryTable } from '@/components/history/HistoryTable';
 import { ActionDetailPanel } from '@/components/queue/ActionDetailPanel';
 import { ToastProvider } from '@/components/ui/Toast';
@@ -11,11 +12,11 @@ import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
 
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 
-const QUEUE_KEY = '/api/runs?state=pending_approval&limit=25';
 let refreshQueue: () => Promise<unknown> = async () => {};
 function Refresher() {
   const { mutate } = useSWRConfig();
-  refreshQueue = () => mutate(QUEUE_KEY);
+  // The queue is a useSWRInfinite list; this is its cache key.
+  refreshQueue = () => mutate(unstable_serialize(queueKey));
   return null;
 }
 
