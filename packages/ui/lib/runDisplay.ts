@@ -32,6 +32,17 @@ export function findRowOpener(id: string): HTMLElement | null {
   return null;
 }
 
+/**
+ * The row opener now at position `index` (or the last one if the list got
+ * shorter). Rows never reorder, so after a run leaves the list this is the
+ * run that was below it. null when the list is empty.
+ */
+export function rowOpenerAt(index: number): HTMLElement | null {
+  const els = document.querySelectorAll<HTMLElement>('[data-row-open]');
+  if (els.length === 0 || index < 0) return null;
+  return els[Math.min(index, els.length - 1)] ?? null;
+}
+
 export const rowOpenButton =
   'rounded text-left font-mono hover:underline underline-offset-2 focus:outline-none ' +
   'focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-surface';

@@ -15,6 +15,7 @@ vi.mock('next/link', () => ({
 let mockPath = '/';
 
 import { RunsTable, queueKey } from '@/components/queue/RunsTable';
+import { AUTO_CLOSE_MS } from '@/components/queue/ActionDetailPanel';
 import { RunRow } from '@/components/queue/RunRow';
 import { HistoryTable } from '@/components/history/HistoryTable';
 import { Sidebar, PENDING_COUNT_REFRESH_MS } from '@/components/layout/Sidebar';
@@ -452,6 +453,108 @@ describe('decision panel', () => {
       await act(async () => { await refreshQueue(); });
       expect(dialog.querySelector('[data-decided-elsewhere]')).toBeNull();
       expect(dialog).not.toHaveTextContent('No longer pending');
+    });
+  });
+});
+
+describe('the list updates straight after a decision made in the panel', () => {
+  // The queue polls every 5s and the sidebar every 15s. Those timers are
+  // swallowed here (recorded, never run), so any update must come from the
+  // panel's own refresh. Testing Library needs real short timers, so only the
+  // poll delays (and, where asked, the 1.2s auto-close) are held back.
+  const QUEUE_POLL_MS = 5000;
+  let held: number[];
+  let spy: { mockRestore: () => void } | null = null;
+  afterEach(() => { spy?.mockRestore(); spy = null; });
+
+  function setup({ holdAutoClose = true } = {}) {
+    held = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const hold = new Set([QUEUE_POLL_MS, PENDING_COUNT_REFRESH_MS, ...(holdAutoClose ? [AUTO_CLOSE_MS] : [])]);
+    spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...rest: unknown[]) => {
+      if (ms !== undefined && hold.has(ms)) { held.push(ms); return 0 as unknown as ReturnType<typeof setTimeout>; }
+      return realSetTimeout(fn, ms, ...rest);
+    }) as typeof setTimeout);
+    const user = userEvent.setup();
+    render(<Page><Sidebar /><RunsTable /></Page>);
+    return user;
+  }
+  const queueLink = () => within(screen.getByRole('complementary', { name: 'Sidebar' })).getByRole('link', { name: /^Queue/ });
+  const runsCalls = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/runs')).length;
+  const removeOnDecide = (status: number, body: (k: 'approve' | 'reject') => unknown) => {
+    decide = async (k, corr) => {
+      queue = queue.filter(r => r.correlation_id !== corr);
+      return json(status, body(k));
+    };
+  };
+
+  it.each(['approve', 'reject'] as const)('%s: the row and the sidebar count update without the poll timer', async (kind) => {
+    removeOnDecide(200, k => ({ status: k === 'approve' ? 'approved' : 'rejected' }));
+    const user = setup();
+    await waitFor(() => expect(rowOrder()).toEqual(['c-1', 'c-2', 'c-3']));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 3 pending'));
+    const dialog = await openRun(user, 2);
+    const before = runsCalls();
+
+    await user.click(within(dialog).getByRole('button', { name: kind === 'approve' ? 'Approve' : 'Reject' }));
+    await within(dialog).findByText(kind === 'approve' ? 'Approved' : 'Rejected');
+
+    await waitFor(() => expect(rowOrder()).toEqual(['c-1', 'c-3']));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 2 pending'));
+    expect(runsCalls()).toBeGreaterThan(before);
+    // Both polls were scheduled and none ran: the refresh did this.
+    expect(held).toContain(QUEUE_POLL_MS);
+    expect(held).toContain(PENDING_COUNT_REFRESH_MS);
+    // Still the success state, never "decided elsewhere".
+    expect(screen.getByRole('dialog', { name: 'create_pull_request' })).toBe(dialog);
+    expect(dialog.querySelector('[data-success]')).not.toBeNull();
+    expect(dialog.querySelector('[data-decided-elsewhere]')).toBeNull();
+  });
+
+  it('a 202 quorum vote does not refresh the list', async () => {
+    queue = [run(1, { quorum_threshold: 2, votes_so_far: 0 })];
+    decide = async () => json(202, { status: 'pending', votes_so_far: 1, quorum_threshold: 2 });
+    const user = setup();
+    const dialog = await openRun(user, 1);
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 1 pending'));
+    const before = runsCalls();
+    await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    await within(dialog).findByText(/Your vote recorded/);
+    expect(runsCalls()).toBe(before);
+  });
+
+  it('when the gateway says the run is no longer pending, the list refreshes too', async () => {
+    removeOnDecide(409, () => ({ error: 'STATE_CONFLICT' }));
+    const user = setup();
+    await waitFor(() => expect(rowOrder()).toEqual(['c-1', 'c-2', 'c-3']));
+    const dialog = await openRun(user, 1);
+    await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    await within(dialog).findByRole('alert');
+    await waitFor(() => expect(rowOrder()).toEqual(['c-2', 'c-3']));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 2 pending'));
+    // Here it really was decided elsewhere, so the panel says so and stays open.
+    expect(dialog.querySelector('[data-decided-elsewhere]')).not.toBeNull();
+  });
+
+  describe('focus after the auto-close, when the opening row has gone', () => {
+    it.each([
+      ['a middle row', ['c-1', 'c-2', 'c-3'], 2, 'c-3'],
+      ['the last row', ['c-1', 'c-2', 'c-3'], 3, 'c-2'],
+      ['the only row', ['c-1'], 1, null],
+    ] as const)('%s → the row that took its place (else the heading)', async (_label, ids, n, expected) => {
+      queue = ids.map(id => run(Number(id.slice(2))));
+      removeOnDecide(200, () => ({ status: 'approved' }));
+      const user = setup({ holdAutoClose: false });
+      await waitFor(() => expect(rowOrder()).toEqual([...ids]));
+      const dialog = await openRun(user, n);
+      await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
+      await within(dialog).findByText('Approved');
+      await waitFor(() => expect(rowOrder()).not.toContain(`c-${n}`));
+
+      // The real 1.2s auto-close, then the 250ms close animation.
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'create_pull_request' })).toBeNull(), { timeout: 3000 });
+      if (expected) expect(document.activeElement).toHaveAttribute('data-row-open', expected);
+      else expect(document.activeElement).toHaveAttribute('id', PAGE_HEADING_ID);
     });
   });
 });

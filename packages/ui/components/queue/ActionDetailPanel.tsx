@@ -74,6 +74,11 @@ interface Props {
   onClose: () => void;
   /** Where focus goes when the panel closes (see useDialogFocus). */
   returnFocus?: () => HTMLElement | null;
+  /**
+   * The run has left the queue: our own final approve/reject succeeded, or the
+   * gateway answered that it isn't pending. Not called for a 202 quorum vote.
+   */
+  onQueueChanged?: () => void;
 }
 
 const sectionLabel = 'mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle';
@@ -161,7 +166,7 @@ function SuccessState({ kind }: { kind: 'approved' | 'rejected' }) {
 
 const STOPPING_CODES = new Set(['APPROVAL_EXPIRED', 'PAYLOAD_HASH_MISMATCH', 'CATALOG_CHANGED', 'PAYLOAD_INTEGRITY_FAILED', 'OUTCOME_UNKNOWN']);
 
-export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus }: Props) {
+export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus, onQueueChanged }: Props) {
   const toast = useToast();
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
@@ -186,7 +191,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   // (close() below, or isOpen going false) and unmounting (opening another run
   // remounts the panel) cancel it.
   const onCloseRef = useRef(onClose);
-  useEffect(() => { onCloseRef.current = onClose; });
+  const onQueueChangedRef = useRef(onQueueChanged);
+  useEffect(() => { onCloseRef.current = onClose; onQueueChangedRef.current = onQueueChanged; });
   const autoCloseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (done === null || !isOpen) return;
@@ -212,7 +218,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       setCatalog(c);
     }).catch((err: unknown) => {
       // Detail answers 404 for any run that isn't pending any more.
-      if (err instanceof FetchError && err.status === 404) setGoneByServer(true);
+      if (err instanceof FetchError && err.status === 404) { setGoneByServer(true); onQueueChangedRef.current?.(); }
       else setLoadError(err);
     }).finally(() => setLoading(false));
   }, [run.correlation_id, reloadKey]);
@@ -266,7 +272,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
 
   function handleFailure(verb: 'Approve' | 'Reject', code: string | null, status: number) {
     setActionError({ text: actionErrorText(verb, code, status), code });
-    if (meansNoLongerPending(code)) setGoneByServer(true);
+    if (meansNoLongerPending(code)) { setGoneByServer(true); onQueueChanged?.(); }
     else if (code !== null && STOPPING_CODES.has(code)) setStopped(true);
   }
 
@@ -285,6 +291,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       } else if (res.ok) {
         setDone('approved');
         toast.success(`Approved ${run.tool_name}`);
+        onQueueChanged?.();
       } else {
         handleFailure('Approve', await readErrorCode(res), res.status);
       }
@@ -305,6 +312,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       if (res.ok) {
         setDone('rejected');
         toast.success(`Rejected ${run.tool_name}`);
+        onQueueChanged?.();
       } else {
         handleFailure('Reject', await readErrorCode(res), res.status);
       }

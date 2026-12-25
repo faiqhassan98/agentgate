@@ -1,6 +1,6 @@
 'use client';
 
-import useSWR from 'swr';
+import useSWR, { useSWRConfig } from 'swr';
 import useSWRInfinite from 'swr/infinite';
 import { useRef, useState } from 'react';
 import { RunRow, type QueueRun } from './RunRow';
@@ -14,7 +14,7 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
 import { fetchJson } from '@/lib/fetchJson';
-import { findRowOpener, isActionClass, type ActionClass } from '@/lib/runDisplay';
+import { findRowOpener, isActionClass, rowOpenerAt, type ActionClass } from '@/lib/runDisplay';
 
 interface CatalogTool {
   name: string;
@@ -111,6 +111,9 @@ export function RunsTable() {
   const [selectedRun, setSelectedRun] = useState<Run | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const lastTimingRef = useRef<RunsPage | null>(null);
+  /** Where the open run's row was, for focus return if the row has gone. */
+  const openIndexRef = useRef(-1);
+  const { mutate: mutateCache } = useSWRConfig();
 
   const { data: pages, error: runsError, isLoading, size, setSize, mutate: retryRuns } = useSWRInfinite<RunsPage>(
     queueKey,
@@ -140,8 +143,18 @@ export function RunsTable() {
 
   function openPanel(run: Run, page: RunsPage) {
     lastTimingRef.current = page;
+    openIndexRef.current = rows.findIndex(r => r.run.correlation_id === run.correlation_id);
     setSelectedRun(run);
     requestAnimationFrame(() => setPanelOpen(true));
+  }
+
+  // A run left the queue through this panel (our own final decision, or the
+  // gateway said it isn't pending): refresh every loaded page and the
+  // sidebar count now rather than at the next poll. Rows only drop out; the
+  // keyset order is unchanged.
+  function refreshQueue() {
+    void retryRuns();
+    void mutateCache(QUEUE_URL);
   }
 
   function closePanel() {
@@ -243,7 +256,10 @@ export function RunsTable() {
           stillQueued={stillQueued}
           isOpen={panelOpen}
           onClose={closePanel}
-          returnFocus={() => findRowOpener(selectedRun.correlation_id)}
+          onQueueChanged={refreshQueue}
+          // Back to the run's own row; if it has left the queue, the row that
+          // took its place (else the last row; with none left, the heading).
+          returnFocus={() => findRowOpener(selectedRun.correlation_id) ?? rowOpenerAt(openIndexRef.current)}
         />
       )}
     </div>
