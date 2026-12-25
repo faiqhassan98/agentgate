@@ -350,3 +350,102 @@ describe('GET /runs — pagination', () => {
     expect(res.body.next_cursor).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// target: built from the redacted payload on the run's `proposed` event
+// ---------------------------------------------------------------------------
+
+describe('GET /runs — target', () => {
+  const ghSchema = {
+    type: 'object',
+    additionalProperties: false,
+    maxProperties: 3,
+    properties: {
+      owner: { type: 'string', maxLength: 64 },
+      repo:  { type: 'string', maxLength: 64 },
+      title: { type: 'string', maxLength: 64 },
+    },
+  };
+  const ALLOW = ['acme/widgets', 'jane.doe@example.com/widgets'];
+
+  beforeAll(() => {
+    catalog.register('runs_gh_write', {
+      actionClass: 'write', riskTier: 2, schema: ghSchema,
+      resourceKey: '{owner}/{repo}', resourceAllowlist: ALLOW,
+      auditPlainFields: ['owner', 'repo'],
+    });
+    // repo is a resourceKey placeholder (so the redactor keeps it plain) but it
+    // isn't in auditPlainFields, so the list must not show a target.
+    catalog.register('runs_gh_partial', {
+      actionClass: 'write', riskTier: 2, schema: ghSchema,
+      resourceKey: '{owner}/{repo}', resourceAllowlist: ALLOW,
+      auditPlainFields: ['owner'],
+    });
+  });
+
+  async function propose(toolName: string, payload: Record<string, unknown>): Promise<string> {
+    const res = await request(makeApp()).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: `idem-target-${randomUUID()}`, tool_name: toolName, payload });
+    expect(res.status).toBe(202);
+    expect(res.body.status).toBe('pending_approval');
+    return res.body.correlation_id as string;
+  }
+
+  async function listed(correlationId: string): Promise<Record<string, unknown>> {
+    const res = await request(makeApp()).get('/runs?state=pending_approval&limit=100').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const run = (res.body.runs as Array<Record<string, unknown>>).find(r => r['correlation_id'] === correlationId);
+    expect(run).toBeDefined();
+    return run!;
+  }
+
+  it('returns owner/repo for a proposed run', async () => {
+    const id = await propose('runs_gh_write', { owner: 'acme', repo: 'widgets', title: 'fix bug' });
+    expect((await listed(id))['target']).toBe('acme/widgets');
+  });
+
+  it('null when a placeholder field is not in auditPlainFields', async () => {
+    const id = await propose('runs_gh_partial', { owner: 'acme', repo: 'widgets' });
+    expect((await listed(id))['target']).toBeNull();
+  });
+
+  it('null when the redactor tokenized the value (PII), and the plain value never appears', async () => {
+    const id = await propose('runs_gh_write', { owner: 'jane.doe@example.com', repo: 'widgets' });
+    const run = await listed(id);
+    expect(run['target']).toBeNull();
+    expect(JSON.stringify(run)).not.toContain('jane.doe');
+  });
+
+  it('null for a run with no proposed event', async () => {
+    const { correlationId } = await seedRun({ state: 'pending_approval' });
+    expect((await listed(correlationId))['target']).toBeNull();
+  });
+
+  it('does not decrypt or view details: no detail_viewed events, no payload in the response', async () => {
+    const id = await propose('runs_gh_write', { owner: 'acme', repo: 'widgets', title: 'secret title' });
+    const before = await pool.query(`SELECT count(*)::int AS n FROM audit_events WHERE event_type = 'detail_viewed'`);
+    const run = await listed(id);
+    const after = await pool.query(`SELECT count(*)::int AS n FROM audit_events WHERE event_type = 'detail_viewed'`);
+    expect(after.rows[0].n).toBe(before.rows[0].n);
+    expect(JSON.stringify(run)).not.toContain('secret title');
+    expect(run).not.toHaveProperty('payload');
+    expect(run).not.toHaveProperty('payload_redacted');
+    expect(run).not.toHaveProperty('proposed_payload_redacted');
+  });
+
+  it('paging still works with the join: every pending run exactly once, oldest first', async () => {
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const url: string = `/runs?state=pending_approval&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const res = await request(makeApp()).get(url).set(approverHeaders());
+      expect(res.status).toBe(200);
+      seen.push(...(res.body.runs as Array<{ id: string }>).map(r => r.id));
+      cursor = res.body.next_cursor as string | null;
+    } while (cursor);
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT id FROM action_runs WHERE current_state = 'pending_approval' ORDER BY created_at ASC, id ASC`,
+    );
+    expect(seen).toEqual(rows.map(r => r.id));
+  });
+});

@@ -1,25 +1,25 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import useSWR from 'swr';
 import { SchemaFieldRenderer } from '@/components/detail/SchemaFieldRenderer';
-import { DestructiveConfirm } from '@/components/detail/DestructiveConfirm';
+import { DangerApproveButton, DestructiveConfirm, WarningIcon, isDestructiveConfirmed } from '@/components/detail/DestructiveConfirm';
 import { RawPayloadToggle } from '@/components/detail/RawPayloadToggle';
 import { LoadError } from '@/components/ui/LoadError';
-import { Badge } from '@/components/ui/Badge';
+import { Badge, type BadgeTone } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Panel } from '@/components/ui/Panel';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useToast } from '@/components/ui/Toast';
-import { RISK_LABEL, RISK_TONE } from '@/lib/runDisplay';
-
-interface Run {
-  id: string;
-  correlation_id: string;
-  tool_name: string;
-  actor_id: string;
-  risk_tier: 1 | 2 | 3;
-  ttl_expires_at: string | null;
-}
+import { TTLRing } from './TTLRing';
+import { ttlWindowMs, type QueueRun } from './RunRow';
+import { FetchError, fetchJson } from '@/lib/fetchJson';
+import { actionErrorText, meansNoLongerPending } from '@/lib/gatewayErrors';
+import { escalationText, readEscalation, readOutcome, verdictLabel, type RunOutcome } from '@/lib/escalation';
+import { fetchRunAudit } from '@/lib/runAudit';
+import { useTTL } from '@/lib/useTTL';
+import { cn } from '@/lib/cn';
+import { ACTION_CLASS_TONE, RISK_LABEL, RISK_TONE, formatClock, isActionClass } from '@/lib/runDisplay';
 
 interface DetailResponse {
   payload: Record<string, unknown>;
@@ -50,49 +50,225 @@ interface CatalogResponse {
   tools: CatalogTool[];
 }
 
+export interface PageTiming {
+  serverDate: string | null;
+  fetchStart: number;
+  clientReceiveTime: number;
+}
+
+/** The queue fields the panel uses; the rest of QueueRun is optional. */
+type PanelRun = Pick<QueueRun, 'id' | 'correlation_id' | 'tool_name' | 'actor_id' | 'risk_tier' | 'ttl_expires_at'>
+  & Partial<Pick<QueueRun, 'created_at' | 'quorum_threshold' | 'votes_so_far' | 'target'>>;
+
 interface Props {
-  run: Run;
+  /** Latest copy of the run from the queue (the last one seen if it has left). */
+  run: PanelRun;
+  /** Timing of the queue page the run came from, for the TTL countdown. */
+  timing?: PageTiming | null;
+  /**
+   * false once a successful queue refresh no longer lists this run: it was
+   * decided or expired elsewhere. The panel stays open and says so.
+   */
+  stillQueued?: boolean;
   isOpen: boolean;
   onClose: () => void;
   /** Where focus goes when the panel closes (see useDialogFocus). */
   returnFocus?: () => HTMLElement | null;
 }
 
-export function ActionDetailPanel({ run, isOpen, onClose, returnFocus }: Props) {
+const sectionLabel = 'mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle';
+
+function Section({ label, children, id }: { label: string; children: ReactNode; id: string }) {
+  return (
+    <section data-section={id} aria-label={label}>
+      <h3 className={sectionLabel}>{label}</h3>
+      {children}
+    </section>
+  );
+}
+
+const VERDICT_TONE: Record<string, BadgeTone> = { allow: 'neutral', escalate: 'warning', block: 'danger' };
+
+function outcomeText(o: RunOutcome): string {
+  const at = formatClock(o.at);
+  switch (o.kind) {
+    case 'approved': return `Approved by ${o.by ?? 'another approver'} at ${at}.`;
+    case 'rejected': return `Rejected by ${o.by ?? 'another approver'} at ${at}.`;
+    case 'expired': return `Expired at ${at}.`;
+    case 'failed': return `Failed at ${at}${o.reason ? ` (${o.reason})` : ''}.`;
+    default: return `No longer pending since ${at}.`;
+  }
+}
+
+/** One plain sentence built only from fields the gateway returned. */
+function ApproveSentence({ detail, target, votes, voted }: {
+  detail: DetailResponse; target: string | null | undefined; votes: number; voted: boolean;
+}) {
+  const quorum = detail.quorum_threshold ?? 1;
+  return (
+    <p className="text-sm leading-relaxed text-fg" data-approve-sentence>
+      Approving lets <strong className="font-mono font-semibold">{detail.actor_id}</strong> run{' '}
+      <strong className="font-mono font-semibold">{detail.tool_name}</strong>, a{' '}
+      <strong className="font-semibold">{detail.action_class}</strong> action
+      {target ? <> on <strong className="font-mono font-semibold">{target}</strong></> : null}
+      , with exactly the payload below.
+      {quorum > 1 && (voted
+        ? ` You have voted; it needs ${quorum} approvals in total.`
+        : ` It needs ${quorum} approvals; yours would be vote ${Math.min(votes + 1, quorum)} of ${quorum}.`)}
+    </p>
+  );
+}
+
+/** How long the success state stays up before the panel closes itself. */
+export const AUTO_CLOSE_MS = 1200;
+
+function Shimmer({ className }: { className?: string }) {
+  return <div aria-hidden="true" className={cn('skeleton-shimmer', className)} />;
+}
+
+/** Placeholder shaped like the panel sections, shown while the detail loads. */
+function PanelSkeleton() {
+  const block = (id: string, label: string, body: ReactNode) => (
+    <div data-skeleton-section={id} className="space-y-2">
+      <Shimmer className={cn('h-2.5', label)} />
+      {body}
+    </div>
+  );
+  return (
+    <div data-panel-skeleton role="status" aria-busy="true" aria-label="Loading action detail" className="space-y-6">
+      {block('approve', 'w-36', <><Shimmer className="h-3.5 w-full" /><Shimmer className="h-3.5 w-4/5" /></>)}
+      {block('why', 'w-32', <Shimmer className="h-3.5 w-3/4" />)}
+      {block('payload', 'w-20', <Shimmer className="h-24 w-full rounded-lg" />)}
+      {block('hash', 'w-24', <Shimmer className="h-3.5 w-full" />)}
+      {block('note', 'w-28', <Shimmer className="h-14 w-full rounded-md" />)}
+    </div>
+  );
+}
+
+function SuccessState({ kind }: { kind: 'approved' | 'rejected' }) {
+  const approved = kind === 'approved';
+  return (
+    <div role="status" data-success={kind} className="fade-in flex flex-col items-center gap-3 py-12 text-center">
+      <span className={cn('flex h-12 w-12 items-center justify-center rounded-full', approved ? 'bg-success/15 text-success' : 'bg-surface-2 text-fg')}>
+        <svg data-icon={kind} width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          {approved ? <path d="M5 12.5l4.5 4.5L19 7.5" /> : <path d="M7 7l10 10M17 7L7 17" />}
+        </svg>
+      </span>
+      <p className="text-lg font-semibold text-fg">{approved ? 'Approved' : 'Rejected'}</p>
+    </div>
+  );
+}
+
+const STOPPING_CODES = new Set(['APPROVAL_EXPIRED', 'PAYLOAD_HASH_MISMATCH', 'CATALOG_CHANGED', 'PAYLOAD_INTEGRITY_FAILED', 'OUTCOME_UNKNOWN']);
+
+export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus }: Props) {
   const toast = useToast();
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  const [actionError, setActionError] = useState<{ text: string; code: string | null } | null>(null);
   const [pendingAction, setPendingAction] = useState<'approve' | 'reject' | null>(null);
   const [done, setDone] = useState<'approved' | 'rejected' | null>(null);
   const [voteState, setVoteState] = useState<{ votesSoFar: number; quorumThreshold: number } | null>(null);
+  /** The gateway answered that this run isn't pending (404, state conflict). */
+  const [goneByServer, setGoneByServer] = useState(false);
+  /** Our own request was refused in a way that ends acting on this run here. */
+  const [stopped, setStopped] = useState(false);
   const [rejectionNote, setRejectionNote] = useState('');
+  const [confirmText, setConfirmText] = useState('');
+  const [copied, setCopied] = useState<'ok' | 'failed' | null>(null);
 
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
+  // After our own final approve or reject: show the success state, then close.
+  // Not on errors, a 202 quorum vote or "decided elsewhere". Closing by hand
+  // (close() below, or isOpen going false) and unmounting (opening another run
+  // remounts the panel) cancel it.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; });
+  const autoCloseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (done === null || !isOpen) return;
+    const t = setTimeout(() => { autoCloseRef.current = null; onCloseRef.current(); }, AUTO_CLOSE_MS);
+    autoCloseRef.current = t;
+    return () => { clearTimeout(t); autoCloseRef.current = null; };
+  }, [done, isOpen]);
+  function close() {
+    if (autoCloseRef.current !== null) { clearTimeout(autoCloseRef.current); autoCloseRef.current = null; }
+    onClose();
+  }
 
+  // One detail fetch per open: each one writes a detail_viewed audit event, so
+  // it is never polled. Live changes come from the queue refresh instead.
   useEffect(() => {
     setLoading(true);
     setLoadError(null);
     Promise.all([
-      fetch(`/api/approval/${encodeURIComponent(run.correlation_id)}/detail`).then(async r => {
-        if (!r.ok) throw new Error(`Detail fetch failed: ${r.status}`);
-        return r.json() as Promise<DetailResponse>;
-      }),
-      fetch('/api/catalog').then(async r => {
-        if (!r.ok) throw new Error(`Catalog fetch failed: ${r.status}`);
-        return r.json() as Promise<CatalogResponse>;
-      }),
+      fetchJson<DetailResponse>(`/api/approval/${encodeURIComponent(run.correlation_id)}/detail`),
+      fetchJson<CatalogResponse>('/api/catalog'),
     ]).then(([d, c]) => {
       setDetail(d);
       setCatalog(c);
     }).catch((err: unknown) => {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load detail.');
+      // Detail answers 404 for any run that isn't pending any more.
+      if (err instanceof FetchError && err.status === 404) setGoneByServer(true);
+      else setLoadError(err);
     }).finally(() => setLoading(false));
   }, [run.correlation_id, reloadKey]);
 
+  // The run's audit trail: why it was escalated and, if it leaves the queue
+  // without us, what happened to it. Read-only; writes nothing.
+  const { data: events, error: auditError, isLoading: auditLoading, mutate: refetchAudit } = useSWR(
+    ['queue-run-audit', run.correlation_id],
+    ([, id]: [string, string]) => fetchRunAudit(id),
+    { revalidateOnFocus: false },
+  );
+  const escalation = events ? readEscalation(events) : undefined;
+
+  const snapshot = useMemo(
+    () => run.ttl_expires_at
+      ? {
+          ttlExpiresAt: run.ttl_expires_at,
+          serverDateHeader: timing?.serverDate ?? null,
+          fetchStart: timing?.fetchStart ?? 0,
+          clientReceiveTime: timing?.clientReceiveTime ?? 0,
+        }
+      : null,
+    [run.ttl_expires_at, timing?.serverDate, timing?.fetchStart, timing?.clientReceiveTime],
+  );
+  const { remainingMs } = useTTL(snapshot);
+  const timeUp = snapshot !== null && remainingMs <= 0;
+
+  const inFlight = pendingAction !== null;
+  // Decided or expired elsewhere. Never for our own approve or reject here:
+  // not while our request is in flight, and never once it has succeeded.
+  const decidedElsewhere = (!stillQueued || goneByServer) && !inFlight && done === null;
+
+  useEffect(() => {
+    if (decidedElsewhere) void refetchAudit();
+  }, [decidedElsewhere, refetchAudit]);
+  const outcome = decidedElsewhere && events ? readOutcome(events) : null;
+
   const schema = catalog?.tools.find(t => t.name === run.tool_name)?.schema ?? {};
+  const destructive = detail?.action_class === 'destructive';
+  const quorum = detail?.quorum_threshold ?? run.quorum_threshold ?? 1;
+  const votes = Math.max(voteState?.votesSoFar ?? 0, run.votes_so_far ?? 0, detail?.votes_so_far ?? 0);
+  const voted = detail?.has_voted === true || voteState !== null || actionError?.code === 'DUPLICATE_VOTE';
+  const confirmed = !destructive || isDestructiveConfirmed(run.tool_name, confirmText);
+
+  async function readErrorCode(res: Response): Promise<string | null> {
+    try {
+      const body = await res.json() as { error?: unknown };
+      return typeof body.error === 'string' ? body.error : null;
+    } catch { return null; }
+  }
+
+  function handleFailure(verb: 'Approve' | 'Reject', code: string | null, status: number) {
+    setActionError({ text: actionErrorText(verb, code, status), code });
+    if (meansNoLongerPending(code)) setGoneByServer(true);
+    else if (code !== null && STOPPING_CODES.has(code)) setStopped(true);
+  }
 
   async function handleApprove(bindingHash: string) {
     setActionError(null);
@@ -110,8 +286,7 @@ export function ActionDetailPanel({ run, isOpen, onClose, returnFocus }: Props) 
         setDone('approved');
         toast.success(`Approved ${run.tool_name}`);
       } else {
-        const err = await res.json() as { error?: string };
-        setActionError(err.error ?? 'Approve failed.');
+        handleFailure('Approve', await readErrorCode(res), res.status);
       }
     } finally {
       setPendingAction(null);
@@ -131,46 +306,116 @@ export function ActionDetailPanel({ run, isOpen, onClose, returnFocus }: Props) 
         setDone('rejected');
         toast.success(`Rejected ${run.tool_name}`);
       } else {
-        const err = await res.json() as { error?: string };
-        setActionError(err.error ?? 'Reject failed.');
+        handleFailure('Reject', await readErrorCode(res), res.status);
       }
     } finally {
       setPendingAction(null);
     }
   }
 
-  const inFlight = pendingAction !== null;
-  const voted = detail?.has_voted === true || voteState !== null;
+  async function copyHash(hash: string) {
+    try {
+      await navigator.clipboard.writeText(hash);
+      setCopied('ok');
+    } catch {
+      setCopied('failed');
+    }
+  }
+
+  // Why the buttons can't be used right now, in words.
+  const blockedReason =
+    decidedElsewhere ? "This run is no longer pending, so it can't be approved or rejected here."
+    : timeUp ? `Time ran out at ${formatClock(run.ttl_expires_at!)}. This run can't be approved or rejected now.`
+    : stopped ? 'This run can no longer be approved or rejected here.'
+    : null;
+  const actionsOff = inFlight || done !== null || blockedReason !== null || detail === null;
+
+  // Shown from the first frame; the buttons stay disabled until the payload is on screen.
+  const footer = done === null && (loading || detail !== null || decidedElsewhere) ? (
+    <div className="space-y-3">
+      {blockedReason ? (
+        <p data-blocked-reason className="flex items-start gap-2 text-sm text-fg">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true" className="mt-0.5 shrink-0 text-warning">
+            <circle cx="10" cy="10" r="7.5" /><path d="M10 6v4.5l2.5 1.5" />
+          </svg>
+          {blockedReason}
+        </p>
+      ) : destructive ? (
+        <DestructiveConfirm toolName={run.tool_name} value={confirmText} onChange={setConfirmText} disabled={inFlight} />
+      ) : null}
+      <div className="flex flex-wrap justify-end gap-3">
+        <Button
+          onClick={() => void handleReject(rejectionNote.trim())}
+          disabled={actionsOff}
+          loading={pendingAction === 'reject'}
+        >
+          {pendingAction === 'reject' ? 'Rejecting…' : 'Reject'}
+        </Button>
+        {destructive ? (
+          <DangerApproveButton
+            onClick={() => void handleApprove(detail!.binding_hash)}
+            disabled={actionsOff || voted || !confirmed}
+            loading={pendingAction === 'approve'}
+          >
+            {pendingAction === 'approve' ? 'Approving…' : voted ? 'Vote recorded' : 'Approve'}
+          </DangerApproveButton>
+        ) : (
+          <Button
+            variant="primary"
+            onClick={() => detail && void handleApprove(detail.binding_hash)}
+            disabled={actionsOff || voted}
+            loading={pendingAction === 'approve'}
+          >
+            {pendingAction === 'approve' ? 'Approving…' : voted ? 'Vote recorded' : 'Approve'}
+          </Button>
+        )}
+      </div>
+    </div>
+  ) : undefined;
+
+  const actionClass = detail?.action_class ?? null;
 
   return (
     <Panel
       open={isOpen}
-      onClose={onClose}
+      onClose={close}
       // While approve/reject is in flight the panel can't be dismissed.
       dismissible={!inFlight}
       returnFocus={returnFocus}
-      eyebrow={<Badge tone={RISK_TONE[run.risk_tier]}>{RISK_LABEL[run.risk_tier]}</Badge>}
+      tone={destructive ? 'danger' : 'default'}
+      eyebrow={
+        <>
+          <Badge tone={RISK_TONE[run.risk_tier]}>{RISK_LABEL[run.risk_tier]}</Badge>
+          {isActionClass(actionClass) && (
+            destructive
+              ? <Badge tone="danger"><WarningIcon />Destructive</Badge>
+              : <Badge tone={ACTION_CLASS_TONE[actionClass]}>{actionClass}</Badge>
+          )}
+          {snapshot && (
+            <span data-panel-ttl className="inline-flex items-center">
+              <span className="sr-only">Time left: </span>
+              <TTLRing remainingMs={remainingMs} totalMs={ttlWindowMs(run)} />
+            </span>
+          )}
+        </>
+      }
       title={run.tool_name}
       subtitle={run.actor_id}
+      footer={footer}
     >
       <div className="space-y-6 p-6">
-        {loading && (
-          <div className="space-y-4" aria-busy="true" aria-label="Loading action detail">
-            <Skeleton className="h-4 w-40" />
-            <Skeleton className="h-3 w-full" />
-            <Skeleton className="h-24 w-full" />
-            <Skeleton className="h-9 w-48" />
-          </div>
-        )}
+        {loading && <PanelSkeleton />}
 
-        {done && (
-          <div
-            role="status"
-            className={`rounded-lg p-4 text-sm font-medium ${
-              done === 'approved' ? 'bg-success/10 text-success' : 'bg-surface-2 text-fg'
-            }`}
-          >
-            {done === 'approved' ? 'Approved successfully.' : 'Rejected.'}
+        {done && <SuccessState kind={done} />}
+
+        {decidedElsewhere && (
+          <div role="status" data-decided-elsewhere className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm text-fg">
+            <p className="font-medium">No longer pending</p>
+            <p className="mt-1">
+              {outcome ? outcomeText(outcome)
+                : auditLoading ? 'Checking what happened…'
+                : 'It was decided or expired elsewhere.'}
+            </p>
           </div>
         )}
 
@@ -180,107 +425,124 @@ export function ActionDetailPanel({ run, isOpen, onClose, returnFocus }: Props) 
           </div>
         )}
 
-        {!loading && !done && loadError && (
+        {!loading && !done && loadError !== null && (
           <LoadError
             title="Could not load this action."
-            error={new Error(loadError)}
+            error={loadError}
             onRetry={() => setReloadKey(k => k + 1)}
           />
         )}
 
-        {!loading && !done && actionError && (
-          <p role="alert" className="text-sm text-danger">{actionError}</p>
+        {!done && actionError && (
+          <p role="alert" className="text-sm text-danger">
+            {actionError.text}
+            {actionError.code && <span className="ml-2 font-mono text-xs text-fg-muted">{actionError.code}</span>}
+          </p>
         )}
 
         {detail && !done && (
-          <>
-            {(detail.quorum_threshold ?? 1) > 1 && (
-              <div className="rounded-lg border border-brand-violet/25 bg-brand-violet/10 px-4 py-3 text-sm">
-                <div className="mb-1 font-medium text-brand-violet">
-                  Multi-approver required ({detail.quorum_threshold} votes)
-                </div>
-                <div className="text-fg">
-                  {detail.votes_so_far ?? 0} of {detail.quorum_threshold} votes received
-                  {detail.has_voted && ' · Your vote is recorded'}
-                </div>
-              </div>
-            )}
+          <div data-panel-content className="fade-in space-y-6">
+            {/* 1. What approving will do */}
+            <Section label="What approving will do" id="approve">
+              <ApproveSentence detail={detail} target={run.target} votes={votes} voted={voted} />
+            </Section>
 
-            <div>
-              <div className="mb-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle">
-                Binding hash{' '}
-                <span className="font-normal normal-case tracking-normal">
-                  (verified server-side on approve)
-                </span>
-              </div>
+            {/* 2. Why it was escalated, then the per-rule verdicts (collapsed) */}
+            <Section label="Why it was escalated" id="why">
+              {auditError ? (
+                <LoadError compact title="Couldn't load the escalation reason." error={auditError} onRetry={() => void refetchAudit()} />
+              ) : escalation === undefined ? (
+                <Skeleton className="h-4 w-3/4" />
+              ) : escalation === null || escalation.reason === null ? (
+                <p className="text-sm text-fg-muted">No escalation reason was recorded for this run.</p>
+              ) : (
+                <p className="text-sm text-fg">
+                  {escalationText(escalation.reason)}{' '}
+                  <code className="font-mono text-xs text-fg-muted">{escalation.reason}</code>
+                </p>
+              )}
+              {escalation && escalation.verdicts.length > 0 && (
+                <details data-policy-verdicts className="mt-3 rounded-md border border-line">
+                  <summary className="cursor-pointer rounded-md px-3 py-2 text-xs font-medium text-fg-muted hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
+                    Policy engine · {escalation.verdicts.length} rule{escalation.verdicts.length === 1 ? '' : 's'}, in order
+                  </summary>
+                  <ol className="divide-y divide-line border-t border-line">
+                    {escalation.verdicts.map((v, i) => (
+                      <li key={`${v.rule}-${i}`} data-verdict={v.rule} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                        <span className="font-mono text-fg">{v.rule}</span>
+                        <span className="flex items-center gap-2">
+                          {v.reason && <code className="font-mono text-fg-muted">{v.reason}</code>}
+                          <Badge tone={VERDICT_TONE[v.outcome] ?? 'neutral'}>{verdictLabel(v.outcome)}</Badge>
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              )}
+            </Section>
+
+            {/* 3. Payload */}
+            <Section label="Payload" id="payload">
+              <SchemaFieldRenderer schema={schema} payload={detail.payload} />
+              <RawPayloadToggle payload={detail.payload} />
+            </Section>
+
+            {/* 4. Binding hash */}
+            <Section label="Binding hash" id="hash">
+              <p className="mb-2 text-xs text-fg-muted">Verified by the gateway when you approve.</p>
               <div className="flex items-center gap-2">
-                <code className="break-all font-mono text-xs text-fg">
-                  {detail.binding_hash}
-                </code>
-                <Button size="sm" className="shrink-0" onClick={() => void navigator.clipboard.writeText(detail.binding_hash)}>
+                <code className="min-w-0 break-all font-mono text-xs text-fg">{detail.binding_hash}</code>
+                <Button size="sm" className="shrink-0" onClick={() => void copyHash(detail.binding_hash)}>
                   Copy
                 </Button>
               </div>
-            </div>
+              <p role="status" className="mt-1 min-h-4 text-xs text-fg-muted">
+                {copied === 'ok' ? 'Copied.' : copied === 'failed' ? 'Copy failed. Select the hash to copy it.' : ''}
+              </p>
+            </Section>
 
-            <div>
-              <div className="mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle">
-                Payload fields
-              </div>
-              <SchemaFieldRenderer schema={schema} payload={detail.payload} />
-              <RawPayloadToggle payload={detail.payload} />
-            </div>
-
-            {detail.action_class === 'destructive' ? (
-              <DestructiveConfirm
-                toolName={run.tool_name}
-                bindingHash={detail.binding_hash}
-                onApprove={handleApprove}
-                onReject={handleReject}
-                disabled={inFlight}
-              />
-            ) : (
-              <div className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="rejection-note"
-                    className="mb-1 block text-xs font-medium text-fg-muted"
-                  >
-                    Rejection note (optional)
-                  </label>
-                  <textarea
-                    id="rejection-note"
-                    value={rejectionNote}
-                    onChange={e => setRejectionNote(e.target.value)}
-                    maxLength={500}
-                    rows={2}
-                    aria-describedby="rejection-note-hint"
-                    className="w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-                  />
-                  <p id="rejection-note-hint" className="mt-1 text-xs text-fg-muted">
-                    Saved permanently in the audit log. Don&apos;t include personal data.
-                  </p>
+            {/* 5. Quorum */}
+            {quorum > 1 && (
+              <Section label="Approvals" id="quorum">
+                <div className="flex items-center justify-between text-sm text-fg">
+                  <span>{votes} of {quorum} votes</span>
+                  <span className={voted ? 'font-medium text-fg' : 'text-fg-muted'}>
+                    {voted ? "You've voted" : "You haven't voted"}
+                  </span>
                 </div>
-                <div className="flex gap-3">
-                  <Button
-                    variant="primary"
-                    onClick={() => void handleApprove(detail.binding_hash)}
-                    disabled={inFlight || voted}
-                    loading={pendingAction === 'approve'}
-                  >
-                    {pendingAction === 'approve' ? 'Approving…' : voted ? 'Vote Recorded' : 'Approve'}
-                  </Button>
-                  <Button
-                    onClick={() => void handleReject(rejectionNote.trim())}
-                    disabled={inFlight}
-                    loading={pendingAction === 'reject'}
-                  >
-                    {pendingAction === 'reject' ? 'Rejecting…' : 'Reject'}
-                  </Button>
+                <div
+                  role="progressbar"
+                  aria-label="Approval votes"
+                  aria-valuemin={0}
+                  aria-valuemax={quorum}
+                  aria-valuenow={votes}
+                  className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-2"
+                >
+                  <div className="h-full rounded-full bg-brand-violet" style={{ width: `${Math.min(100, (votes / quorum) * 100)}%` }} />
                 </div>
-              </div>
+              </Section>
             )}
-          </>
+
+            {/* 6. Rejection note */}
+            <Section label="Rejection note" id="note">
+              <label htmlFor="rejection-note" className="mb-1 block text-xs font-medium text-fg-muted">
+                Rejection note (optional)
+              </label>
+              <textarea
+                id="rejection-note"
+                value={rejectionNote}
+                onChange={e => setRejectionNote(e.target.value)}
+                maxLength={500}
+                rows={2}
+                aria-describedby="rejection-note-hint"
+                className="w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+              />
+              <p id="rejection-note-hint" className="mt-1 text-xs text-fg-muted">
+                Saved permanently in the audit log. Don&apos;t include personal data.
+              </p>
+            </Section>
+
+          </div>
         )}
       </div>
     </Panel>

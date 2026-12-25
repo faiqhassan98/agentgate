@@ -1,6 +1,8 @@
 import express from 'express';
 import type { Pool } from 'pg';
 import { requireRole } from '../auth/middleware';
+import type { ToolCatalog } from '../tools/registry';
+import { resolveTarget } from '../tools/target';
 
 const VALID_STATES = new Set([
   'proposed', 'pending_approval', 'approved', 'executing',
@@ -34,7 +36,7 @@ function encodeCursor(created_at_pg: string, id: string): string {
   return Buffer.from(JSON.stringify({ created_at: created_at_pg, id })).toString('base64url');
 }
 
-export function runsRouter(pool: Pool): express.Router {
+export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
   const router = express.Router();
 
   router.get('/', requireRole('approver'), async (req, res, next): Promise<void> => {
@@ -110,6 +112,7 @@ export function runsRouter(pool: Pool): express.Router {
         approved_by: string | null;
         quorum_threshold: number;
         votes_so_far: string; // COUNT(*) comes back as string from pg
+        proposed_payload_redacted: unknown; // already-redacted payload; never the encrypted one
       };
 
       const orderClause = sortRaw === 'updated_at_desc'
@@ -120,13 +123,25 @@ export function runsRouter(pool: Pool): express.Router {
                   ar.ttl_expires_at, ar.created_at, ar.updated_at,
                   ar.created_at::text AS created_at_pg, ar.updated_at::text AS updated_at_pg,
                   ar.approved_by, ar.quorum_threshold,
-                  (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far`;
+                  (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far,
+                  prop.payload_redacted AS proposed_payload_redacted`;
+
+      // The target resource comes from the redacted payload on the run's
+      // `proposed` audit event (idx_audit_events_run_seq). The list never
+      // decrypts payloads and never goes through the detail route, which
+      // would write detail_viewed events.
+      const proposedJoin = `LEFT JOIN LATERAL (
+             SELECT ae.payload_redacted FROM audit_events ae
+             WHERE ae.action_run_id = ar.id AND ae.event_type = 'proposed'
+             ORDER BY ae.seq_no ASC LIMIT 1
+           ) prop ON true`;
 
       let rows: RunRow[];
       if (cursor === null) {
         ({ rows } = await pool.query<RunRow>(
           `SELECT ${selectCols}
            FROM action_runs ar
+           ${proposedJoin}
            WHERE ar.current_state = ANY($1::text[])
            ${orderClause}
            LIMIT $2`,
@@ -138,6 +153,7 @@ export function runsRouter(pool: Pool): express.Router {
         ({ rows } = await pool.query<RunRow>(
           `SELECT ${selectCols}
            FROM action_runs ar
+           ${proposedJoin}
            WHERE ar.current_state = ANY($1::text[])
              AND (${cursorCol}, ar.id) ${cursorOp} ($2::timestamptz, $3::uuid)
            ${orderClause}
@@ -170,6 +186,7 @@ export function runsRouter(pool: Pool): express.Router {
           approved_by:      r.approved_by,
           quorum_threshold: r.quorum_threshold,
           ...(r.quorum_threshold > 1 ? { votes_so_far: Number(r.votes_so_far) } : {}),
+          target:           resolveTarget(catalog.lookup(r.tool_name), r.proposed_payload_redacted),
         })),
         next_cursor: nextCursor,
       });

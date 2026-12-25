@@ -13,66 +13,50 @@ interface Props {
 function renderValue(value: unknown, type: string | undefined): JSX.Element {
   if (type === 'boolean' || typeof value === 'boolean') {
     return (
-      <span className={`inline-block rounded px-1.5 py-0.5 text-xs font-medium font-mono ${
-        value
-          ? 'bg-success/10 text-success'
-          : 'bg-surface-2 text-fg-muted'
-      }`}>
+      <span className={`rounded px-1 font-medium ${value ? 'bg-success/10 text-success' : 'bg-surface-2 text-fg-muted'}`}>
         {String(value)}
       </span>
     );
   }
   if (type === 'object' || (typeof value === 'object' && value !== null)) {
     return (
-      <details className="mt-1">
-        <summary className="cursor-pointer rounded text-xs text-fg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
+      <details className="inline">
+        <summary className="inline cursor-pointer rounded text-fg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
           {'{...}'}
         </summary>
-        <pre className="mt-1 overflow-x-auto rounded bg-surface-2 p-2 font-mono text-xs text-fg">
+        <pre className="mt-1 whitespace-pre-wrap break-all rounded bg-surface-2 p-2 text-fg">
           {JSON.stringify(value, null, 2)}
         </pre>
       </details>
     );
   }
-  return (
-    <span className="font-mono text-sm text-fg">
-      {String(value ?? '')}
-    </span>
-  );
+  return <span className="text-fg">{String(value ?? '')}</span>;
 }
 
+/** Compact "key: value" rows, one per payload field, in payload order. */
 export function SchemaFieldRenderer({ schema, payload }: Props) {
   const properties = schema.properties ?? {};
 
   return (
-    <div className="space-y-3">
+    <dl data-payload-fields className="rounded-lg border border-line bg-canvas px-3 py-2.5 font-mono text-xs leading-relaxed">
       {Object.entries(payload).map(([key, value]) => {
         const fieldDef = properties[key];
-        const isUnrecognized = !fieldDef;
-
         return (
-          <div key={key} className="flex flex-col gap-0.5">
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-xs font-medium text-fg-muted">
-                {key}
-              </span>
-              {isUnrecognized && (
-                <span className="inline-block rounded bg-warning/10 px-1.5 py-0.5 text-xs font-medium text-warning">
+          <div key={key} data-field={key} className="break-words [overflow-wrap:anywhere]">
+            <dt className="inline text-fg-muted" title={fieldDef?.description}>
+              <span>{key}</span>:
+            </dt>{' '}
+            <dd className="inline">
+              {renderValue(value, fieldDef?.type)}
+              {!fieldDef && (
+                <span className="ml-2 rounded bg-warning/10 px-1 font-sans text-[11px] font-medium text-warning">
                   unrecognized field
                 </span>
               )}
-              {fieldDef?.description && (
-                <span className="text-xs text-fg-subtle">
-                  {fieldDef.description}
-                </span>
-              )}
-            </div>
-            <div className="pl-2">
-              {renderValue(value, fieldDef?.type)}
-            </div>
+            </dd>
           </div>
         );
       })}
-    </div>
+    </dl>
   );
 }

@@ -158,8 +158,8 @@ function renderPanel(onClose: () => void) {
 
 describe('ActionDetailPanel while a decision is in flight', () => {
   it.each([
-    ['approve', 'Approve', 'Approved successfully.'],
-    ['reject', 'Reject', 'Rejected.'],
+    ['approve', 'Approve', 'Approved'],
+    ['reject', 'Reject', 'Rejected'],
   ])('%s: Escape, backdrop and close do nothing until the request finishes', async (action, button, doneText) => {
     const pending = deferred();
     handler = (url, init) => {

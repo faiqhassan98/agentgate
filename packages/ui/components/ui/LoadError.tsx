@@ -1,9 +1,11 @@
 'use client';
 
 import { cn } from '@/lib/cn';
+import { isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { Button } from './Button';
 
 interface Props {
+  /** What failed to load, e.g. "Could not load the approval queue." */
   title: string;
   error: unknown;
   onRetry: () => void;
@@ -18,22 +20,51 @@ function AlertIcon() {
   );
 }
 
+function UnplugIcon({ large }: { large: boolean }) {
+  const size = large ? 28 : 16;
+  return (
+    <svg data-icon="unreachable" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="shrink-0 mt-0.5 text-warning">
+      <path d="m2 2 20 20" /><path d="M7 12 5.5 13.5a3.5 3.5 0 0 0 5 5L12 17" /><path d="m17 12 1.5-1.5a3.5 3.5 0 0 0-5-5L12 7" />
+      <path d="m8 16 1.5-1.5" /><path d="M14.5 9.5 16 8" />
+    </svg>
+  );
+}
+
+/**
+ * Error with Retry. When the UI's proxy couldn't reach the gateway at all
+ * (GATEWAY_UNREACHABLE / GATEWAY_TIMEOUT) it shows a distinct state, so an
+ * outage reads differently from a request the gateway refused.
+ */
 export function LoadError({ title, error, onRetry, compact = false }: Props) {
   const detail = error instanceof Error ? error.message : null;
+  const unreachable = isGatewayUnreachable(error);
+
   return (
     <div
       role="alert"
+      data-error-kind={unreachable ? 'unreachable' : 'error'}
       className={cn(
         compact
-          ? 'mb-4 flex items-center justify-between gap-4 rounded-lg border border-danger/30 bg-danger/10 px-4 py-3 text-sm'
+          ? cn('mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-lg border px-4 py-3 text-sm',
+            unreachable ? 'border-warning/40 bg-warning/10' : 'border-danger/30 bg-danger/10')
           : 'flex flex-col items-center justify-center py-16 px-4 text-center',
       )}
     >
-      <div className={cn('flex gap-2.5', !compact && 'flex-col items-center')}>
-        <AlertIcon />
-        <div>
-          <p className="font-medium text-danger">{title}</p>
-          {detail && <p className="mt-1 text-xs text-fg-muted font-mono">{detail}</p>}
+      <div className={cn('flex min-w-0 gap-2.5', !compact && 'flex-col items-center')}>
+        {unreachable ? <UnplugIcon large={!compact} /> : <AlertIcon />}
+        <div className="min-w-0">
+          {unreachable ? (
+            <>
+              <p className="font-medium text-fg">Can&apos;t reach the Pactra gateway</p>
+              <p className="mt-1 text-fg-muted">{title}</p>
+              <p className={cn('mt-1 text-xs text-fg-muted', !compact && 'mx-auto max-w-sm')}>
+                The UI is running, but the gateway didn&apos;t answer. Nothing can be approved until it&apos;s back.
+              </p>
+            </>
+          ) : (
+            <p className="font-medium text-danger">{title}</p>
+          )}
+          {detail && <p className="mt-1 break-words font-mono text-xs text-fg-muted">{detail}</p>}
         </div>
       </div>
       <Button size="sm" onClick={onRetry} className={cn('shrink-0', !compact && 'mt-4')}>

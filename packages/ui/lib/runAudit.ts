@@ -6,6 +6,8 @@ export interface RunAuditEvent {
   actor_id: string;
   tool_name: string;
   payload_redacted: Record<string, unknown> | null;
+  /** Gateway-written metadata, e.g. { from, to, reason, policy } on state changes. */
+  metadata?: unknown;
   created_at: string;
 }
 

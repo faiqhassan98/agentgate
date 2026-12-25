@@ -4,9 +4,11 @@ import { useMemo } from 'react';
 import { useTTL } from '@/lib/useTTL';
 import { cn } from '@/lib/cn';
 import { Badge } from '@/components/ui/Badge';
-import { RISK_SHORT, RISK_TONE, rowOpenButton } from '@/lib/runDisplay';
+import { TD, TR } from '@/components/ui/Table';
+import { TTLRing } from './TTLRing';
+import { ACTION_CLASS_TONE, RISK_SHORT, RISK_TONE, rowOpenButton, type ActionClass } from '@/lib/runDisplay';
 
-interface Run {
+export interface QueueRun {
   id: string;
   correlation_id: string;
   tool_name: string;
@@ -17,10 +19,14 @@ interface Run {
   created_at: string;
   quorum_threshold?: number;
   votes_so_far?: number;
+  /** owner/repo etc. from the gateway; null when it can't be shown in plain text. */
+  target?: string | null;
 }
 
 interface Props {
-  run: Run;
+  run: QueueRun;
+  /** From the tool catalog by tool name; null if the tool isn't in it. */
+  actionClass?: ActionClass | null;
   serverDate: string | null;
   fetchStart: number;
   clientReceiveTime: number;
@@ -29,25 +35,20 @@ interface Props {
 }
 
 // Left accent stripe; the risk is also written out in its own column.
+// The max-md: copies keep the stripe on stacked cards, whose border is set per breakpoint.
 const RISK_TIER_BORDER: Record<1 | 2 | 3, string> = {
-  1: 'border-l-success',
-  2: 'border-l-warning',
-  3: 'border-l-danger',
+  1: 'border-l-success max-md:border-l-success',
+  2: 'border-l-warning max-md:border-l-warning',
+  3: 'border-l-danger max-md:border-l-danger',
 };
 
-function pad2(n: number): string { return String(n).padStart(2, '0'); }
-
-function formatTTL(ms: number): string {
-  if (ms <= 0) return 'Expired';
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  const h = Math.floor(m / 60);
-  if (h > 0) return `${h}h ${pad2(m % 60)}m`;
-  if (m > 0) return `${m}m ${pad2(s % 60)}s`;
-  return `${s}s`;
+export function ttlWindowMs(run: { ttl_expires_at: string | null; created_at?: string }): number | null {
+  if (!run.ttl_expires_at || !run.created_at) return null;
+  const total = new Date(run.ttl_expires_at).getTime() - new Date(run.created_at).getTime();
+  return Number.isFinite(total) && total > 0 ? total : null;
 }
 
-export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelected, onClick }: Props) {
+export function RunRow({ run, actionClass = null, serverDate, fetchStart, clientReceiveTime, isSelected, onClick }: Props) {
   const { ttl_expires_at: ttlExpiresAt } = run;
   const snapshot = useMemo(
     () => ttlExpiresAt
@@ -55,47 +56,51 @@ export function RunRow({ run, serverDate, fetchStart, clientReceiveTime, isSelec
       : null,
     [ttlExpiresAt, serverDate, fetchStart, clientReceiveTime],
   );
-  const { remainingMs, expired } = useTTL(snapshot);
+  const { remainingMs } = useTTL(snapshot);
+  const quorum = (run.quorum_threshold ?? 1) > 1;
 
   return (
-    <tr
+    <TR
       onClick={onClick}
       data-selected={isSelected || undefined}
       className={cn(
-        'cursor-pointer border-l-4 motion-safe:transition-colors motion-safe:duration-150',
+        'cursor-pointer border-l-4 max-md:border-l-4',
         RISK_TIER_BORDER[run.risk_tier],
         isSelected ? 'bg-brand-violet/10' : 'hover:bg-surface-2',
       )}
     >
-      <td className="px-4 py-3">
-        {/* Keyboard entry point; a row click still opens the panel too. */}
-        <button
-          type="button"
-          data-row-open={run.correlation_id}
-          aria-label={`Open ${run.tool_name} requested by ${run.actor_id}`}
-          onClick={(e) => { e.stopPropagation(); onClick(); }}
-          className={cn(rowOpenButton, 'text-fg')}
-        >
-          {run.tool_name}
-        </button>
-      </td>
-      <td className="px-4 py-3 font-mono text-fg-muted">{run.actor_id}</td>
-      <td className="px-4 py-3">
+      <TD className="max-md:pb-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Keyboard entry point; a row click still opens the panel too. */}
+          <button
+            type="button"
+            data-row-open={run.correlation_id}
+            aria-label={`Open ${run.tool_name} requested by ${run.actor_id}`}
+            onClick={(e) => { e.stopPropagation(); onClick(); }}
+            className={cn(rowOpenButton, 'text-fg')}
+          >
+            {run.tool_name}
+          </button>
+          {actionClass && <Badge tone={ACTION_CLASS_TONE[actionClass]}>{actionClass}</Badge>}
+        </div>
+      </TD>
+      <TD label="Agent" className="font-mono text-xs text-fg-muted">{run.actor_id}</TD>
+      <TD label="Target" className="font-mono text-xs text-fg md:max-w-[14rem] md:truncate">
+        {run.target ? <span title={run.target}>{run.target}</span> : <span className="text-fg-subtle" aria-label="Not available">—</span>}
+      </TD>
+      <TD label="Risk">
         <Badge tone={RISK_TONE[run.risk_tier]}>{RISK_SHORT[run.risk_tier]}</Badge>
-      </td>
-      <td className={cn('px-4 py-3 font-mono tabular-nums text-xs min-w-[5.5rem]', expired ? 'text-danger' : 'text-fg')}>
-        {run.ttl_expires_at ? formatTTL(remainingMs) : '—'}
-      </td>
-      <td className="px-4 py-3 tabular-nums text-xs text-fg-muted">
-        {new Date(run.created_at).toLocaleString()}
-      </td>
-      <td className="px-4 py-3 text-xs">
-        {(run.quorum_threshold ?? 1) > 1 ? (
+      </TD>
+      <TD label="Time left" className="min-w-[7rem]">
+        {ttlExpiresAt ? <TTLRing remainingMs={remainingMs} totalMs={ttlWindowMs(run)} /> : <span className="text-fg-subtle">—</span>}
+      </TD>
+      <TD label="Votes" className="text-xs">
+        {quorum ? (
           <Badge tone="brand">{run.votes_so_far ?? 0}/{run.quorum_threshold} votes</Badge>
         ) : (
           <span className="text-fg-subtle">—</span>
         )}
-      </td>
-    </tr>
+      </TD>
+    </TR>
   );
 }

@@ -35,3 +35,30 @@ export function findRowOpener(id: string): HTMLElement | null {
 export const rowOpenButton =
   'rounded text-left font-mono hover:underline underline-offset-2 focus:outline-none ' +
   'focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-surface';
+
+export type ActionClass = 'read' | 'write' | 'destructive';
+
+export function isActionClass(v: unknown): v is ActionClass {
+  return v === 'read' || v === 'write' || v === 'destructive';
+}
+
+export const ACTION_CLASS_TONE: Record<ActionClass, BadgeTone> = { read: 'neutral', write: 'brand', destructive: 'danger' };
+
+/** Under this, time remaining is flagged "low" (text and icon, not just colour). */
+export const TTL_LOW_MS = 2 * 60_000;
+
+function pad2(n: number): string { return String(n).padStart(2, '0'); }
+
+export function formatTTL(ms: number): string {
+  if (ms <= 0) return 'Expired';
+  const s = Math.floor(ms / 1000);
+  const m = Math.floor(s / 60);
+  const h = Math.floor(m / 60);
+  if (h > 0) return `${h}h ${pad2(m % 60)}m`;
+  if (m > 0) return `${m}m ${pad2(s % 60)}s`;
+  return `${s}s`;
+}
+
+export function formatClock(iso: string | Date): string {
+  return new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}

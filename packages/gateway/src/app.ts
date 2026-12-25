@@ -135,7 +135,7 @@ export function createApp(
 
   app.use('/actions',           actionsRouter(actionService, evidenceService, approvalService));
   app.use('/approval',          approvalRouter(approvalService));
-  app.use('/runs',              runsRouter(pool));
+  app.use('/runs',              runsRouter(pool, catalog));
   app.use('/audit',             auditRouter(pool));
   app.use('/circuit-breakers',  circuitBreakersRouter(pool));
   app.use('/catalog',           catalogRouter(config.catalogVersion, catalog));

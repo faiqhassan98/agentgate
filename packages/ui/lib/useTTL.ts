@@ -22,7 +22,11 @@ export function computeDrift(snap: PollSnapshot): number {
 
 export function useTTL(snapshot: PollSnapshot | null): TTLState {
   const driftRef = useRef<number>(0);
-  const [remainingMs, setRemainingMs] = useState(0);
+  // First value computed the same way as each tick, so a live TTL never reads
+  // as 0 ("expired") for the frame before the first tick.
+  const [remainingMs, setRemainingMs] = useState(() => snapshot
+    ? Math.max(0, new Date(snapshot.ttlExpiresAt).getTime() - (Date.now() + computeDrift(snapshot)))
+    : 0);
 
   useEffect(() => {
     if (snapshot) {

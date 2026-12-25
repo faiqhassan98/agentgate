@@ -20,11 +20,15 @@ interface Props {
   dismissible?: boolean;
   /** See useDialogFocus. */
   returnFocus?: () => HTMLElement | null;
+  /** Pinned below the scrolling body (e.g. the decision buttons). */
+  footer?: ReactNode;
+  /** 'danger' marks the whole sheet (destructive actions). */
+  tone?: 'default' | 'danger';
   children: ReactNode;
 }
 
 /** Right-hand modal sheet. */
-export function Panel({ open, onClose, title, eyebrow, subtitle, dismissible = true, returnFocus, children }: Props) {
+export function Panel({ open, onClose, title, eyebrow, subtitle, dismissible = true, returnFocus, footer, tone = 'default', children }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const tryClose = () => { if (dismissible) onClose(); };
@@ -46,16 +50,18 @@ export function Panel({ open, onClose, title, eyebrow, subtitle, dismissible = t
         ref={ref}
         role="dialog"
         aria-modal="true"
+        data-tone={tone}
         aria-labelledby={titleId}
         tabIndex={-1}
         inert={!open}
         className={cn(
           'fixed right-0 top-0 z-50 flex h-full w-full max-w-xl flex-col border-l border-line bg-surface shadow-panel focus:outline-none',
+          tone === 'danger' && 'border-t-4 border-t-danger',
           'motion-safe:transition-transform motion-safe:duration-[250ms] motion-safe:ease-out',
           open ? 'translate-x-0' : 'translate-x-full',
         )}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-line px-6 py-5">
+        <div className={cn('flex items-start justify-between gap-3 border-b border-line px-6 py-5', tone === 'danger' && 'bg-danger/5')}>
           <div className="min-w-0 flex-1">
             {eyebrow && <div className="mb-1.5 flex flex-wrap items-center gap-2">{eyebrow}</div>}
             <h2 id={titleId} className="truncate font-mono text-base font-semibold text-fg">{title}</h2>
@@ -77,7 +83,8 @@ export function Panel({ open, onClose, title, eyebrow, subtitle, dismissible = t
             </svg>
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto">{children}</div>
+        <div data-panel-body className="flex-1 overflow-y-auto">{children}</div>
+        {footer && <div data-panel-footer className="border-t border-line bg-surface px-6 py-4">{footer}</div>}
       </div>
     </>
   );

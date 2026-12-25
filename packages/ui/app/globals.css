@@ -58,3 +58,32 @@
     background-color: rgb(var(--canvas));
   }
 }
+
+/*
+ * Loading placeholders. Plain surface-2 blocks by default; the moving shimmer
+ * and the fade-in only run when the user hasn't asked for reduced motion.
+ */
+@layer components {
+  .skeleton-shimmer {
+    border-radius: 6px;
+    background-color: rgb(var(--surface-2));
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton-shimmer {
+    background-image: linear-gradient(90deg, rgb(var(--surface-2)) 0%, rgb(var(--line-strong) / 0.7) 50%, rgb(var(--surface-2)) 100%);
+    background-size: 200% 100%;
+    animation: skeleton-shimmer 1.4s linear infinite;
+  }
+  .fade-in {
+    animation: fade-in 200ms ease-out both;
+  }
+}
+@keyframes skeleton-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}

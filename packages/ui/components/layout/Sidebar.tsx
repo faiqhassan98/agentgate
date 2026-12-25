@@ -12,6 +12,25 @@ import { Wordmark } from '@/components/brand/Wordmark';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { Spinner } from '@/components/ui/Spinner';
 import { SystemStatusStrip } from './SystemStatusStrip';
+import useSWR from 'swr';
+import { QUEUE_PAGE_SIZE, QUEUE_URL, fetchRunsPage, type RunsPage } from '@/lib/queuePage';
+
+/** How often the sidebar's pending count refreshes, on every page. */
+export const PENDING_COUNT_REFRESH_MS = 15_000;
+
+/**
+ * Pending approvals for the sidebar: exact when the queue fits on its first
+ * page, "25+" when there is a next page, nothing while loading or on error.
+ * Uses the Queue table's page-1 key, so on the Queue page it shares its cache.
+ */
+function usePendingCount(): { text: string; spoken: string } | null {
+  const { data, error } = useSWR<RunsPage>(QUEUE_URL, fetchRunsPage, { refreshInterval: PENDING_COUNT_REFRESH_MS });
+  if (error || !data || !Array.isArray(data.data?.runs)) return null;
+  const n = data.data.runs.length;
+  if (data.data.next_cursor) return { text: `${QUEUE_PAGE_SIZE}+`, spoken: `more than ${QUEUE_PAGE_SIZE} pending` };
+  if (n === 0) return null;
+  return { text: String(n), spoken: `${n} pending` };
+}
 
 const COLLAPSED_KEY = 'pactra.sidebar.collapsed';
 
@@ -48,6 +67,7 @@ function isPlainNavClick(e: MouseEvent, href: string, pathname: string): boolean
 function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
   const pathname = usePathname();
   const { show } = useBrandLoader();
+  const pending = usePendingCount();
 
   return (
     <nav aria-label="Main">
@@ -59,6 +79,7 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
               <Link
                 href={href}
                 aria-current={active ? 'page' : undefined}
+                aria-label={href === '/' && pending ? `${label}, ${pending.spoken}` : undefined}
                 title={collapsed ? label : undefined}
                 onClick={(e) => {
                   if (isPlainNavClick(e, href, pathname)) show();
@@ -71,8 +92,20 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
                   collapsed && 'justify-center px-0',
                 )}
               >
-                <span className={active ? 'text-brand-magenta' : 'text-fg-subtle'}>{icon}</span>
+                <span className={cn('relative', active ? 'text-brand-magenta' : 'text-fg-subtle')}>
+                  {icon}
+                  {href === '/' && pending && collapsed && (
+                    <span aria-hidden="true" data-pending-count className="absolute -right-2.5 -top-2 rounded-full bg-brand-violet px-1 text-[10px] font-semibold leading-4 text-white">
+                      {pending.text}
+                    </span>
+                  )}
+                </span>
                 <span className={collapsed ? 'sr-only' : undefined}>{label}</span>
+                {href === '/' && pending && !collapsed && (
+                  <span aria-hidden="true" data-pending-count className="ml-auto rounded-full bg-brand-violet/15 px-1.5 text-[11px] font-semibold tabular-nums leading-5 text-brand-violet">
+                    {pending.text}
+                  </span>
+                )}
               </Link>
             </li>
           );

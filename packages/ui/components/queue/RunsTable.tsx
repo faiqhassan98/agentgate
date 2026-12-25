@@ -2,19 +2,23 @@
 
 import useSWR from 'swr';
 import useSWRInfinite from 'swr/infinite';
-import { useState } from 'react';
-import { RunRow } from './RunRow';
+import { useRef, useState } from 'react';
+import { RunRow, type QueueRun } from './RunRow';
+import { QUEUE_URL, fetchRunsPage, type RunsPage } from '@/lib/queuePage';
+
+export { QUEUE_URL, fetchRunsPage, type RunsPage };
 import { ActionDetailPanel } from './ActionDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Skeleton } from '@/components/ui/Skeleton';
-import { Table, TBody, TH, THead } from '@/components/ui/Table';
-import { assertOk, fetchJson } from '@/lib/fetchJson';
-import { findRowOpener } from '@/lib/runDisplay';
+import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
+import { fetchJson } from '@/lib/fetchJson';
+import { findRowOpener, isActionClass, type ActionClass } from '@/lib/runDisplay';
 
 interface CatalogTool {
   name: string;
+  action_class?: string;
   resourceAllowlist?: string[];
 }
 
@@ -22,7 +26,12 @@ interface CatalogResponse {
   tools: CatalogTool[];
 }
 
-function useBlockedTools(): { blockedTools: string[]; catalogError: unknown; retryCatalog: () => void } {
+function useCatalog(): {
+  blockedTools: string[];
+  actionClassOf: (tool: string) => ActionClass | null;
+  catalogError: unknown;
+  retryCatalog: () => void;
+} {
   const { data, error, mutate } = useSWR<CatalogResponse>('/api/catalog', (url: string) =>
     fetchJson<CatalogResponse>(url),
     { revalidateOnFocus: false },
@@ -32,45 +41,18 @@ function useBlockedTools(): { blockedTools: string[]; catalogError: unknown; ret
       .filter(t => 'resourceAllowlist' in t && (t.resourceAllowlist ?? []).length === 0)
       .map(t => t.name)
     : [];
-  return { blockedTools, catalogError: error, retryCatalog: () => { void mutate(); } };
+  // Action class by tool name, from the current catalog.
+  const classes = new Map<string, ActionClass>();
+  for (const t of data?.tools ?? []) if (isActionClass(t.action_class)) classes.set(t.name, t.action_class);
+  return {
+    blockedTools,
+    actionClassOf: (tool) => classes.get(tool) ?? null,
+    catalogError: error,
+    retryCatalog: () => { void mutate(); },
+  };
 }
 
-interface Run {
-  id: string;
-  correlation_id: string;
-  tool_name: string;
-  actor_id: string;
-  current_state: string;
-  risk_tier: 1 | 2 | 3;
-  ttl_expires_at: string | null;
-  created_at: string;
-  quorum_threshold?: number;
-  votes_so_far?: number;
-}
-
-interface RunsResponse {
-  runs: Run[];
-  next_cursor: string | null;
-}
-
-/** One page plus the timing of the request that fetched it, for that page's TTL countdowns. */
-export interface RunsPage {
-  data: RunsResponse;
-  serverDate: string | null;
-  fetchStart: number;
-  clientReceiveTime: number;
-}
-
-async function fetchRunsPage(url: string): Promise<RunsPage> {
-  const fetchStart = Date.now();
-  const res = await assertOk(await fetch(url));
-  const clientReceiveTime = Date.now();
-  const serverDate = res.headers.get('date');
-  const data = await res.json() as RunsResponse;
-  return { data, serverDate, fetchStart, clientReceiveTime };
-}
-
-const QUEUE_URL = '/api/runs?state=pending_approval&limit=25';
+type Run = QueueRun;
 
 // Oldest first, keyset cursor on (created_at, id). Page N's key comes from page
 // N-1's next_cursor, and SWR rebuilds the keys from freshly fetched pages on
@@ -100,17 +82,19 @@ function flattenPages(pages: RunsPage[] | undefined): QueueRow[] {
   return rows;
 }
 
+const SKELETON_WIDTHS = ['w-36', 'w-24', 'w-32', 'w-12', 'w-20', 'w-10'];
+
 function SkeletonRows() {
   return (
     <>
       {[...Array(3)].map((_, i) => (
-        <tr key={i} className="border-l-4 border-l-transparent">
-          {[...Array(6)].map((_, j) => (
-            <td key={j} className="px-4 py-3">
-              <Skeleton className={`h-4 ${j === 0 ? 'w-32' : j === 1 ? 'w-24' : j === 4 ? 'w-28' : 'w-12'}`} />
-            </td>
+        <TR key={i} className="border-l-4 border-l-transparent">
+          {SKELETON_WIDTHS.map((w, j) => (
+            <TD key={j}>
+              <Skeleton className={`h-4 ${w}`} />
+            </TD>
           ))}
-        </tr>
+        </TR>
       ))}
     </>
   );
@@ -123,9 +107,10 @@ const QUEUE_EMPTY_ICON = (
 );
 
 export function RunsTable() {
-  const { blockedTools, catalogError, retryCatalog } = useBlockedTools();
+  const { blockedTools, actionClassOf, catalogError, retryCatalog } = useCatalog();
   const [selectedRun, setSelectedRun] = useState<Run | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
+  const lastTimingRef = useRef<RunsPage | null>(null);
 
   const { data: pages, error: runsError, isLoading, size, setSize, mutate: retryRuns } = useSWRInfinite<RunsPage>(
     queueKey,
@@ -145,7 +130,16 @@ export function RunsTable() {
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = runsError !== undefined && morePending;
 
-  function openPanel(run: Run) {
+  // The open panel follows the latest copy of its run (votes, TTL timing). If a
+  // successful refresh no longer lists it, it was decided or expired elsewhere:
+  // the panel stays open with the last copy and is told so. Refreshes never
+  // reorder rows (keyset order on created_at, id) and never remount the panel.
+  const liveRow = selectedRun ? rows.find(r => r.run.correlation_id === selectedRun.correlation_id) : undefined;
+  if (liveRow) lastTimingRef.current = liveRow.page;
+  const stillQueued = liveRow !== undefined || pages === undefined || runsError !== undefined;
+
+  function openPanel(run: Run, page: RunsPage) {
+    lastTimingRef.current = page;
     setSelectedRun(run);
     requestAnimationFrame(() => setPanelOpen(true));
   }
@@ -186,46 +180,47 @@ export function RunsTable() {
         </div>
       )}
 
-      <Table>
+      <Table stack>
         <THead>
           <tr>
             <TH>Tool</TH>
-            <TH>Actor</TH>
+            <TH>Agent</TH>
+            <TH>Target</TH>
             <TH>Risk</TH>
-            <TH>TTL</TH>
-            <TH>Created</TH>
+            <TH>Time left</TH>
             <TH>Votes</TH>
           </tr>
         </THead>
         <TBody>
           {runsError !== undefined && runs.length === 0 ? (
-            <tr>
-              <td colSpan={6}>
+            <TR>
+              <TD colSpan={6}>
                 <LoadError
                   title="Could not load the approval queue."
                   error={runsError}
                   onRetry={() => { void retryRuns(); }}
                 />
-              </td>
-            </tr>
+              </TD>
+            </TR>
           ) : isLoading && runs.length === 0 ? (
             <SkeletonRows />
           ) : runs.length === 0 ? (
-            <tr>
-              <td colSpan={6}>
+            <TR>
+              <TD colSpan={6}>
                 <EmptyState icon={QUEUE_EMPTY_ICON} title="Queue is clear" description="No actions are pending approval right now" />
-              </td>
-            </tr>
+              </TD>
+            </TR>
           ) : (
             rows.map(({ run, page }) => (
               <RunRow
                 key={run.id}
                 run={run}
+                actionClass={actionClassOf(run.tool_name)}
                 serverDate={page.serverDate}
                 fetchStart={page.fetchStart}
                 clientReceiveTime={page.clientReceiveTime}
                 isSelected={selectedRun?.correlation_id === run.correlation_id}
-                onClick={() => openPanel(run)}
+                onClick={() => openPanel(run, page)}
               />
             ))
           )}
@@ -243,7 +238,9 @@ export function RunsTable() {
       {selectedRun && (
         <ActionDetailPanel
           key={selectedRun.correlation_id}
-          run={selectedRun}
+          run={liveRow?.run ?? selectedRun}
+          timing={liveRow?.page ?? lastTimingRef.current}
+          stillQueued={stillQueued}
           isOpen={panelOpen}
           onClose={closePanel}
           returnFocus={() => findRowOpener(selectedRun.correlation_id)}
