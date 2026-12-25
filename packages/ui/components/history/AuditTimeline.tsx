@@ -1,41 +1,200 @@
 'use client';
 
+import type { ReactNode } from 'react';
 import type { RunAuditEvent } from '@/lib/runAudit';
-import { Skeleton } from '@/components/ui/Skeleton';
+import { formatDateTime } from '@/lib/datetime';
+import { auditSeverity, type AuditSeverity } from '@/lib/auditSeverity';
+import { readReason, readRejectionNote, readVerdicts, reasonText } from '@/lib/escalation';
+import { PolicyVerdicts } from '@/components/ui/PolicyVerdicts';
+import { Shimmer } from '@/components/ui/Shimmer';
 
 interface Props {
   events: RunAuditEvent[];
 }
 
-// Dot colours are decoration only; the event type is always written out.
-const EVENT_COLOR: Record<string, string> = {
-  proposed:        'bg-brand-violet',
-  escalated:       'bg-brand-magenta',
-  approved:        'bg-success',
-  executed:        'bg-success',
-  rejected:        'bg-fg-subtle',
-  blocked:         'bg-danger',
-  failed:          'bg-danger',
-  expired:         'bg-warning',
-  outcome_unknown: 'bg-warning',
+// Dot colours come from auditSeverity and are decoration only: every step's
+// event is written out in words.
+const DOT: Record<AuditSeverity, string> = {
+  success: 'bg-success',
+  danger: 'bg-danger',
+  warning: 'bg-warning',
+  neutral: 'bg-fg-subtle',
 };
 
-function formatTs(iso: string) {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short', day: 'numeric',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-  });
+const LABEL: Record<string, string> = {
+  proposed: 'Proposed',
+  escalated: 'Escalated',
+  blocked: 'Blocked',
+  approved: 'Approved',
+  rejected: 'Rejected',
+  expired: 'Expired',
+  executing: 'Execution started',
+  executed: 'Executed',
+  failed: 'Failed',
+  outcome_unknown: 'Outcome unknown',
+  quorum_vote: 'Vote recorded',
+  detail_viewed: 'Viewed',
+};
+
+export type TimelineItem =
+  | { kind: 'event'; event: RunAuditEvent }
+  | { kind: 'views'; events: RunAuditEvent[] };
+
+/** Events in order; two or more detail_viewed in a row become one "Viewed N times" item. */
+export function buildTimeline(events: RunAuditEvent[]): TimelineItem[] {
+  const items: TimelineItem[] = [];
+  let run: RunAuditEvent[] = [];
+  const flush = () => {
+    if (run.length === 1) items.push({ kind: 'event', event: run[0]! });
+    else if (run.length > 1) items.push({ kind: 'views', events: run });
+    run = [];
+  };
+  for (const ev of events) {
+    if (ev.event_type === 'detail_viewed') { run.push(ev); continue; }
+    flush();
+    items.push({ kind: 'event', event: ev });
+  }
+  flush();
+  return items;
+}
+
+function fromState(ev: RunAuditEvent): unknown {
+  return (ev.metadata as { from?: unknown } | null)?.from;
+}
+
+export interface StepActor {
+  label: string;
+  /** True when the gateway made the decision; the stored actor_id is the run's agent. */
+  system: boolean;
+}
+
+/**
+ * Who the timeline credits with a step. applyEvent stores the run's agent as
+ * actor_id for every event except approve/reject, so for steps the gateway
+ * decides the agent's ID would be misleading. Display only: stored data and the
+ * Audit log keep the real actor_id.
+ * - escalated / blocked, and executing straight from proposed: written from the
+ *   policy engine's verdict (policy/engine.ts → policy_escalate/block/allow).
+ * - expired: the gateway's TTL check (sweeper, or the approval path on a late call).
+ * - failed from pending_approval: the gateway's catalog check (CATALOG_CHANGED).
+ */
+export function stepActor(ev: RunAuditEvent): StepActor {
+  switch (ev.event_type) {
+    case 'escalated':
+    case 'blocked':
+      return { label: 'Policy engine', system: true };
+    case 'executing':
+      if (fromState(ev) === 'proposed') return { label: 'Policy engine', system: true };
+      break;
+    case 'expired':
+      return { label: 'Gateway', system: true };
+    case 'failed':
+      if (fromState(ev) === 'pending_approval') return { label: 'Gateway', system: true };
+      break;
+  }
+  return { label: ev.actor_id, system: false };
+}
+
+/** The step's heading, naming who did it where that is the point of the step. */
+export function stepTitle(ev: RunAuditEvent): string {
+  const reason = readReason(ev.metadata);
+  switch (ev.event_type) {
+    case 'approved': return `Approved by ${ev.actor_id}`;
+    case 'rejected':
+      if (reason === 'PAYLOAD_HASH_MISMATCH') return 'Approval refused: the payload didn’t match';
+      if (reason === 'REJECTED_BY_APPROVER') return `Rejected by ${ev.actor_id}`;
+      return 'Rejected';
+    case 'quorum_vote': return `Vote by ${ev.actor_id}`;
+    case 'detail_viewed': return `Viewed by ${ev.actor_id}`;
+    case 'executing':
+      return fromState(ev) === 'proposed' ? 'Allowed by policy, execution started' : 'Execution started';
+    default: return LABEL[ev.event_type] ?? ev.event_type;
+  }
+}
+
+function Step({ severity, title, time, actor, children, last }: {
+  severity: AuditSeverity; title: ReactNode; time: string; actor: StepActor | null; children?: ReactNode; last: boolean;
+}) {
+  return (
+    <li data-step data-severity={severity} className="relative flex items-start gap-3 pb-4">
+      {!last && <div aria-hidden="true" className="absolute bottom-0 left-[4px] top-3.5 w-px bg-line-strong" />}
+      <div aria-hidden="true" data-dot className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${DOT[severity]}`} />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+          <span data-step-title className="text-sm font-medium text-fg">{title}</span>
+          <time dateTime={time} className="whitespace-nowrap text-xs tabular-nums text-fg-subtle">{formatDateTime(time)}</time>
+        </div>
+        {actor && (
+          <p data-step-actor={actor.system ? 'system' : 'identity'} className={`mt-0.5 truncate text-xs text-fg-muted ${actor.system ? '' : 'font-mono'}`}>
+            {actor.label}
+          </p>
+        )}
+        {children && <div className="mt-2 space-y-2">{children}</div>}
+      </div>
+    </li>
+  );
+}
+
+function EventStep({ ev, last }: { ev: RunAuditEvent; last: boolean }) {
+  const reason = readReason(ev.metadata);
+  const verdicts = readVerdicts(ev.metadata);
+  const note = ev.event_type === 'rejected' ? readRejectionNote(ev.metadata) : null;
+  const mismatch = ev.event_type === 'rejected' && reason === 'PAYLOAD_HASH_MISMATCH';
+  const showReason = reason !== null && reason !== 'REJECTED_BY_APPROVER';
+  const sentence = showReason ? reasonText(reason) : null;
+
+  return (
+    <Step severity={auditSeverity(ev.event_type)} title={stepTitle(ev)} time={ev.created_at} actor={stepActor(ev)} last={last}>
+      {mismatch && (
+        <p className="text-xs text-fg">
+          The approval by <span className="font-mono">{ev.actor_id}</span> was refused because the payload didn’t match what was approved. Nothing ran.
+        </p>
+      )}
+      {showReason && (
+        <p data-step-reason className="text-xs text-fg">
+          {sentence && <>{sentence} </>}
+          <code className={sentence ? 'font-mono text-[11px] text-fg-muted' : 'font-mono'}>{reason}</code>
+        </p>
+      )}
+      {note && (
+        <blockquote data-rejection-note className="rounded-md border-l-2 border-danger/50 bg-surface-2 px-3 py-2 text-xs text-fg">
+          <span className="font-medium">Rejection note: </span>{note}
+        </blockquote>
+      )}
+      <PolicyVerdicts verdicts={verdicts} />
+    </Step>
+  );
+}
+
+function ViewsStep({ events, last }: { events: RunAuditEvent[]; last: boolean }) {
+  return (
+    <Step severity="neutral" title={`Viewed ${events.length} times`} time={events[0]!.created_at} actor={null} last={last}>
+      <details data-views-group className="rounded-md border border-line">
+        <summary className="cursor-pointer rounded-md px-3 py-1.5 text-xs text-fg-muted hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
+          Who viewed it and when
+        </summary>
+        <ul className="divide-y divide-line border-t border-line">
+          {events.map(ev => (
+            <li key={ev.seq_no} className="flex flex-wrap justify-between gap-2 px-3 py-1.5 text-xs">
+              <span className="font-mono text-fg">{ev.actor_id}</span>
+              <time dateTime={ev.created_at} className="tabular-nums text-fg-subtle">{formatDateTime(ev.created_at)}</time>
+            </li>
+          ))}
+        </ul>
+      </details>
+    </Step>
+  );
 }
 
 export function AuditTimelineSkeleton() {
   return (
-    <div className="space-y-3">
-      {[...Array(3)].map((_, i) => (
+    <div className="space-y-4" aria-hidden="true">
+      {[...Array(4)].map((_, i) => (
         <div key={i} className="flex items-start gap-3">
-          <Skeleton className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full" />
-          <div className="flex-1 space-y-1">
-            <Skeleton className="h-3.5 w-24" />
-            <Skeleton className="h-3 w-32" />
+          <Shimmer className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full" />
+          <div className="flex-1 space-y-1.5">
+            <Shimmer className="h-3.5 w-40" />
+            <Shimmer className="h-3 w-24" />
           </div>
         </div>
       ))}
@@ -46,43 +205,16 @@ export function AuditTimelineSkeleton() {
 /** Presentational only: the caller loads the run's events (see fetchRunAudit). */
 export function AuditTimeline({ events }: Props) {
   if (events.length === 0) {
-    return (
-      <p className="text-xs italic text-fg-muted">No audit events found.</p>
-    );
+    return <p className="text-xs italic text-fg-muted">No audit events found.</p>;
   }
-
+  const items = buildTimeline(events);
   return (
-    <ol className="relative space-y-0">
-      {events.map((ev, idx) => {
-        const dotColor = EVENT_COLOR[ev.event_type] ?? 'bg-fg-subtle';
-        const isLast = idx === events.length - 1;
-        return (
-          <li key={ev.seq_no} className="flex items-start gap-3 pb-3 relative">
-            {/* Vertical connector line */}
-            {!isLast && (
-              <div aria-hidden="true" className="absolute bottom-0 left-[4px] top-3.5 w-px bg-line-strong" />
-            )}
-            <div aria-hidden="true" className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${dotColor}`} />
-            <div className="flex-1 min-w-0">
-              <div className="flex items-baseline justify-between gap-2 flex-wrap">
-                <span className="font-mono text-xs font-medium text-fg">
-                  {ev.event_type}
-                </span>
-                <span
-                  className="whitespace-nowrap text-xs tabular-nums text-fg-subtle"
-                  title={ev.created_at}
-                >
-                  {formatTs(ev.created_at)}
-                </span>
-              </div>
-              {ev.actor_id && (
-                <p className="mt-0.5 truncate text-xs text-fg-muted">
-                  {ev.actor_id}
-                </p>
-              )}
-            </div>
-          </li>
-        );
+    <ol data-timeline className="relative">
+      {items.map((item, i) => {
+        const last = i === items.length - 1;
+        return item.kind === 'views'
+          ? <ViewsStep key={`v-${item.events[0]!.seq_no}`} events={item.events} last={last} />
+          : <EventStep key={item.event.seq_no} ev={item.event} last={last} />;
       })}
     </ol>
   );

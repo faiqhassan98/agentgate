@@ -9,17 +9,21 @@ import { LoadError } from '@/components/ui/LoadError';
 import { Badge, type BadgeTone } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Panel } from '@/components/ui/Panel';
+import { CopyButton } from '@/components/ui/CopyButton';
+import { PolicyVerdicts } from '@/components/ui/PolicyVerdicts';
+import { Shimmer } from '@/components/ui/Shimmer';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useToast } from '@/components/ui/Toast';
 import { TTLRing } from './TTLRing';
 import { ttlWindowMs, type QueueRun } from './RunRow';
 import { FetchError, fetchJson } from '@/lib/fetchJson';
+import { formatDateTime } from '@/lib/datetime';
 import { actionErrorText, meansNoLongerPending } from '@/lib/gatewayErrors';
-import { escalationText, readEscalation, readOutcome, verdictLabel, type RunOutcome } from '@/lib/escalation';
+import { escalationText, readEscalation, readOutcome, type RunOutcome } from '@/lib/escalation';
 import { fetchRunAudit } from '@/lib/runAudit';
 import { useTTL } from '@/lib/useTTL';
 import { cn } from '@/lib/cn';
-import { ACTION_CLASS_TONE, RISK_LABEL, RISK_TONE, formatClock, isActionClass } from '@/lib/runDisplay';
+import { ACTION_CLASS_TONE, RISK_LABEL, RISK_TONE, isActionClass } from '@/lib/runDisplay';
 
 interface DetailResponse {
   payload: Record<string, unknown>;
@@ -92,10 +96,9 @@ function Section({ label, children, id }: { label: string; children: ReactNode; 
   );
 }
 
-const VERDICT_TONE: Record<string, BadgeTone> = { allow: 'neutral', escalate: 'warning', block: 'danger' };
 
 function outcomeText(o: RunOutcome): string {
-  const at = formatClock(o.at);
+  const at = formatDateTime(o.at);
   switch (o.kind) {
     case 'approved': return `Approved by ${o.by ?? 'another approver'} at ${at}.`;
     case 'rejected': return `Rejected by ${o.by ?? 'another approver'} at ${at}.`;
@@ -127,9 +130,6 @@ function ApproveSentence({ detail, target, votes, voted }: {
 /** How long the success state stays up before the panel closes itself. */
 export const AUTO_CLOSE_MS = 1200;
 
-function Shimmer({ className }: { className?: string }) {
-  return <div aria-hidden="true" className={cn('skeleton-shimmer', className)} />;
-}
 
 /** Placeholder shaped like the panel sections, shown while the detail loads. */
 function PanelSkeleton() {
@@ -184,7 +184,6 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   const [stopped, setStopped] = useState(false);
   const [rejectionNote, setRejectionNote] = useState('');
   const [confirmText, setConfirmText] = useState('');
-  const [copied, setCopied] = useState<'ok' | 'failed' | null>(null);
 
   // After our own final approve or reject: show the success state, then close.
   // Not on errors, a 202 quorum vote or "decided elsewhere". Closing by hand
@@ -321,19 +320,10 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
     }
   }
 
-  async function copyHash(hash: string) {
-    try {
-      await navigator.clipboard.writeText(hash);
-      setCopied('ok');
-    } catch {
-      setCopied('failed');
-    }
-  }
-
   // Why the buttons can't be used right now, in words.
   const blockedReason =
     decidedElsewhere ? "This run is no longer pending, so it can't be approved or rejected here."
-    : timeUp ? `Time ran out at ${formatClock(run.ttl_expires_at!)}. This run can't be approved or rejected now.`
+    : timeUp ? `Time ran out at ${formatDateTime(run.ttl_expires_at!)}. This run can't be approved or rejected now.`
     : stopped ? 'This run can no longer be approved or rejected here.'
     : null;
   const actionsOff = inFlight || done !== null || blockedReason !== null || detail === null;
@@ -469,24 +459,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
                   <code className="font-mono text-xs text-fg-muted">{escalation.reason}</code>
                 </p>
               )}
-              {escalation && escalation.verdicts.length > 0 && (
-                <details data-policy-verdicts className="mt-3 rounded-md border border-line">
-                  <summary className="cursor-pointer rounded-md px-3 py-2 text-xs font-medium text-fg-muted hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
-                    Policy engine · {escalation.verdicts.length} rule{escalation.verdicts.length === 1 ? '' : 's'}, in order
-                  </summary>
-                  <ol className="divide-y divide-line border-t border-line">
-                    {escalation.verdicts.map((v, i) => (
-                      <li key={`${v.rule}-${i}`} data-verdict={v.rule} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
-                        <span className="font-mono text-fg">{v.rule}</span>
-                        <span className="flex items-center gap-2">
-                          {v.reason && <code className="font-mono text-fg-muted">{v.reason}</code>}
-                          <Badge tone={VERDICT_TONE[v.outcome] ?? 'neutral'}>{verdictLabel(v.outcome)}</Badge>
-                        </span>
-                      </li>
-                    ))}
-                  </ol>
-                </details>
-              )}
+              {escalation && <PolicyVerdicts verdicts={escalation.verdicts} className="mt-3" />}
             </Section>
 
             {/* 3. Payload */}
@@ -498,15 +471,10 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
             {/* 4. Binding hash */}
             <Section label="Binding hash" id="hash">
               <p className="mb-2 text-xs text-fg-muted">Verified by the gateway when you approve.</p>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <code className="min-w-0 break-all font-mono text-xs text-fg">{detail.binding_hash}</code>
-                <Button size="sm" className="shrink-0" onClick={() => void copyHash(detail.binding_hash)}>
-                  Copy
-                </Button>
+                <CopyButton text={detail.binding_hash} label="Copy binding hash" />
               </div>
-              <p role="status" className="mt-1 min-h-4 text-xs text-fg-muted">
-                {copied === 'ok' ? 'Copied.' : copied === 'failed' ? 'Copy failed. Select the hash to copy it.' : ''}
-              </p>
             </Section>
 
             {/* 5. Quorum */}

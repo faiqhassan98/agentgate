@@ -8,6 +8,8 @@ interface JSONSchema {
 interface Props {
   schema: JSONSchema;
   payload: Record<string, unknown>;
+  /** Mark fields the schema doesn't list (off for redacted audit payloads, which have no schema here). */
+  flagUnknown?: boolean;
 }
 
 function renderValue(value: unknown, type: string | undefined): JSX.Element {
@@ -30,11 +32,19 @@ function renderValue(value: unknown, type: string | undefined): JSX.Element {
       </details>
     );
   }
+  // Redacted audit payloads replace sensitive values with an HMAC token.
+  if (typeof value === 'string' && value.startsWith('hmac:')) {
+    return (
+      <span className="text-fg-muted">
+        {value} <span data-masked className="rounded bg-surface-2 px-1 font-sans text-[11px] text-fg-muted">masked</span>
+      </span>
+    );
+  }
   return <span className="text-fg">{String(value ?? '')}</span>;
 }
 
 /** Compact "key: value" rows, one per payload field, in payload order. */
-export function SchemaFieldRenderer({ schema, payload }: Props) {
+export function SchemaFieldRenderer({ schema, payload, flagUnknown = true }: Props) {
   const properties = schema.properties ?? {};
 
   return (
@@ -48,7 +58,7 @@ export function SchemaFieldRenderer({ schema, payload }: Props) {
             </dt>{' '}
             <dd className="inline">
               {renderValue(value, fieldDef?.type)}
-              {!fieldDef && (
+              {flagUnknown && !fieldDef && (
                 <span className="ml-2 rounded bg-warning/10 px-1 font-sans text-[11px] font-medium text-warning">
                   unrecognized field
                 </span>

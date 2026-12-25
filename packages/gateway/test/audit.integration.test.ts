@@ -168,9 +168,10 @@ describe('GET /audit — results', () => {
     expect(ev!['actor_id']).toBe(AGENT_ID);
     expect(ev!['tool_name']).toBe('test_read');
     expect(ev!['created_at']).toBeDefined();
-    // Internal chain fields must NOT be present
-    expect('event_hash' in ev!).toBe(false);
-    expect('prev_event_hash' in ev!).toBe(false);
+    // Chain links are returned (the Audit log shows them); the key id and the
+    // payload hash stay internal.
+    expect(ev!['event_hash']).toMatch(/^[0-9a-f]{64}$/);
+    expect(ev!['prev_event_hash']).toMatch(/^[0-9a-f]{64}$/);
     expect('hmac_key_id' in ev!).toBe(false);
     expect('payload_hash' in ev!).toBe(false);
   });
@@ -570,5 +571,60 @@ describe('GET /audit/chain-status — responses', () => {
         [lastRows[0].seq_no, lastRows[0].event_hash],
       );
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Chain links
+// ---------------------------------------------------------------------------
+
+describe('GET /audit — event_hash and prev_event_hash', () => {
+  const HEX64 = /^[0-9a-f]{64}$/;
+
+  async function all(qs: string): Promise<Array<{ seq_no: number; event_hash: string; prev_event_hash: string }>> {
+    const out: Array<{ seq_no: number; event_hash: string; prev_event_hash: string }> = [];
+    let cursor: string | null = null;
+    do {
+      const url: string = `/audit?limit=200${qs}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const res = await request(makeApp()).get(url).set(approverHeaders());
+      expect(res.status).toBe(200);
+      out.push(...res.body.events);
+      cursor = res.body.next_cursor;
+    } while (cursor);
+    return out;
+  }
+
+  it('every event has both hashes, matching the table', async () => {
+    await seedAuditEvent({ eventType: 'proposed' });
+    const events = await all('');
+    expect(events.length).toBeGreaterThan(0);
+    const { rows } = await pool.query<{ seq_no: string; event_hash: string; prev_event_hash: string }>(
+      'SELECT seq_no, event_hash, prev_event_hash FROM audit_events ORDER BY seq_no ASC');
+    expect(events.map(e => [e.seq_no, e.event_hash, e.prev_event_hash]))
+      .toEqual(rows.map(r => [Number(r.seq_no), r.event_hash, r.prev_event_hash]));
+    for (const e of events) {
+      expect(e.event_hash).toMatch(HEX64);
+      expect(e.prev_event_hash).toMatch(HEX64);
+    }
+  });
+
+  it('ascending with no filter, each prev_event_hash is the previous event_hash; the first links to genesis', async () => {
+    await seedAuditEvent({ eventType: 'proposed' });
+    await seedAuditEvent({ eventType: 'approved' });
+    const events = await all('');
+    expect(events[0]!.seq_no).toBe(1);
+    expect(events[0]!.prev_event_hash).toBe('0'.repeat(64));
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i]!.prev_event_hash).toBe(events[i - 1]!.event_hash);
+    }
+  });
+
+  it('present with order=desc and with filters', async () => {
+    const tool = `hash_tool_${randomUUID().slice(0, 8)}`;
+    await seedAuditEvent({ eventType: 'proposed', toolName: tool });
+    const desc = await all(`&order=desc&tool_name=${tool}&event_type=proposed`);
+    expect(desc).toHaveLength(1);
+    expect(desc[0]!.event_hash).toMatch(HEX64);
+    expect(desc[0]!.prev_event_hash).toMatch(HEX64);
   });
 });

@@ -9,7 +9,8 @@ export const RISK_SHORT: Record<RiskTier, string> = { 1: 'Low', 2: 'Medium', 3: 
 const STATE_TONE: Record<string, BadgeTone> = {
   approved: 'success',
   executed: 'success',
-  rejected: 'neutral',
+  // The action did not happen; matches the Audit log's severity for rejected.
+  rejected: 'danger',
   expired: 'warning',
   // May already have taken effect: needs checking, so it is not shown as neutral.
   outcome_unknown: 'warning',
@@ -70,6 +71,3 @@ export function formatTTL(ms: number): string {
   return `${s}s`;
 }
 
-export function formatClock(iso: string | Date): string {
-  return new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-}

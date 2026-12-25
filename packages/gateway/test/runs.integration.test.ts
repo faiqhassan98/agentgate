@@ -8,6 +8,7 @@ import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { loadCatalog } from '../src/tools/catalog';
 import { ToolCatalog } from '../src/tools/registry';
+import { applyEvent, type RepoConfig } from '../src/state-machine/repository';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DB_URL           = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
@@ -447,5 +448,100 @@ describe('GET /runs — target', () => {
       `SELECT id FROM action_runs WHERE current_state = 'pending_approval' ORDER BY created_at ASC, id ASC`,
     );
     expect(seen).toEqual(rows.map(r => r.id));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// decided_by / decided_at
+// ---------------------------------------------------------------------------
+
+describe('GET /runs — decided_by and decided_at', () => {
+  const repo = (): RepoConfig => ({ auditHmacKeys: config.auditHmacKeys, retentionDays: config.retentionDays });
+
+  async function propose(): Promise<{ id: string; correlationId: string; hash: string }> {
+    const res = await request(makeApp()).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: `idem-decided-${randomUUID()}`, tool_name: 'test_write', payload: { x: 1 } });
+    expect(res.status).toBe(202);
+    // The binding hash is the run's payload_hash (read here so no detail_viewed is written).
+    const { rows } = await pool.query<{ id: string; payload_hash: string }>(
+      'SELECT id, payload_hash FROM action_runs WHERE correlation_id = $1', [res.body.correlation_id]);
+    return { id: rows[0]!.id, correlationId: res.body.correlation_id as string, hash: rows[0]!.payload_hash };
+  }
+
+  async function listed(correlationId: string, state: string): Promise<Record<string, unknown>> {
+    const res = await request(makeApp()).get(`/runs?state=${state}&sort=updated_at_desc&limit=100`).set(approverHeaders());
+    expect(res.status).toBe(200);
+    const run = (res.body.runs as Array<Record<string, unknown>>).find(r => r['correlation_id'] === correlationId);
+    expect(run).toBeDefined();
+    return run!;
+  }
+
+  async function eventAt(runId: string, type: string): Promise<string> {
+    const { rows } = await pool.query<{ created_at: Date }>(
+      'SELECT created_at FROM audit_events WHERE action_run_id = $1 AND event_type = $2 ORDER BY seq_no DESC LIMIT 1', [runId, type]);
+    return rows[0]!.created_at.toISOString();
+  }
+
+  it('approved: the approver and the approved event time', async () => {
+    const r = await propose();
+    const ok = await request(makeApp()).post(`/approval/${r.correlationId}/approve`).set(approverHeaders()).send({ binding_hash: r.hash });
+    expect(ok.status).toBe(200);
+    const run = await listed(r.correlationId, 'approved');
+    expect(run['decided_by']).toBe(APPROVER_ID);
+    expect(run['decided_at']).toBe(await eventAt(r.id, 'approved'));
+  });
+
+  it.each([
+    ['executed', { type: 'execution_succeeded' }],
+    ['failed', { type: 'execution_failed', error: 'boom' }],
+  ] as const)('stays after the run moves on to %s, and decided_at is still the approval, not updated_at', async (state, finish) => {
+    const r = await propose();
+    await request(makeApp()).post(`/approval/${r.correlationId}/approve`).set(approverHeaders()).send({ binding_hash: r.hash });
+    expect((await applyEvent(pool, r.id, { type: 'start_execution', payloadHash: r.hash }, repo())).ok).toBe(true);
+    expect((await applyEvent(pool, r.id, finish, repo())).ok).toBe(true);
+    const run = await listed(r.correlationId, state);
+    expect(run['current_state']).toBe(state);
+    expect(run['decided_by']).toBe(APPROVER_ID);
+    expect(run['decided_at']).toBe(await eventAt(r.id, 'approved'));
+    expect(run['decided_at']).not.toBe(run['updated_at']);
+  });
+
+  it('rejected by an approver: the rejecting approver', async () => {
+    const r = await propose();
+    const res = await request(makeApp()).post(`/approval/${r.correlationId}/reject`).set(approverHeaders()).send({});
+    expect(res.status).toBe(200);
+    const run = await listed(r.correlationId, 'rejected');
+    expect(run['decided_by']).toBe(APPROVER_ID);
+    expect(run['decided_at']).toBe(await eventAt(r.id, 'rejected'));
+  });
+
+  it('rejected because the payload did not match: decided_by null, decided_at still set', async () => {
+    const r = await propose();
+    const res = await applyEvent(pool, r.id, { type: 'approve', approverId: APPROVER_ID, payloadHash: 'f'.repeat(64) }, repo());
+    expect(res).toMatchObject({ ok: true, state: 'rejected' });
+    const { rows } = await pool.query<{ reason: string }>(
+      `SELECT metadata->>'reason' AS reason FROM audit_events WHERE action_run_id = $1 AND event_type = 'rejected'`, [r.id]);
+    expect(rows[0]!.reason).toBe('PAYLOAD_HASH_MISMATCH');
+    const run = await listed(r.correlationId, 'rejected');
+    expect(run['decided_by']).toBeNull();
+    expect(run['decided_at']).toBe(await eventAt(r.id, 'rejected'));
+  });
+
+  it.each(['expired', 'blocked', 'failed'])('%s with no approve or reject decision: both null', async (state) => {
+    const { correlationId } = await seedRun({ state });
+    const run = await listed(correlationId, state);
+    expect(run['decided_by']).toBeNull();
+    expect(run['decided_at']).toBeNull();
+  });
+
+  it('pending runs: both null, and no detail_viewed events are written', async () => {
+    const r = await propose();
+    const before = await pool.query(`SELECT count(*)::int AS n FROM audit_events WHERE event_type = 'detail_viewed'`);
+    const run = await listed(r.correlationId, 'pending_approval');
+    const after = await pool.query(`SELECT count(*)::int AS n FROM audit_events WHERE event_type = 'detail_viewed'`);
+    expect(run['decided_by']).toBeNull();
+    expect(run['decided_at']).toBeNull();
+    expect(after.rows[0].n).toBe(before.rows[0].n);
+    expect(run).not.toHaveProperty('payload');
   });
 });

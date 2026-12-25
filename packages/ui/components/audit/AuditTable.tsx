@@ -1,16 +1,20 @@
 'use client';
 
+import { useState } from 'react';
 import useSWRInfinite from 'swr/infinite';
 import { auditSeverity, type AuditSeverity } from '@/lib/auditSeverity';
+import { formatDateTime } from '@/lib/datetime';
 import { fetchJson } from '@/lib/fetchJson';
+import { cn } from '@/lib/cn';
 import { LoadError } from '@/components/ui/LoadError';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
+import { CopyButton } from '@/components/ui/CopyButton';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { Skeleton } from '@/components/ui/Skeleton';
-import { Table, TBody, TD, TH, THead } from '@/components/ui/Table';
+import { Shimmer } from '@/components/ui/Shimmer';
+import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
 
-interface AuditEvent {
+export interface AuditEvent {
   seq_no: number;
   action_run_id: string;
   event_type: string;
@@ -19,6 +23,8 @@ interface AuditEvent {
   payload_redacted: unknown;
   metadata: unknown;
   created_at: string;
+  event_hash?: string;
+  prev_event_hash?: string;
 }
 
 interface AuditResponse {
@@ -26,24 +32,27 @@ interface AuditResponse {
   next_cursor: string | null;
 }
 
-interface Filters {
+export interface AuditFilterValues {
   tool_name?: string;
   actor_id?: string;
   event_type?: string;
+  correlation_id?: string;
 }
 
-function buildUrl(filters: Filters, cursor?: string): string {
+export const AUDIT_REFRESH_MS = 30_000;
+
+function buildUrl(filters: AuditFilterValues, cursor?: string): string {
   const params = new URLSearchParams();
   if (filters.tool_name) params.set('tool_name', filters.tool_name);
   if (filters.actor_id) params.set('actor_id', filters.actor_id);
   if (filters.event_type) params.set('event_type', filters.event_type);
+  if (filters.correlation_id) params.set('correlation_id', filters.correlation_id);
   // Newest first. A refresh re-requests page 1, which is where new events land;
   // later pages are keyed by the cursor of the page before, so if page 1 moves
   // they are re-fetched from the new cursor (no gaps, no duplicates).
   params.set('order', 'desc');
   if (cursor) params.set('cursor', cursor);
-  const qs = params.toString();
-  return `/api/audit${qs ? `?${qs}` : ''}`;
+  return `/api/audit?${params.toString()}`;
 }
 
 const SEVERITY_CLASSES: Record<AuditSeverity, string> = {
@@ -57,17 +66,73 @@ function AuditHead() {
   return (
     <THead>
       <tr>
-        <TH className="font-mono">Seq</TH>
-        <TH>Event type</TH>
-        <TH>Tool</TH>
-        <TH>Actor</TH>
-        <TH>Time</TH>
+        <TH className="w-24 py-2 font-mono">Seq</TH>
+        <TH className="py-2">Event</TH>
+        <TH className="py-2">Tool</TH>
+        <TH className="py-2">Actor</TH>
+        <TH className="py-2">Time</TH>
       </tr>
     </THead>
   );
 }
 
-export function AuditTable({ filters }: { filters: Filters }) {
+function Json({ value }: { value: unknown }) {
+  if (value === null || value === undefined) return <p className="text-xs italic text-fg-muted">None recorded.</p>;
+  return (
+    <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md border border-line bg-canvas p-3 font-mono text-xs text-fg">
+      {JSON.stringify(value, null, 2)}
+    </pre>
+  );
+}
+
+function HashLine({ label, hash, copyLabel }: { label: string; hash: string | undefined; copyLabel: string }) {
+  return (
+    <div>
+      <h4 className="mb-1 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle">{label}</h4>
+      {hash ? (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <code className="min-w-0 break-all font-mono text-xs text-fg">{hash}</code>
+          <CopyButton text={hash} label={copyLabel} />
+        </div>
+      ) : <p className="text-xs italic text-fg-muted">Not returned.</p>}
+    </div>
+  );
+}
+
+function EventDetail({ ev }: { ev: AuditEvent }) {
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <div>
+        <h4 className="mb-1 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle">Metadata</h4>
+        <Json value={ev.metadata} />
+      </div>
+      <div>
+        <h4 className="mb-1 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle">
+          Payload <span className="font-normal normal-case tracking-normal">(redacted)</span>
+        </h4>
+        <Json value={ev.payload_redacted} />
+      </div>
+      <HashLine label="Event hash" hash={ev.event_hash} copyLabel={`Copy event hash for event ${ev.seq_no}`} />
+      <HashLine label="Previous hash" hash={ev.prev_event_hash} copyLabel={`Copy previous hash for event ${ev.seq_no}`} />
+    </div>
+  );
+}
+
+function SkeletonRows() {
+  return (
+    <>
+      {[...Array(8)].map((_, i) => (
+        <TR key={i} aria-hidden="true" data-skeleton-row>
+          {['w-10', 'w-24', 'w-32', 'w-24', 'w-28'].map((w, j) => (
+            <TD key={j} className="py-2"><Shimmer className={`h-3.5 ${w} max-w-full`} /></TD>
+          ))}
+        </TR>
+      ))}
+    </>
+  );
+}
+
+export function AuditTable({ filters }: { filters: AuditFilterValues }) {
   // Page keys are built from the filters, so a filter change gives a new first
   // key and useSWRInfinite starts again at page 1; no cursor state to reset.
   const getKey = (index: number, prev: AuditResponse | null): string | null => {
@@ -79,8 +144,19 @@ export function AuditTable({ filters }: { filters: Filters }) {
   const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<AuditResponse>(
     getKey,
     fetchJson<AuditResponse>,
-    { refreshInterval: 30000 },
+    { refreshInterval: AUDIT_REFRESH_MS },
   );
+
+  // Open rows by seq_no: seq numbers never change, so rows stay open across
+  // refreshes and Load more.
+  const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
+  function toggle(seq: number) {
+    setExpanded(prev => {
+      const next = new Set(prev);
+      if (next.has(seq)) next.delete(seq); else next.add(seq);
+      return next;
+    });
+  }
 
   const allEvents = pages?.flatMap(p => p.events) ?? [];
   const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
@@ -92,17 +168,9 @@ export function AuditTable({ filters }: { filters: Filters }) {
 
   if (isLoading || pages === undefined) {
     return (
-      <Table aria-busy="true" aria-label="Loading audit log">
+      <Table stack aria-busy="true" aria-label="Loading audit log">
         <AuditHead />
-        <TBody>
-          {[...Array(6)].map((_, i) => (
-            <tr key={i}>
-              {[...Array(5)].map((_, j) => (
-                <td key={j} className="px-4 py-3"><Skeleton className={`h-3.5 ${j === 0 ? 'w-8' : j === 1 ? 'w-32' : 'w-24'}`} /></td>
-              ))}
-            </tr>
-          ))}
-        </TBody>
+        <TBody><SkeletonRows /></TBody>
       </Table>
     );
   }
@@ -110,35 +178,68 @@ export function AuditTable({ filters }: { filters: Filters }) {
   if (allEvents.length === 0) {
     return (
       <Card>
-        <EmptyState title="No audit events." description="Nothing matches these filters yet." />
+        <EmptyState
+          title="No audit events."
+          description={filters.correlation_id ? 'This run has no events in the log, or it was removed by retention.' : 'Nothing matches these filters yet.'}
+        />
       </Card>
     );
   }
 
   return (
-    <div>
+    <div className="space-y-4">
       {error && (
         <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} />
       )}
-      <Table>
+      <Table stack>
         <AuditHead />
         <TBody>
-          {allEvents.map(ev => {
+          {allEvents.flatMap(ev => {
             const sev = auditSeverity(ev.event_type);
-            return (
-              <tr key={ev.seq_no} className="hover:bg-surface-2">
-                <TD className="font-mono text-xs text-fg-subtle">{ev.seq_no}</TD>
-                <TD className={`font-mono text-xs ${SEVERITY_CLASSES[sev]}`}>{ev.event_type}</TD>
-                <TD className="font-mono text-xs text-fg">{ev.tool_name}</TD>
-                <TD className="font-mono text-xs text-fg-muted">{ev.actor_id}</TD>
-                <TD className="text-xs text-fg-muted">{new Date(ev.created_at).toLocaleString()}</TD>
-              </tr>
-            );
+            const open = expanded.has(ev.seq_no);
+            const detailId = `audit-event-${ev.seq_no}`;
+            const rows = [
+              <TR key={ev.seq_no} data-seq={ev.seq_no} className={cn('hover:bg-surface-2', open && 'bg-surface-2')}>
+                <TD className="py-2 font-mono text-xs text-fg-subtle">
+                  <button
+                    type="button"
+                    aria-expanded={open}
+                    aria-controls={detailId}
+                    aria-label={`Event ${ev.seq_no} details`}
+                    onClick={() => toggle(ev.seq_no)}
+                    className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-fg-muted hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                  >
+                    <svg width="10" height="10" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+                      className={cn('motion-safe:transition-transform motion-safe:duration-150', open && 'rotate-90')}>
+                      <path d="m7 4 6 6-6 6" />
+                    </svg>
+                    {ev.seq_no}
+                  </button>
+                </TD>
+                <TD label="Event" className={cn('py-2 font-mono text-xs', SEVERITY_CLASSES[sev])}>{ev.event_type}</TD>
+                <TD label="Tool" className="py-2 font-mono text-xs text-fg break-all">{ev.tool_name}</TD>
+                <TD label="Actor" className="py-2 font-mono text-xs text-fg-muted break-all">{ev.actor_id}</TD>
+                <TD label="Time" className="py-2 whitespace-nowrap text-xs tabular-nums text-fg-muted">
+                  <time dateTime={ev.created_at}>{formatDateTime(ev.created_at)}</time>
+                </TD>
+              </TR>,
+            ];
+            if (open) {
+              rows.push(
+                <TR key={`${ev.seq_no}-detail`} id={detailId} data-detail-for={ev.seq_no}
+                  className="bg-surface-2/60 max-md:-mt-3 max-md:rounded-t-none max-md:border-t-0">
+                  <TD colSpan={5} className="py-4">
+                    <EventDetail ev={ev} />
+                  </TD>
+                </TR>,
+              );
+            }
+            return rows;
           })}
         </TBody>
       </Table>
       {nextCursor && !error && (
-        <div className="mt-4 flex justify-center">
+        <div className="flex justify-center">
           <Button onClick={() => void setSize(size + 1)} disabled={isLoadingMore}>
             {isLoadingMore ? 'Loading…' : 'Load more'}
           </Button>

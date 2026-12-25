@@ -1,23 +1,22 @@
 'use client';
 
+import Link from 'next/link';
+import type { ReactNode } from 'react';
 import useSWR from 'swr';
-import { AuditTimeline, AuditTimelineSkeleton } from './AuditTimeline';
+import { AuditTimeline, AuditTimelineSkeleton, stepTitle } from './AuditTimeline';
+import { SchemaFieldRenderer } from '@/components/detail/SchemaFieldRenderer';
 import { LoadError } from '@/components/ui/LoadError';
 import { Badge } from '@/components/ui/Badge';
+import { CopyButton } from '@/components/ui/CopyButton';
 import { Panel } from '@/components/ui/Panel';
-import { Skeleton } from '@/components/ui/Skeleton';
-import { fetchRunAudit } from '@/lib/runAudit';
+import { Shimmer } from '@/components/ui/Shimmer';
+import { fetchRunAudit, type RunAuditEvent } from '@/lib/runAudit';
+import { formatDateTime } from '@/lib/datetime';
+import type { HistoryRun } from '@/lib/historyRuns';
 import { RISK_LABEL, RISK_TONE, stateLabel, stateTone } from '@/lib/runDisplay';
-import type { HistoryRun } from './HistoryTable';
-
-function formatTs(iso: string) {
-  return new Date(iso).toLocaleString(undefined, {
-    year: 'numeric', month: 'short', day: 'numeric',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-  });
-}
 
 interface Props {
+  /** Latest copy of the run from the list (it may change state while open). */
   run: HistoryRun;
   isOpen: boolean;
   onClose: () => void;
@@ -27,17 +26,55 @@ interface Props {
 
 const sectionLabel = 'mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle';
 
+function fromState(ev: RunAuditEvent): unknown {
+  return (ev.metadata as { from?: unknown } | null)?.from;
+}
+
+/**
+ * The event that decided the run: an approve or reject, the expiry, a policy
+ * block, the policy allowing it outright, or a failure while it was pending.
+ */
+export function readDecision(events: RunAuditEvent[]): RunAuditEvent | null {
+  return events.find(ev =>
+    ev.event_type === 'approved' || ev.event_type === 'rejected' || ev.event_type === 'expired' || ev.event_type === 'blocked'
+    || (ev.event_type === 'executing' && fromState(ev) === 'proposed')
+    || (ev.event_type === 'failed' && fromState(ev) === 'pending_approval'),
+  ) ?? null;
+}
+
+/** How execution ended, after the decision (executed, failed or outcome unknown). */
+function readFinish(events: RunAuditEvent[], decision: RunAuditEvent | null): RunAuditEvent | null {
+  const ends = events.filter(ev =>
+    (ev.event_type === 'executed' || ev.event_type === 'failed' || ev.event_type === 'outcome_unknown')
+    && ev !== decision && (decision === null || ev.seq_no > decision.seq_no));
+  return ends[ends.length - 1] ?? null;
+}
+
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
+      <dt className="text-fg-muted">{label}</dt>
+      <dd className="min-w-0 text-right text-fg">{children}</dd>
+    </div>
+  );
+}
+
 export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props) {
-  // Keyed by run: selecting another run starts from no data, so nothing from
-  // the previous run (timeline or payload) can carry over.
-  const { data: events, error, isLoading, mutate } = useSWR(
-    ['run-audit', run.correlation_id],
-    ([, id]: [string, string]) => fetchRunAudit(id),
+  // Keyed by run and state: a state change while open (approved → executed)
+  // reloads the trail; another run never shows this run's events.
+  const { data: events, error, mutate } = useSWR(
+    ['run-audit', run.correlation_id, run.current_state],
+    ([, id]: [string, string, string]) => fetchRunAudit(id),
     { revalidateOnFocus: false },
   );
-  const proposedPayload = events?.find(e => e.event_type === 'proposed')?.payload_redacted ?? null;
 
   const outcome = <Badge tone={stateTone(run.current_state)}>{stateLabel(run.current_state)}</Badge>;
+  const decision = events ? readDecision(events) : null;
+  const finish = events ? readFinish(events, decision) : null;
+  const votes = events?.filter(e => e.event_type === 'quorum_vote').length ?? 0;
+  const quorum = run.quorum_threshold ?? 1;
+  const payload = events?.find(e => e.event_type === 'proposed')?.payload_redacted ?? null;
+  const loading = events === undefined && !error;
 
   return (
     <Panel
@@ -49,77 +86,82 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
       subtitle={run.actor_id}
     >
       <div className="space-y-6 p-6">
-        {/* Decision summary */}
-        <div className="divide-y divide-line rounded-lg border border-line text-sm">
-          <div className="flex items-center justify-between px-4 py-2.5">
-            <span className="text-fg-muted">Outcome</span>
-            {outcome}
-          </div>
-          <div className="flex items-center justify-between px-4 py-2.5">
-            <span className="text-fg-muted">
-              {run.current_state === 'approved' ? 'Approved by' : 'Decided at'}
-            </span>
-            <span className="max-w-[200px] truncate font-mono text-xs text-fg">
-              {run.current_state === 'approved'
-                ? (run.approved_by ?? '—')
-                : <span title={run.updated_at}>{formatTs(run.updated_at)}</span>
-              }
-            </span>
-          </div>
-          {run.current_state === 'approved' && (
-            <div className="flex items-center justify-between px-4 py-2.5">
-              <span className="text-fg-muted">Approved at</span>
-              <span className="text-xs tabular-nums text-fg" title={run.updated_at}>
-                {formatTs(run.updated_at)}
+        {error ? (
+          <LoadError compact title="Couldn't load this run's audit trail." error={error} onRetry={() => void mutate()} />
+        ) : null}
+
+        <section data-section="summary" aria-label="Summary">
+          <dl className="divide-y divide-line rounded-lg border border-line text-sm">
+            <Row label="Outcome">{outcome}</Row>
+            <Row label="Target">
+              {run.target
+                ? <span className="break-all font-mono text-xs">{run.target}</span>
+                : <span className="text-fg-subtle">Not available</span>}
+            </Row>
+            <Row label="Decision">
+              {loading ? <Shimmer className="ml-auto h-3.5 w-40" /> : decision ? (
+                <span data-decision className="block text-xs">
+                  <span className="font-medium">{stepTitle(decision)}</span>
+                  <span className="block tabular-nums text-fg-muted">
+                    <time dateTime={decision.created_at}>{formatDateTime(decision.created_at)}</time>
+                  </span>
+                </span>
+              ) : <span className="text-fg-subtle">Not recorded</span>}
+            </Row>
+            {finish && (
+              <Row label="Finished">
+                <span className="block text-xs">
+                  <span className="font-medium">{stateLabel(finish.event_type)}</span>
+                  <span className="block tabular-nums text-fg-muted">
+                    <time dateTime={finish.created_at}>{formatDateTime(finish.created_at)}</time>
+                  </span>
+                </span>
+              </Row>
+            )}
+            {quorum > 1 && (
+              <Row label="Approvals">
+                {loading ? <Shimmer className="ml-auto h-3.5 w-20" /> : <span className="text-xs">{votes} of {quorum}</span>}
+              </Row>
+            )}
+            <Row label="Run ID">
+              <span className="flex flex-wrap items-center justify-end gap-x-2">
+                <code className="break-all font-mono text-xs">{run.correlation_id}</code>
+                <CopyButton text={run.correlation_id} label="Copy run ID" />
               </span>
-            </div>
-          )}
-        </div>
+            </Row>
+          </dl>
+        </section>
 
-        {/* Redacted payload */}
-        <div>
-          <div className={sectionLabel}>
-            Payload{' '}
-            <span className="font-normal normal-case tracking-normal">(redacted — sensitive values HMAC-masked)</span>
-          </div>
-          {error ? (
-            <p className="text-xs italic text-fg-muted">Unavailable — see the error below.</p>
-          ) : isLoading || !events ? (
-            <Skeleton className="h-20 w-full rounded-md" />
-          ) : proposedPayload ? (
-            <div>
-              <pre className="overflow-x-auto rounded-md border border-line bg-surface-2 p-3 font-mono text-xs text-fg">
-                {JSON.stringify(proposedPayload, null, 2)}
-              </pre>
-              <button
-                type="button"
-                onClick={() => void navigator.clipboard.writeText(JSON.stringify(proposedPayload, null, 2))}
-                className="mt-2 rounded text-xs text-fg-muted underline underline-offset-2 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-surface motion-safe:transition-colors motion-safe:duration-150"
-              >
-                Copy JSON
-              </button>
-            </div>
+        <section data-section="payload" aria-label="Payload">
+          <h3 className={sectionLabel}>
+            Payload <span className="font-normal normal-case tracking-normal">(redacted; sensitive values are masked)</span>
+          </h3>
+          {loading ? (
+            <Shimmer className="h-20 w-full rounded-lg" />
+          ) : payload ? (
+            <>
+              <SchemaFieldRenderer schema={{}} payload={payload} flagUnknown={false} />
+              <div className="mt-2">
+                <CopyButton text={JSON.stringify(payload, null, 2)} label="Copy payload JSON" />
+              </div>
+            </>
           ) : (
-            <p className="text-xs italic text-fg-muted">No payload recorded.</p>
+            <p className="text-xs italic text-fg-muted">{error ? 'Unavailable.' : 'No payload recorded.'}</p>
           )}
-        </div>
+        </section>
 
-        {/* Audit timeline */}
-        <div>
-          <div className={sectionLabel}>Audit timeline</div>
-          {error ? (
-            <LoadError
-              compact
-              title="Couldn't load this run's audit trail"
-              error={error}
-              onRetry={() => void mutate()}
-            />
-          ) : isLoading || !events ? (
-            <AuditTimelineSkeleton />
-          ) : (
-            <AuditTimeline events={events} />
-          )}
-        </div>
+        <section data-section="timeline" aria-label="Lifecycle">
+          <h3 className={sectionLabel}>Lifecycle</h3>
+          {events ? <AuditTimeline events={events} /> : loading ? <AuditTimelineSkeleton /> : null}
+        </section>
+
+        <Link
+          href={`/audit?correlation_id=${encodeURIComponent(run.correlation_id)}`}
+          className="inline-flex items-center gap-1.5 rounded text-sm font-medium text-brand-violet underline underline-offset-2 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+        >
+          View in audit log
+          <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M7 5h8v8M15 5 5 15" /></svg>
+        </Link>
       </div>
     </Panel>
   );

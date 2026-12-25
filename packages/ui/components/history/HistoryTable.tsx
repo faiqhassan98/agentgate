@@ -1,85 +1,65 @@
 'use client';
 
 import useSWRInfinite from 'swr/infinite';
-import { useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { HistoryDetailPanel } from './HistoryDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
+import { ChipGroup } from '@/components/ui/ChipGroup';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { Skeleton } from '@/components/ui/Skeleton';
-import { Table, TBody, TD, TH, THead } from '@/components/ui/Table';
-import { fetchJson } from '@/lib/fetchJson';
+import { Shimmer } from '@/components/ui/Shimmer';
+import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
 import { cn } from '@/lib/cn';
-import { RISK_SHORT, RISK_TONE, findRowOpener, rowOpenButton, stateLabel, stateTone } from '@/lib/runDisplay';
+import { formatDateTime } from '@/lib/datetime';
+import {
+  HISTORY_REFRESH_MS, OUTCOME_CHIPS, StableHistory, decisionTime, fetchHistoryPage, historyUrl,
+  type HistoryResponse, type HistoryRun, type OutcomeChip,
+} from '@/lib/historyRuns';
+import { RISK_SHORT, RISK_TONE, findRowOpener, rowOpenButton, stateTone } from '@/lib/runDisplay';
 
-const TERMINAL_STATES = [
-  'approved', 'rejected', 'blocked', 'expired', 'failed', 'executed', 'outcome_unknown',
-].join(',');
+export type { HistoryRun } from '@/lib/historyRuns';
 
-export interface HistoryRun {
-  id: string;
-  correlation_id: string;
-  tool_name: string;
-  actor_id: string;
-  current_state: string;
-  risk_tier: 1 | 2 | 3;
-  ttl_expires_at: string | null;
-  created_at: string;
-  updated_at: string;
-  approved_by: string | null;
-  quorum_threshold?: number;
-  votes_so_far?: number;
+/**
+ * SWR page keys for one chip, newest decision first, keyset cursor on
+ * (updated_at, id). Page N's key comes from page N-1's next_cursor. The chip
+ * is part of every key, so changing it starts again at page 1.
+ */
+export function historyKeyFor(chip: OutcomeChip) {
+  return (index: number, prev: HistoryResponse | null): string | null => {
+    if (index === 0) return historyUrl(chip);
+    return prev?.next_cursor ? historyUrl(chip, prev.next_cursor) : null;
+  };
 }
+export const historyKey = historyKeyFor('all');
 
-interface RunsResponse {
-  runs: HistoryRun[];
-  next_cursor: string | null;
-}
+const EMPTY_TEXT: Record<OutcomeChip, { title: string; description: string }> = {
+  all: { title: 'No decisions yet', description: 'Approved, rejected, blocked, expired and executed actions will appear here.' },
+  executed: { title: 'Nothing has executed yet', description: 'Runs that ran after approval or were allowed by policy appear here.' },
+  approved: { title: 'No approved runs waiting to execute', description: 'Approved runs move to Executed or Failed once they run.' },
+  rejected: { title: 'No rejected runs', description: 'Runs an approver rejected, or whose approval was refused, appear here.' },
+  blocked: { title: 'No blocked runs', description: 'Runs the policy engine stopped before any approval appear here.' },
+  expired: { title: 'No expired runs', description: 'Runs nobody decided on in time appear here.' },
+  failed: { title: 'No failed runs', description: 'Runs that failed before or during execution appear here.' },
+  outcome_unknown: { title: 'No runs with an unknown outcome', description: 'Runs whose effect the connector could not confirm appear here.' },
+};
 
-const fetcher = (url: string) => fetchJson<RunsResponse>(url);
+const COLS = 7;
 
-const HISTORY_URL = `/api/runs?state=${TERMINAL_STATES}&sort=updated_at_desc&limit=25`;
-
-// Newest decision first, keyset cursor on (updated_at, id). Page N's key comes
-// from page N-1's next_cursor, so when page 1 is fetched again (Load more,
-// Retry) later pages follow its new cursor.
-export function historyKey(index: number, prev: RunsResponse | null): string | null {
-  if (index === 0) return HISTORY_URL;
-  return prev?.next_cursor ? `${HISTORY_URL}&cursor=${encodeURIComponent(prev.next_cursor)}` : null;
-}
-
-/** Pages in order, each run once. A run updated between page fetches can show up twice. */
-function flattenPages(pages: RunsResponse[] | undefined): HistoryRun[] {
-  const seen = new Set<string>();
-  const runs: HistoryRun[] = [];
-  for (const page of pages ?? []) {
-    for (const run of page.runs) {
-      if (seen.has(run.id)) continue;
-      seen.add(run.id);
-      runs.push(run);
-    }
-  }
-  return runs;
-}
-
-function formatAbsDate(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-  });
-}
+// 768–1279px: "Decided at" folds under "Decided by" so the table fits without
+// sideways scrolling (at 1024px the content area is ~720px).
+const WIDE_ONLY = 'md:max-xl:hidden';
 
 function SkeletonRows() {
+  const widths = ['w-36', 'w-20', 'w-28', 'w-16', 'w-24', 'w-24', 'w-12'];
   return (
     <>
-      {[...Array(4)].map((_, i) => (
-        <tr key={i}>
-          {[...Array(6)].map((_, j) => (
-            <td key={j} className="px-4 py-3">
-              <Skeleton className={`h-4 ${j === 0 ? 'w-32' : j === 1 ? 'w-24' : j === 4 ? 'w-28' : 'w-16'}`} />
-            </td>
+      {[...Array(5)].map((_, i) => (
+        <TR key={i} aria-hidden="true" data-skeleton-row>
+          {widths.map((w, j) => (
+            <TD key={j} className={j === 5 ? WIDE_ONLY : undefined}><Shimmer className={`h-3.5 ${w} max-w-full`} /></TD>
           ))}
-        </tr>
+        </TR>
       ))}
     </>
   );
@@ -92,30 +72,51 @@ const HISTORY_EMPTY_ICON = (
 );
 
 export function HistoryTable() {
-  const [selectedRun, setSelectedRun] = useState<HistoryRun | null>(null);
+  const [chip, setChip] = useState<OutcomeChip>('all');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
+  const lastSelected = useRef<HistoryRun | null>(null);
 
-  const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<RunsResponse>(historyKey, fetcher, {
-    revalidateOnFocus: false,
-  });
+  const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<HistoryResponse>(
+    historyKeyFor(chip),
+    fetchHistoryPage,
+    // New decisions land on page 1; later pages re-fetch only if page 1's cursor moved.
+    { revalidateOnFocus: false, refreshInterval: HISTORY_REFRESH_MS },
+  );
 
-  const runs = flattenPages(pages);
+  // One stable list per chip: rows keep their place across refreshes.
+  const stable = useRef<{ chip: OutcomeChip; list: StableHistory } | null>(null);
+  if (stable.current?.chip !== chip) stable.current = { chip, list: new StableHistory(chip !== 'all') };
+  const list = stable.current.list;
+  const runs = useMemo(() => list.merge(pages), [list, pages]);
+
   const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = error !== undefined && morePending;
 
+  // The open panel follows the row's latest copy; if the row leaves the list
+  // (another chip, or it changed state), the last copy stays on screen.
+  const liveRun = selectedId ? runs.find(r => r.id === selectedId) : undefined;
+  if (liveRun) lastSelected.current = liveRun;
+  const panelRun = liveRun ?? lastSelected.current;
+
   function openPanel(run: HistoryRun) {
-    setSelectedRun(run);
+    lastSelected.current = run;
+    setSelectedId(run.id);
     requestAnimationFrame(() => setPanelOpen(true));
   }
 
   function closePanel() {
     setPanelOpen(false);
-    setTimeout(() => setSelectedRun(null), 250);
+    setTimeout(() => setSelectedId(null), 250);
   }
 
+  const empty = EMPTY_TEXT[chip];
+
   return (
-    <div>
+    <div className="space-y-4">
+      <ChipGroup label="Outcome" options={OUTCOME_CHIPS} value={chip} onChange={setChip} />
+
       {error !== undefined && runs.length > 0 && (
         <LoadError
           compact
@@ -127,88 +128,102 @@ export function HistoryTable() {
         />
       )}
 
-      <Table>
+      <Table stack className="md:table-fixed">
         <THead>
           <tr>
-            <TH>Tool</TH>
-            <TH>Actor</TH>
-            <TH>Outcome</TH>
-            <TH>Decided by</TH>
-            <TH>Decided at</TH>
-            <TH>Risk</TH>
+            {/* Widths sum to 100% at 768–1279px (Decided at folded) and ~98% from 1280px. */}
+            <TH className="w-[22%] px-3">Tool</TH>
+            <TH className="w-[13%] px-3 xl:w-[14%]">Agent</TH>
+            <TH className="w-[16%] px-3 xl:w-[15%]">Target</TH>
+            <TH className="w-[15%] px-3 xl:w-[13%]">Outcome</TH>
+            <TH className="w-[22%] px-3 xl:w-[12%]">Decided by</TH>
+            <TH className={cn('w-[12%] px-3 xl:w-[15%]', WIDE_ONLY)}>Decided at</TH>
+            <TH className="w-[12%] px-3 xl:w-[8%]">Risk</TH>
           </tr>
         </THead>
         <TBody>
           {error !== undefined && runs.length === 0 ? (
-            <tr>
-              <td colSpan={6}>
-                <LoadError
-                  title="Could not load history."
-                  error={error}
-                  onRetry={() => { void mutate(); }}
-                />
-              </td>
-            </tr>
-          ) : isLoading && runs.length === 0 ? (
+            <TR>
+              <TD colSpan={COLS}>
+                <LoadError title="Could not load history." error={error} onRetry={() => { void mutate(); }} />
+              </TD>
+            </TR>
+          ) : (isLoading || pages === undefined) && runs.length === 0 ? (
             <SkeletonRows />
           ) : runs.length === 0 ? (
-            <tr>
-              <td colSpan={6}>
-                <EmptyState icon={HISTORY_EMPTY_ICON} title="No decisions yet" description="Approved, rejected, and expired actions will appear here" />
-              </td>
-            </tr>
+            <TR>
+              <TD colSpan={COLS}>
+                <EmptyState icon={HISTORY_EMPTY_ICON} title={empty.title} description={empty.description} />
+              </TD>
+            </TR>
           ) : (
-            runs.map(run => (
-              <tr
-                key={run.id}
-                onClick={() => openPanel(run)}
-                data-selected={selectedRun?.id === run.id || undefined}
-                className={cn(
-                  'cursor-pointer motion-safe:transition-colors motion-safe:duration-150',
-                  selectedRun?.id === run.id ? 'bg-brand-violet/10' : 'hover:bg-surface-2',
-                )}
-              >
-                <TD className="max-w-[12rem] truncate">
-                  {/* Keyboard entry point; a row click still opens the panel too. */}
-                  <button
-                    type="button"
-                    data-row-open={run.id}
-                    aria-label={`Open ${run.tool_name} decision for ${run.actor_id}`}
-                    onClick={(e) => { e.stopPropagation(); openPanel(run); }}
-                    className={cn(rowOpenButton, 'max-w-full truncate text-xs text-fg')}
-                  >
-                    {run.tool_name}
-                  </button>
-                </TD>
-                <TD className="max-w-[10rem] truncate text-fg-muted">{run.actor_id}</TD>
-                <TD><Badge tone={stateTone(run.current_state)}>{stateLabel(run.current_state)}</Badge></TD>
-                <TD className="max-w-[10rem] truncate text-fg-muted">
-                  {run.approved_by ?? <span className="text-fg-subtle">—</span>}
-                </TD>
-                <TD className="whitespace-nowrap tabular-nums text-fg-muted">
-                  <span title={run.updated_at}>{formatAbsDate(run.updated_at)}</span>
-                </TD>
-                <TD><Badge tone={RISK_TONE[run.risk_tier]}>{RISK_SHORT[run.risk_tier]}</Badge></TD>
-              </tr>
-            ))
+            runs.map(run => {
+              const at = decisionTime(run);
+              return (
+                <TR
+                  key={run.id}
+                  onClick={() => openPanel(run)}
+                  data-selected={selectedId === run.id || undefined}
+                  className={cn(
+                    'cursor-pointer',
+                    selectedId === run.id ? 'bg-brand-violet/10' : 'hover:bg-surface-2',
+                  )}
+                >
+                  <TD className="px-3 md:truncate">
+                    {/* Keyboard entry point; a row click still opens the panel too. */}
+                    <button
+                      type="button"
+                      data-row-open={run.id}
+                      aria-label={`Open ${run.tool_name} decision for ${run.actor_id}`}
+                      onClick={(e) => { e.stopPropagation(); openPanel(run); }}
+                      className={cn(rowOpenButton, 'max-w-full truncate text-xs text-fg')}
+                    >
+                      {run.tool_name}
+                    </button>
+                  </TD>
+                  <TD label="Agent" className="px-3 font-mono text-xs text-fg-muted md:truncate" title={run.actor_id}>{run.actor_id}</TD>
+                  <TD label="Target" className="px-3 font-mono text-xs text-fg md:truncate" title={run.target ?? undefined}>
+                    {run.target ?? <span aria-label="Not available" className="text-fg-subtle">—</span>}
+                  </TD>
+                  <TD label="Outcome" className="px-3">
+                    {/* A plain space (not stateLabel's no-break space) so "outcome unknown" can wrap in the narrow 1024px column. */}
+                    <Badge tone={stateTone(run.current_state)} className="md:whitespace-normal">{run.current_state.replace(/_/g, ' ')}</Badge>
+                  </TD>
+                  <TD label="Decided by" className="px-3 text-xs text-fg-muted">
+                    <span data-decided-by className="block font-mono md:truncate" title={run.decided_by ?? undefined}>
+                      {run.decided_by ?? <span aria-label="No approver" className="text-fg-subtle">—</span>}
+                    </span>
+                    {/* Folded "Decided at" for 768–1279px. */}
+                    <span className="hidden tabular-nums text-fg-subtle md:max-xl:block">{formatDateTime(at)}</span>
+                  </TD>
+                  <TD label="Decided at" className={cn('px-3 whitespace-nowrap text-xs tabular-nums text-fg-muted', WIDE_ONLY)}>
+                    <time data-decided-at dateTime={at} title={run.decided_at ? at : `Last update ${at}`}>{formatDateTime(at)}</time>
+                  </TD>
+                  <TD label="Risk" className="px-3">
+                    <Badge tone={RISK_TONE[run.risk_tier]}>{RISK_SHORT[run.risk_tier]}</Badge>
+                  </TD>
+                </TR>
+              );
+            })
           )}
         </TBody>
       </Table>
 
       {nextCursor && error === undefined && (
-        <div className="mt-4 flex justify-center">
+        <div className="flex justify-center">
           <Button onClick={() => void setSize(size + 1)} disabled={morePending}>
             {morePending ? 'Loading…' : 'Load more'}
           </Button>
         </div>
       )}
 
-      {selectedRun && (
+      {panelRun && selectedId && (
         <HistoryDetailPanel
-          run={selectedRun}
+          key={panelRun.correlation_id}
+          run={panelRun}
           isOpen={panelOpen}
           onClose={closePanel}
-          returnFocus={() => findRowOpener(selectedRun.id)}
+          returnFocus={() => findRowOpener(panelRun.id)}
         />
       )}
     </div>

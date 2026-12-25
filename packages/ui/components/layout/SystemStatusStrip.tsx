@@ -3,6 +3,7 @@
 import { useId } from 'react';
 import useSWR from 'swr';
 import { cn } from '@/lib/cn';
+import { formatDateTime } from '@/lib/datetime';
 
 interface CircuitBreaker {
   tool_name: string;
@@ -21,7 +22,7 @@ const fetcher = (url: string) => fetch(url).then(r => r.json()) as Promise<Circu
 
 function formatDate(iso: string | null): string {
   if (!iso) return '—';
-  return new Date(iso).toLocaleString();
+  return formatDateTime(iso);
 }
 
 function BreakerChip({ b }: { b: CircuitBreaker }) {

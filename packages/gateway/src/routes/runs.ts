@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import { requireRole } from '../auth/middleware';
 import type { ToolCatalog } from '../tools/registry';
 import { resolveTarget } from '../tools/target';
+import { ReasonCode } from '../errors/codes';
 
 const VALID_STATES = new Set([
   'proposed', 'pending_approval', 'approved', 'executing',
@@ -34,6 +35,18 @@ function decodeCursor(raw: string): RunsCursor | null {
 // preserving microsecond precision that would be lost via Date.toISOString().
 function encodeCursor(created_at_pg: string, id: string): string {
   return Buffer.from(JSON.stringify({ created_at: created_at_pg, id })).toString('base64url');
+}
+
+/**
+ * Who made the run's human decision. Approved: approved_by, which the DB only
+ * lets change on a real pending_approval → approved transition. Rejected: the
+ * rejecting approver, only for REJECTED_BY_APPROVER; a PAYLOAD_HASH_MISMATCH
+ * rejection is the gateway refusing someone's approval, not their rejection.
+ */
+function decidedBy(r: { decision_type: string | null; decision_actor: string | null; decision_reason: string | null; approved_by: string | null }): string | null {
+  if (r.decision_type === 'approved') return r.approved_by;
+  if (r.decision_type === 'rejected' && r.decision_reason === ReasonCode.REJECTED_BY_APPROVER) return r.decision_actor;
+  return null;
 }
 
 export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
@@ -113,6 +126,10 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
         quorum_threshold: number;
         votes_so_far: string; // COUNT(*) comes back as string from pg
         proposed_payload_redacted: unknown; // already-redacted payload; never the encrypted one
+        decision_type: string | null;       // 'approved' | 'rejected' | null
+        decision_actor: string | null;
+        decision_reason: string | null;
+        decision_at: Date | null;
       };
 
       const orderClause = sortRaw === 'updated_at_desc'
@@ -124,7 +141,9 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
                   ar.created_at::text AS created_at_pg, ar.updated_at::text AS updated_at_pg,
                   ar.approved_by, ar.quorum_threshold,
                   (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far,
-                  prop.payload_redacted AS proposed_payload_redacted`;
+                  prop.payload_redacted AS proposed_payload_redacted,
+                  dec.event_type AS decision_type, dec.actor_id AS decision_actor,
+                  dec.reason AS decision_reason, dec.created_at AS decision_at`;
 
       // The target resource comes from the redacted payload on the run's
       // `proposed` audit event (idx_audit_events_run_seq). The list never
@@ -136,12 +155,23 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
              ORDER BY ae.seq_no ASC LIMIT 1
            ) prop ON true`;
 
+      // The run's human decision, if it had one: its last approved or rejected
+      // audit event (same index). Runs that moved on to executing, executed,
+      // failed or outcome_unknown keep their approved event, so they keep it.
+      const decisionJoin = `LEFT JOIN LATERAL (
+             SELECT ae.event_type, ae.actor_id, ae.metadata->>'reason' AS reason, ae.created_at
+             FROM audit_events ae
+             WHERE ae.action_run_id = ar.id AND ae.event_type IN ('approved', 'rejected')
+             ORDER BY ae.seq_no DESC LIMIT 1
+           ) dec ON true`;
+
       let rows: RunRow[];
       if (cursor === null) {
         ({ rows } = await pool.query<RunRow>(
           `SELECT ${selectCols}
            FROM action_runs ar
            ${proposedJoin}
+           ${decisionJoin}
            WHERE ar.current_state = ANY($1::text[])
            ${orderClause}
            LIMIT $2`,
@@ -154,6 +184,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
           `SELECT ${selectCols}
            FROM action_runs ar
            ${proposedJoin}
+           ${decisionJoin}
            WHERE ar.current_state = ANY($1::text[])
              AND (${cursorCol}, ar.id) ${cursorOp} ($2::timestamptz, $3::uuid)
            ${orderClause}
@@ -187,6 +218,8 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
           quorum_threshold: r.quorum_threshold,
           ...(r.quorum_threshold > 1 ? { votes_so_far: Number(r.votes_so_far) } : {}),
           target:           resolveTarget(catalog.lookup(r.tool_name), r.proposed_payload_redacted),
+          decided_by:       decidedBy(r),
+          decided_at:       r.decision_at ?? null,
         })),
         next_cursor: nextCursor,
       });

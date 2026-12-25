@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AuditTable } from './AuditTable';
 import { useDebouncedValue } from '@/lib/useDebouncedValue';
 
@@ -16,10 +17,31 @@ export const EVENT_TYPES = [
 /** Text filters wait this long after the last keystroke before querying. */
 export const TEXT_FILTER_DEBOUNCE_MS = 300;
 
+/** Run correlation ids are UUIDs (fixed length, no unbounded quantifiers). */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const fieldClass =
+  'w-full rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus sm:w-auto';
+
 export function AuditFilters() {
   const [toolName, setToolName] = useState('');
   const [actorId, setActorId] = useState('');
   const [eventType, setEventType] = useState('');
+
+  // ?correlation_id= comes from History's "View in audit log". It shows as a
+  // removable chip; removing it updates the URL.
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const correlationId = params.get('correlation_id');
+  const correlationValid = correlationId === null || UUID_RE.test(correlationId);
+
+  function clearCorrelation() {
+    const next = new URLSearchParams(params.toString());
+    next.delete('correlation_id');
+    const qs = next.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  }
 
   // Inputs update immediately; the query waits until typing pauses.
   // The event type select is a single choice, so it applies at once.
@@ -30,18 +52,19 @@ export function AuditFilters() {
     tool_name: debouncedToolName || undefined,
     actor_id: debouncedActorId || undefined,
     event_type: eventType || undefined,
+    correlation_id: correlationId && correlationValid ? correlationId : undefined,
   };
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <input
           type="text"
           placeholder="Tool name"
           aria-label="Filter by tool name"
           value={toolName}
           onChange={e => setToolName(e.target.value)}
-          className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          className={fieldClass}
         />
         <input
           type="text"
@@ -49,21 +72,51 @@ export function AuditFilters() {
           aria-label="Filter by actor ID"
           value={actorId}
           onChange={e => setActorId(e.target.value)}
-          className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          className={fieldClass}
         />
         <select
           aria-label="Filter by event type"
           value={eventType}
           onChange={e => setEventType(e.target.value)}
-          className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          className={fieldClass}
         >
           <option value="">All event types</option>
           {EVENT_TYPES.map(et => (
             <option key={et} value={et}>{et}</option>
           ))}
         </select>
+        {correlationId !== null && (
+          <span
+            data-correlation-chip={correlationValid ? 'valid' : 'invalid'}
+            className={
+              'inline-flex max-w-full items-center gap-2 rounded-full border py-1 pl-3 pr-1 text-xs '
+              + (correlationValid ? 'border-brand-violet bg-brand-violet/10 text-fg' : 'border-warning/60 bg-warning/10 text-fg')
+            }
+          >
+            <span className="min-w-0 break-all">
+              {correlationValid ? 'Run ' : 'Not a valid run ID: '}
+              <code className="font-mono">{correlationId}</code>
+            </span>
+            <button
+              type="button"
+              onClick={clearCorrelation}
+              aria-label="Remove run filter"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-surface-2 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            >
+              <svg width="10" height="10" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M1 1l12 12M13 1L1 13" />
+              </svg>
+            </button>
+          </span>
+        )}
       </div>
-      <AuditTable filters={filters} />
+      {correlationValid ? (
+        <AuditTable filters={filters} />
+      ) : (
+        <p role="status" data-invalid-run-filter className="rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-fg">
+          The run ID in the address isn&apos;t a valid run ID, so nothing was looked up. Remove the filter to see the full log.
+        </p>
+      )}
     </div>
   );
 }

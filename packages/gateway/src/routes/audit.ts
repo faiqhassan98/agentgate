@@ -51,7 +51,7 @@ const AUDIT_FILTERS_SQL = `
                 (SELECT id FROM action_runs WHERE correlation_id = $6))`;
 
 const AUDIT_SELECT_SQL = `SELECT seq_no, action_run_id, event_type, actor_id, tool_name,
-                payload_redacted, metadata, created_at
+                payload_redacted, metadata, created_at, event_hash, prev_event_hash
          FROM audit_events`;
 
 const AUDIT_QUERY: Record<AuditOrder, string> = {
@@ -150,7 +150,7 @@ export function auditRouter(pool: Pool): express.Router {
       const { rows } = await pool.query<{
         seq_no: string; action_run_id: string; event_type: string;
         actor_id: string; tool_name: string; payload_redacted: unknown;
-        metadata: unknown; created_at: Date;
+        metadata: unknown; created_at: Date; event_hash: string; prev_event_hash: string;
       }>(
         AUDIT_QUERY[order],
         [cursorSeqNo, toolName ?? null, actorId ?? null, eventType ?? null, limitNum + 1,
@@ -173,6 +173,9 @@ export function auditRouter(pool: Pool): express.Router {
           payload_redacted: r.payload_redacted ?? null,
           metadata:        r.metadata ?? null,
           created_at:      r.created_at,
+          // Chain links (HMAC outputs; the key stays outside the DB).
+          event_hash:      r.event_hash,
+          prev_event_hash: r.prev_event_hash,
         })),
         next_cursor: nextCursor,
       });

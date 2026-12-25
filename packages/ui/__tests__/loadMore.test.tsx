@@ -218,16 +218,19 @@ describe('History "Load more"', () => {
     expect(shownKeys()).toEqual(historyKeys(decided));
   });
 
-  it('a run updated after loading moves to the top and is shown once', async () => {
+  it('a run updated after loading keeps its place (rows never reorder), takes the new data, and is shown once', async () => {
     const user = userEvent.setup();
     await loadTwoHistoryPages(user);
+    const before = shownKeys();
 
-    // Run 28 (page 2) is updated: it now has the newest updated_at.
-    decided = decided.map(r => r.actor_id === 'agent-28' ? { ...r, updated_at: new Date(T0 + 1000 * 60_000).toISOString() } : r);
+    // Run 28 (page 2) is updated: it now has the newest updated_at and a new state.
+    decided = decided.map(r => r.actor_id === 'agent-28'
+      ? { ...r, current_state: 'failed', updated_at: new Date(T0 + 1000 * 60_000).toISOString() } : r);
     await refreshHistory();
 
-    await waitFor(() => expect(shownKeys()[0]).toBe(decided[27].id));
-    expect(shownKeys()).toHaveLength(30);
+    const row = () => document.querySelector(`[data-row-open="${decided[27].id}"]`)!.closest('tr')!;
+    await waitFor(() => expect(row()).toHaveTextContent(/failed/i));
+    expect(shownKeys()).toEqual(before);
     expect(new Set(shownKeys()).size).toBe(30);
   });
 

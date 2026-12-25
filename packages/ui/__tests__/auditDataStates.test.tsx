@@ -8,6 +8,14 @@ import { ChainStatusBanner } from '@/components/audit/ChainStatusBanner';
 import { AuditTable } from '@/components/audit/AuditTable';
 import { AuditFilters, TEXT_FILTER_DEBOUNCE_MS } from '@/components/audit/AuditFilters';
 
+// AuditFilters reads ?correlation_id= from the URL.
+let mockSearch = '';
+vi.mock('next/navigation', () => ({
+  useSearchParams: () => new URLSearchParams(mockSearch),
+  usePathname: () => '/audit',
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
+}));
+
 // Own SWR cache per test, no dedupe, no polling, no automatic retry.
 const SWR_TEST_CONFIG = {
   provider: () => new Map(),
@@ -105,7 +113,7 @@ describe('HistoryDetailPanel audit trail', () => {
 
     await screen.findByText(/payload-of-A/);
     // Second page was followed: its event is in the timeline.
-    expect(screen.getByText('executed', { selector: 'span.font-mono' })).toBeInTheDocument();
+    expect(screen.getByText('Executed', { selector: '[data-step-title]' })).toBeInTheDocument();
     expect(calls().filter(u => u.searchParams.get('correlation_id') === RUN_A_ID)).toHaveLength(2);
 
     rerender(<HistoryDetailPanel run={run(RUN_B_ID)} isOpen onClose={() => {}} />);
@@ -123,7 +131,7 @@ describe('HistoryDetailPanel audit trail', () => {
 
     render(<HistoryDetailPanel run={run(RUN_A_ID)} isOpen onClose={() => {}} />, { wrapper: Wrapper });
 
-    await screen.findByText("Couldn't load this run's audit trail");
+    await screen.findByText("Couldn't load this run's audit trail.");
     expect(screen.getByText(/GATEWAY_UNREACHABLE \(HTTP 502\)/)).toBeInTheDocument();
     expect(screen.queryByText('No audit events found.')).not.toBeInTheDocument();
     expect(screen.queryByText(/Loading from audit log/)).not.toBeInTheDocument();
@@ -131,7 +139,7 @@ describe('HistoryDetailPanel audit trail', () => {
     fail = false;
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await screen.findByText(/after-retry/);
-    expect(screen.queryByText("Couldn't load this run's audit trail")).not.toBeInTheDocument();
+    expect(screen.queryByText("Couldn't load this run's audit trail.")).not.toBeInTheDocument();
   });
 });
 
@@ -156,7 +164,7 @@ describe('ChainStatusBanner', () => {
 
     fail = false;
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    await screen.findByText(/Chain integrity: OK/);
+    await screen.findByText(/Head check passed at seq #42/);
   });
 
   it('401 → unavailable, not FAILED', async () => {
@@ -186,11 +194,14 @@ describe('ChainStatusBanner', () => {
     await screen.findByText(/Chain integrity check FAILED at seq #42/);
   });
 
-  it("ok with head_matches_events_table=true → OK plus the gateway's note", async () => {
+  it('ok with head_matches_events_table=true → head check passed, says it is a head check only', async () => {
     handler = () => json(200, CHAIN_OK);
     render(<ChainStatusBanner />, { wrapper: Wrapper });
-    await screen.findByText(/Chain integrity: OK — head seq #42/);
-    expect(screen.getByText(CHAIN_OK.note)).toBeInTheDocument();
+    await screen.findByText(/Head check passed at seq #42/);
+    const status = document.querySelector('[data-chain-state="passed"]')!;
+    expect(status).toHaveTextContent(/head check only/);
+    expect(status).toHaveTextContent(/verify-chain/);
+    expect(status).not.toHaveTextContent(/verified/i);
     expect(screen.queryByText(/FAILED/)).not.toBeInTheDocument();
     // Green tint and border when OK.
     const banner = document.querySelector('[data-chain-status="ok"]')!;
