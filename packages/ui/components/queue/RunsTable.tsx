@@ -10,6 +10,7 @@ export { QUEUE_URL, fetchRunsPage, type RunsPage };
 import { ActionDetailPanel } from './ActionDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
 import { Button } from '@/components/ui/Button';
+import { SafeText } from '@/components/ui/SafeText';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
@@ -203,7 +204,7 @@ export function RunsTable() {
         <div className="mb-4 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
           The following tools have no allowlisted resources and will block every write/destructive
           action:{' '}
-          <span className="font-mono font-medium">{blockedTools.join(', ')}</span>.{' '}
+          <span className="font-mono font-medium">{blockedTools.map((t, i) => <span key={t}>{i > 0 && ', '}<SafeText text={t} /></span>)}</span>.{' '}
           Add entries to <code className="font-mono">config/tools.json</code> to allow specific resources.
         </div>
       )}

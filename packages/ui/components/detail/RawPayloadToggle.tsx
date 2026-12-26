@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { JsonText } from '@/components/ui/SafeText';
 
 interface Props {
   payload: Record<string, unknown>;
@@ -20,7 +21,7 @@ export function RawPayloadToggle({ payload }: Props) {
       </button>
       {open && (
         <pre className="mt-2 overflow-x-auto rounded-md border border-line bg-surface-2 p-3 font-mono text-xs text-fg">
-          {JSON.stringify(payload, null, 2)}
+          <JsonText value={payload} />
         </pre>
       )}
     </div>

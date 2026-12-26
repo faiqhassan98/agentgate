@@ -3,6 +3,7 @@
 import { cn } from '@/lib/cn';
 import { isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { Button } from './Button';
+import { SafeText } from './SafeText';
 
 interface Props {
   /** What failed to load, e.g. "Could not load the approval queue." */
@@ -64,7 +65,7 @@ export function LoadError({ title, error, onRetry, compact = false }: Props) {
           ) : (
             <p className="font-medium text-danger">{title}</p>
           )}
-          {detail && <p className="mt-1 break-words font-mono text-xs text-fg-muted">{detail}</p>}
+          {detail && <p className="mt-1 break-words font-mono text-xs text-fg-muted"><SafeText text={detail} /></p>}
         </div>
       </div>
       <Button size="sm" onClick={onRetry} className={cn('shrink-0', !compact && 'mt-4')}>

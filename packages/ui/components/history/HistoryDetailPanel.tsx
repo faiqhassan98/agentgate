@@ -9,6 +9,8 @@ import { SchemaFieldRenderer } from '@/components/detail/SchemaFieldRenderer';
 import { LoadError } from '@/components/ui/LoadError';
 import { Badge } from '@/components/ui/Badge';
 import { CopyButton } from '@/components/ui/CopyButton';
+import { SafeText } from '@/components/ui/SafeText';
+import { jsonForClipboard } from '@/lib/unsafeText';
 import { Panel } from '@/components/ui/Panel';
 import { Shimmer } from '@/components/ui/Shimmer';
 import { fetchRunAudit, type RunAuditEvent } from '@/lib/runAudit';
@@ -106,8 +108,8 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
       onClose={onClose}
       returnFocus={returnFocus}
       eyebrow={<><Badge tone={RISK_TONE[run.risk_tier]}>{RISK_LABEL[run.risk_tier]}</Badge>{outcome}</>}
-      title={run.tool_name}
-      subtitle={run.actor_id}
+      title={<SafeText text={run.tool_name} />}
+      subtitle={<SafeText text={run.actor_id} />}
     >
       <div className="space-y-6 p-6">
         {error ? (
@@ -119,13 +121,13 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
             <Row label="Outcome">{outcome}</Row>
             <Row label="Target">
               {run.target
-                ? <span className="break-all font-mono text-xs">{run.target}</span>
+                ? <span className="break-all font-mono text-xs"><SafeText text={run.target} /></span>
                 : <span className="text-fg-subtle">Not available</span>}
             </Row>
             <Row label="Decision">
               {loading ? <Shimmer className="ml-auto h-3.5 w-40" /> : decision ? (
                 <span data-decision className="block text-xs">
-                  <span className="font-medium">{stepTitle(decision)}</span>
+                  <span className="font-medium"><SafeText text={stepTitle(decision)} /></span>
                   <span className="block tabular-nums text-fg-muted">
                     <time dateTime={decision.created_at}>{formatDateTime(decision.created_at)}</time>
                   </span>
@@ -166,7 +168,8 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
             <>
               <SchemaFieldRenderer schema={{}} payload={payload} flagUnknown={false} />
               <div className="mt-2">
-                <CopyButton text={JSON.stringify(payload, null, 2)} label="Copy payload JSON" />
+                {/* Hidden characters go on the clipboard as \uXXXX escapes: same value, nothing invisible pasted. */}
+                <CopyButton text={jsonForClipboard(payload)} label="Copy payload JSON" />
               </div>
             </>
           ) : (

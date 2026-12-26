@@ -10,7 +10,8 @@ import { ChipGroup } from '@/components/ui/ChipGroup';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Shimmer } from '@/components/ui/Shimmer';
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
-import { softBreaks } from '@/components/ui/softBreaks';
+import { SafeText } from '@/components/ui/SafeText';
+import { safeString } from '@/lib/unsafeText';
 import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
 import {
@@ -188,17 +189,17 @@ export function HistoryTable() {
                     <button
                       type="button"
                       data-row-open={run.id}
-                      aria-label={`Open ${run.tool_name} decision for ${run.actor_id}`}
+                      aria-label={`Open ${safeString(run.tool_name)} decision for ${safeString(run.actor_id)}`}
                       onClick={(e) => { e.stopPropagation(); openPanel(run); }}
                       className={cn(rowOpenButton, 'max-w-full truncate text-xs text-fg')}
                     >
-                      {run.tool_name}
+                      <SafeText text={run.tool_name} />
                     </button>
                   </TD>
-                  <TD label="Agent" className="px-3 font-mono text-xs text-fg-muted md:truncate" title={run.actor_id}>{run.actor_id}</TD>
+                  <TD label="Agent" className="px-3 font-mono text-xs text-fg-muted md:truncate" title={safeString(run.actor_id, { isolate: true })}><SafeText text={run.actor_id} /></TD>
                   <TD label="Target" className="px-3 font-mono text-xs text-fg">
                     {run.target
-                      ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right">{softBreaks(run.target)}</span>
+                      ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right"><SafeText text={run.target} breakAfter="/" /></span>
                       : <span aria-label="Not available" className="text-fg-muted">—</span>}
                   </TD>
                   <TD label="Outcome" className="px-3">
@@ -206,8 +207,8 @@ export function HistoryTable() {
                     <Badge tone={stateTone(run.current_state)} className="md:whitespace-normal">{run.current_state.replace(/_/g, ' ')}</Badge>
                   </TD>
                   <TD label="Decided by" className="px-3 text-xs text-fg-muted">
-                    <span data-decided-by className="block font-mono md:truncate" title={run.decided_by ?? undefined}>
-                      {run.decided_by ?? <span aria-label="No approver" className="text-fg-muted">—</span>}
+                    <span data-decided-by className="block font-mono md:truncate" title={run.decided_by ? safeString(run.decided_by, { isolate: true }) : undefined}>
+                      {run.decided_by ? <SafeText text={run.decided_by} /> : <span aria-label="No approver" className="text-fg-muted">—</span>}
                     </span>
                     {/* Folded "Decided at" for 768–1279px. */}
                     <span className="hidden tabular-nums text-fg-muted md:max-xl:block">{formatDateTime(at)}</span>

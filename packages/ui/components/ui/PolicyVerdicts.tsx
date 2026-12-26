@@ -1,4 +1,5 @@
 import { Badge, type BadgeTone } from './Badge';
+import { SafeText } from './SafeText';
 import { verdictLabel, type PolicyVerdict } from '@/lib/escalation';
 
 const VERDICT_TONE: Record<string, BadgeTone> = { allow: 'neutral', escalate: 'warning', block: 'danger' };
@@ -18,10 +19,10 @@ export function PolicyVerdicts({ verdicts, className }: { verdicts: PolicyVerdic
       <ol className="divide-y divide-line border-t border-line">
         {verdicts.map((v, i) => (
           <li key={`${v.rule}-${i}`} data-verdict={v.rule} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
-            <span className="font-mono text-fg">{v.rule}</span>
+            <span className="font-mono text-fg"><SafeText text={v.rule} /></span>
             <span className="flex items-center gap-2">
-              {v.reason && <code className="font-mono text-fg-muted">{v.reason}</code>}
-              <Badge tone={VERDICT_TONE[v.outcome] ?? 'neutral'}>{verdictLabel(v.outcome)}</Badge>
+              {v.reason && <code className="font-mono text-fg-muted"><SafeText text={v.reason} /></code>}
+              <Badge tone={VERDICT_TONE[v.outcome] ?? 'neutral'}><SafeText text={verdictLabel(v.outcome)} /></Badge>
             </span>
           </li>
         ))}

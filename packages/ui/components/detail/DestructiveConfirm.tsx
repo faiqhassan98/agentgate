@@ -2,6 +2,7 @@
 
 import type { ReactNode } from 'react';
 import { Button } from '@/components/ui/Button';
+import { SafeText } from '@/components/ui/SafeText';
 
 /** Approve for a destructive action is enabled only when the tool name is typed exactly. */
 export function isDestructiveConfirmed(toolName: string, typed: string): boolean {
@@ -24,7 +25,7 @@ export function DestructiveConfirm({ toolName, value, onChange, disabled = false
     <div data-destructive-confirm className="rounded-md border border-danger/40 bg-danger/5 p-3">
       <label htmlFor="destructive-confirm" className="mb-1.5 flex flex-wrap items-center gap-x-1.5 text-xs text-fg">
         <span className="flex items-center gap-1.5 font-medium text-danger"><WarningIcon />Destructive.</span>
-        <span>Type <code className="rounded bg-surface-2 px-1 font-mono text-fg">{toolName}</code> to enable approve</span>
+        <span>Type <code className="rounded bg-surface-2 px-1 font-mono text-fg"><SafeText text={toolName} /></code> to enable approve</span>
       </label>
       <input
         id="destructive-confirm"

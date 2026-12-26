@@ -56,6 +56,34 @@
 
   html {
     background-color: rgb(var(--canvas));
+    /* Always keep the scrollbar's space, so pages don't shift sideways when
+       content starts or stops overflowing (switching History tabs, Load more). */
+    scrollbar-gutter: stable;
+  }
+
+  /*
+   * Fixed layers can't paint into that reserved space, so while one is up it
+   * shows this root background instead. Match it to what sits next to it, so
+   * no strip shows at the right edge: an open panel's surface, a backdrop's
+   * dimming (black/50 over the canvas, or over the panel when a dialog opens
+   * on top of one), the page loader's fill.
+   */
+  html:has([data-panel-backdrop][data-open]) {
+    background-color: rgb(var(--surface));
+  }
+  html:has([data-modal-backdrop]),
+  html:has([data-drawer-backdrop][data-open]) {
+    background-color: color-mix(in srgb, rgb(var(--canvas)) 50%, black);
+  }
+  html:has([data-panel-backdrop][data-open]):has([data-modal-backdrop]) {
+    background-color: color-mix(in srgb, rgb(var(--surface)) 50%, black);
+  }
+  html:has([data-brand-loader='visible']):not(#_) {
+    background-color: #0e0e10; /* BrandLoader's fill; :not(#_) puts it above the rules above */
+  }
+  /* Login never scrolls the page (its form pane scrolls itself): no gutter to show. */
+  html:has([data-login-page]) {
+    scrollbar-gutter: auto;
   }
 }
 
@@ -70,6 +98,10 @@
   }
 }
 @media (prefers-reduced-motion: no-preference) {
+  /* The reserved scrollbar space fades with the backdrops (200ms) instead of snapping. */
+  html {
+    transition: background-color 200ms ease-out;
+  }
   .skeleton-shimmer {
     background-image: linear-gradient(90deg, rgb(var(--surface-2)) 0%, rgb(var(--line-strong) / 0.7) 50%, rgb(var(--surface-2)) 100%);
     background-size: 200% 100%;

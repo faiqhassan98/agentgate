@@ -7,6 +7,7 @@ import { auditSeverity, type AuditSeverity } from '@/lib/auditSeverity';
 import { readReason, readRejectionNote, readVerdicts, reasonText } from '@/lib/escalation';
 import { PolicyVerdicts } from '@/components/ui/PolicyVerdicts';
 import { Shimmer } from '@/components/ui/Shimmer';
+import { SafeText } from '@/components/ui/SafeText';
 
 interface Props {
   events: RunAuditEvent[];
@@ -100,7 +101,10 @@ export function stepActor(ev: RunAuditEvent): StepActor {
   return { label: ev.actor_id, system: false };
 }
 
-/** The step's heading, naming who did it where that is the point of the step. */
+/**
+ * The step's heading, naming who did it where that is the point of the step.
+ * A plain string that can hold an actor ID: render it with SafeText.
+ */
 export function stepTitle(ev: RunAuditEvent): string {
   const reason = readReason(ev.metadata);
   switch (ev.event_type) {
@@ -119,7 +123,7 @@ export function stepTitle(ev: RunAuditEvent): string {
 }
 
 function Step({ severity, title, time, actor, children, last }: {
-  severity: AuditSeverity; title: ReactNode; time: string; actor: StepActor | null; children?: ReactNode; last: boolean;
+  severity: AuditSeverity; title: string; time: string; actor: StepActor | null; children?: ReactNode; last: boolean;
 }) {
   return (
     <li data-step data-severity={severity} className="relative flex items-start gap-3 pb-4">
@@ -127,12 +131,12 @@ function Step({ severity, title, time, actor, children, last }: {
       <div aria-hidden="true" data-dot className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${DOT[severity]}`} />
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-baseline justify-between gap-x-2">
-          <span data-step-title className="text-sm font-medium text-fg">{title}</span>
+          <span data-step-title className="text-sm font-medium text-fg"><SafeText text={title} /></span>
           <time dateTime={time} className="whitespace-nowrap text-xs tabular-nums text-fg-subtle">{formatDateTime(time)}</time>
         </div>
         {actor && (
           <p data-step-actor={actor.system ? 'system' : 'identity'} className={`mt-0.5 truncate text-xs text-fg-muted ${actor.system ? '' : 'font-mono'}`}>
-            {actor.label}
+            <SafeText text={actor.label} />
           </p>
         )}
         {children && <div className="mt-2 space-y-2">{children}</div>}
@@ -152,7 +156,7 @@ function EventStep({ ev, last }: { ev: RunAuditEvent; last: boolean }) {
     : mismatch ? (
       // ApprovalService rejects on the third approval attempt whose payload hash didn't match.
       <>
-        The approval by <span className="font-mono">{ev.actor_id}</span> was refused because the payload didn’t match what
+        The approval by <span className="font-mono"><SafeText text={ev.actor_id} /></span> was refused because the payload didn’t match what
         was approved{typeof strikes === 'number' ? ` (attempt ${strikes} with a different payload)` : ''}. Nothing ran.
       </>
     )
@@ -163,12 +167,12 @@ function EventStep({ ev, last }: { ev: RunAuditEvent; last: boolean }) {
       {reason !== null && (
         <p data-step-reason className="text-xs text-fg">
           {sentence && <>{sentence} </>}
-          <code className={sentence ? 'font-mono text-[11px] text-fg-muted' : 'font-mono'}>{reason}</code>
+          <code className={sentence ? 'font-mono text-[11px] text-fg-muted' : 'font-mono'}><SafeText text={reason} /></code>
         </p>
       )}
       {note && (
         <blockquote data-rejection-note className="rounded-md border-l-2 border-danger/50 bg-surface-2 px-3 py-2 text-xs text-fg">
-          <span className="font-medium">Rejection note: </span>{note}
+          <span className="font-medium">Rejection note: </span><SafeText text={note} multiline />
         </blockquote>
       )}
       <PolicyVerdicts verdicts={verdicts} />
@@ -186,7 +190,7 @@ function ViewsStep({ events, last }: { events: RunAuditEvent[]; last: boolean })
         <ul className="divide-y divide-line border-t border-line">
           {events.map(ev => (
             <li key={ev.seq_no} className="flex flex-wrap justify-between gap-2 px-3 py-1.5 text-xs">
-              <span className="font-mono text-fg">{ev.actor_id}</span>
+              <span className="font-mono text-fg"><SafeText text={ev.actor_id} /></span>
               <time dateTime={ev.created_at} className="tabular-nums text-fg-subtle">{formatDateTime(ev.created_at)}</time>
             </li>
           ))}

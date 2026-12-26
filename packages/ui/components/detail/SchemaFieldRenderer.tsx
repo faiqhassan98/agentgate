@@ -1,4 +1,5 @@
 import { type JSX } from 'react';
+import { JsonText, SafeText } from '@/components/ui/SafeText';
 
 interface JSONSchema {
   type?: string;
@@ -16,7 +17,7 @@ function renderValue(value: unknown, type: string | undefined): JSX.Element {
   if (type === 'boolean' || typeof value === 'boolean') {
     return (
       <span className={`rounded px-1 font-medium ${value ? 'bg-success/10 text-success' : 'bg-surface-2 text-fg-muted'}`}>
-        {String(value)}
+        <SafeText text={String(value)} />
       </span>
     );
   }
@@ -27,7 +28,7 @@ function renderValue(value: unknown, type: string | undefined): JSX.Element {
           {'{...}'}
         </summary>
         <pre className="mt-1 whitespace-pre-wrap break-all rounded bg-surface-2 p-2 text-fg">
-          {JSON.stringify(value, null, 2)}
+          <JsonText value={value} />
         </pre>
       </details>
     );
@@ -36,10 +37,12 @@ function renderValue(value: unknown, type: string | undefined): JSX.Element {
   if (typeof value === 'string' && value.startsWith('hmac:')) {
     return (
       <span className="text-fg-muted">
-        {value} <span data-masked className="rounded bg-surface-2 px-1 font-sans text-[11px] text-fg-muted">masked</span>
+        <SafeText text={value} /> <span data-masked className="rounded bg-surface-2 px-1 font-sans text-[11px] text-fg-muted">masked</span>
       </span>
     );
   }
+  // Strings keep their line breaks (multiline); anything hidden is marked.
+  if (typeof value === 'string') return <SafeText text={value} multiline className="text-fg" />;
   return <span className="text-fg">{String(value ?? '')}</span>;
 }
 
@@ -54,7 +57,7 @@ export function SchemaFieldRenderer({ schema, payload, flagUnknown = true }: Pro
         return (
           <div key={key} data-field={key} className="break-words [overflow-wrap:anywhere]">
             <dt className="inline text-fg-muted" title={fieldDef?.description}>
-              <span>{key}</span>:
+              <span><SafeText text={key} /></span>:
             </dt>{' '}
             <dd className="inline">
               {renderValue(value, fieldDef?.type)}

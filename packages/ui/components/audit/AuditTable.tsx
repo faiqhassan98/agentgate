@@ -13,6 +13,7 @@ import { CopyButton } from '@/components/ui/CopyButton';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Shimmer } from '@/components/ui/Shimmer';
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
+import { JsonText, SafeText } from '@/components/ui/SafeText';
 
 export interface AuditEvent {
   seq_no: number;
@@ -80,7 +81,7 @@ function Json({ value }: { value: unknown }) {
   if (value === null || value === undefined) return <p className="text-xs italic text-fg-muted">None recorded.</p>;
   return (
     <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md border border-line bg-canvas p-3 font-mono text-xs text-fg">
-      {JSON.stringify(value, null, 2)}
+      <JsonText value={value} />
     </pre>
   );
 }
@@ -216,9 +217,9 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
                     {ev.seq_no}
                   </button>
                 </TD>
-                <TD label="Event" className={cn('py-2 font-mono text-xs', SEVERITY_CLASSES[sev])}>{ev.event_type}</TD>
-                <TD label="Tool" className="py-2 font-mono text-xs text-fg break-all">{ev.tool_name}</TD>
-                <TD label="Actor" className="py-2 font-mono text-xs text-fg-muted break-all">{ev.actor_id}</TD>
+                <TD label="Event" className={cn('py-2 font-mono text-xs', SEVERITY_CLASSES[sev])}><SafeText text={ev.event_type} /></TD>
+                <TD label="Tool" className="py-2 font-mono text-xs text-fg break-all"><SafeText text={ev.tool_name} /></TD>
+                <TD label="Actor" className="py-2 font-mono text-xs text-fg-muted break-all"><SafeText text={ev.actor_id} /></TD>
                 <TD label="Time" className="py-2 whitespace-nowrap text-xs tabular-nums text-fg-muted">
                   <time dateTime={ev.created_at}>{formatDateTime(ev.created_at)}</time>
                 </TD>

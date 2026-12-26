@@ -4,15 +4,16 @@ import { cn } from '@/lib/cn';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 
 type Tone = 'success' | 'error';
-interface ToastItem { id: number; message: string; tone: Tone }
+interface ToastItem { id: number; message: ReactNode; tone: Tone }
 
 interface ToastApi {
-  success: (message: string) => void;
+  /** Text we didn't write goes in as <SafeText>. */
+  success: (message: ReactNode) => void;
   /**
    * For failures with nowhere inline to show them (e.g. sign-out, whose button
    * sits in the sidebar). Errors next to a form or table stay inline.
    */
-  error: (message: string) => void;
+  error: (message: ReactNode) => void;
 }
 
 const ToastCtx = createContext<ToastApi>({ success: () => {}, error: () => {} });
@@ -80,12 +81,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const nextId = useRef(1);
 
   const dismiss = useCallback((id: number) => setItems(prev => prev.filter(t => t.id !== id)), []);
-  const push = useCallback((tone: Tone, message: string) => {
+  const push = useCallback((tone: Tone, message: ReactNode) => {
     const id = nextId.current++;
     setItems(prev => [...prev, { id, message, tone }]);
   }, []);
-  const success = useCallback((message: string) => push('success', message), [push]);
-  const error = useCallback((message: string) => push('error', message), [push]);
+  const success = useCallback((message: ReactNode) => push('success', message), [push]);
+  const error = useCallback((message: ReactNode) => push('error', message), [push]);
 
   return (
     <ToastCtx.Provider value={{ success, error }}>

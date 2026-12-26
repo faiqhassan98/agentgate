@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { Badge, type BadgeTone } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
+import { SafeText } from '@/components/ui/SafeText';
 import { assertOk, FetchError, fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
 import { isGatewayUnreachable } from '@/lib/gatewayErrors';
@@ -142,7 +143,7 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
                   <li key={c.id} data-receipt-check={c.id} data-status={c.status} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 px-3 py-2">
                     <div className="min-w-0 flex-1">
                       <p className="font-medium text-fg">{c.label}</p>
-                      <p className="text-fg-muted">{c.detail}</p>
+                      <p className="text-fg-muted"><SafeText text={c.detail} /></p>
                     </div>
                     <Badge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</Badge>
                   </li>
@@ -153,7 +154,7 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
                 <dd><time dateTime={s.stored.receipt.decided_at}>{formatDateTime(s.stored.receipt.decided_at)}</time></dd>
                 <dt className="text-fg-muted">Key</dt>
                 <dd className="min-w-0">
-                  <code className="font-mono">{s.stored.receipt.key_id}</code>
+                  <code className="font-mono"><SafeText text={s.stored.receipt.key_id} /></code>
                   {s.result.key && <span className="block"><Fingerprint pem={s.result.key.public_key_pem} /></span>}
                 </dd>
                 <dt className="text-fg-muted">Audit event</dt>
@@ -161,7 +162,7 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
               </dl>
               <p data-receipt-scope className="text-fg-muted">
                 {s.result.overall === 'verified' ? 'This shows' : 'A pass would show'} that the key this gateway publishes
-                as “{s.stored.receipt.key_id}” signed this receipt, and that the receipt records this run, its binding hash, its decision
+                as “<SafeText text={s.stored.receipt.key_id} />” signed this receipt, and that the receipt records this run, its binding hash, its decision
                 and the audit event in this run’s trail that recorded the decision. It doesn’t show the gateway is honest: the key, the receipt
                 and the audit trail all come from this gateway, so whoever controls it could sign a false receipt to match. Compare the key’s fingerprint with one you got another way (the{' '}
                 <Link href="/system" className="underline underline-offset-2 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">System health</Link>{' '}

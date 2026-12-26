@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type R
 import { usePathname, useRouter } from 'next/navigation';
 import { useTheme } from 'next-themes';
 import { Modal } from '@/components/ui/Modal';
+import { SafeText } from '@/components/ui/SafeText';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
@@ -22,7 +23,7 @@ import { stateLabel } from '@/lib/runDisplay';
 interface Command {
   id: string;
   group: 'Go to' | 'Theme' | 'Runs loaded in this tab' | 'Look up by run ID';
-  label: string;
+  label: ReactNode;
   hint?: ReactNode;
   run: () => void;
 }
@@ -105,8 +106,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     }
     for (const r of searchLoadedRuns(trimmed)) {
       list.push({
-        id: `run-${r.correlation_id}`, group: 'Runs loaded in this tab', label: `${r.tool_name} · ${r.actor_id}`,
-        hint: <>{stateLabel(r.current_state)}{r.target ? <> · <span className="font-mono">{r.target}</span></> : null} · {r.source === 'queue' ? 'Queue' : 'History'}</>,
+        id: `run-${r.correlation_id}`, group: 'Runs loaded in this tab', label: <><SafeText text={r.tool_name} /> · <SafeText text={r.actor_id} /></>,
+        hint: <>{stateLabel(r.current_state)}{r.target ? <> · <span className="font-mono"><SafeText text={r.target} /></span></> : null} · {r.source === 'queue' ? 'Queue' : 'History'}</>,
         run: () => openRun(r),
       });
     }
@@ -114,10 +115,10 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       const found = lookup.result;
       const loaded = findLoadedRun(found.correlationId);
       if (loaded && !list.some(c => c.id === `run-${loaded.correlation_id}`)) {
-        list.push({ id: 'lookup-open', group: 'Look up by run ID', label: `Open ${found.toolName}`, hint: loaded.source === 'queue' ? 'Queue' : 'History', run: () => openRun(loaded) });
+        list.push({ id: 'lookup-open', group: 'Look up by run ID', label: <>Open <SafeText text={found.toolName} /></>, hint: loaded.source === 'queue' ? 'Queue' : 'History', run: () => openRun(loaded) });
       }
       list.push({
-        id: 'lookup-audit', group: 'Look up by run ID', label: `${found.toolName}: open in audit log`,
+        id: 'lookup-audit', group: 'Look up by run ID', label: <><SafeText text={found.toolName} />: open in audit log</>,
         hint: <>Latest state: {stateLabel(found.state)} · {formatDateTime(found.at)}</>,
         run: () => go(`/audit?correlation_id=${encodeURIComponent(found.correlationId)}`),
       });

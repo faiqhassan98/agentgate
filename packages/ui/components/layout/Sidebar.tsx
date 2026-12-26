@@ -222,6 +222,7 @@ function NavDrawer({ open, onClose, returnFocus }: { open: boolean; onClose: () 
       <div
         aria-hidden="true"
         data-drawer-backdrop=""
+        data-open={open || undefined}
         onClick={onClose}
         className={cn(
           'fixed inset-0 z-40 bg-black/50 motion-safe:transition-opacity motion-safe:duration-200',

@@ -10,6 +10,7 @@ import { Badge, type BadgeTone } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Panel } from '@/components/ui/Panel';
 import { CopyButton } from '@/components/ui/CopyButton';
+import { SafeText } from '@/components/ui/SafeText';
 import { PolicyVerdicts } from '@/components/ui/PolicyVerdicts';
 import { Shimmer } from '@/components/ui/Shimmer';
 import { Skeleton } from '@/components/ui/Skeleton';
@@ -22,6 +23,7 @@ import { actionErrorText, meansNoLongerPending } from '@/lib/gatewayErrors';
 import { escalationText, readEscalation, readOutcome, type RunOutcome } from '@/lib/escalation';
 import { fetchRunAudit } from '@/lib/runAudit';
 import { useTTL } from '@/lib/useTTL';
+import { hiddenCount, hiddenCountInValue } from '@/lib/unsafeText';
 import { cn } from '@/lib/cn';
 import { ACTION_CLASS_TONE, RISK_LABEL, RISK_TONE, isActionClass } from '@/lib/runDisplay';
 
@@ -115,15 +117,58 @@ function ApproveSentence({ detail, target, votes, voted }: {
   const quorum = detail.quorum_threshold ?? 1;
   return (
     <p className="text-sm leading-relaxed text-fg" data-approve-sentence>
-      Approving lets <strong className="font-mono font-semibold">{detail.actor_id}</strong> run{' '}
-      <strong className="font-mono font-semibold">{detail.tool_name}</strong>, a{' '}
-      <strong className="font-semibold">{detail.action_class}</strong> action
-      {target ? <> on <strong className="font-mono font-semibold">{target}</strong></> : null}
+      Approving lets <strong className="font-mono font-semibold"><SafeText text={detail.actor_id} /></strong> run{' '}
+      <strong className="font-mono font-semibold"><SafeText text={detail.tool_name} breakAfter="_" /></strong>, a{' '}
+      <strong className="font-semibold"><SafeText text={detail.action_class} /></strong> action
+      {target ? <> on <strong className="font-mono font-semibold"><SafeText text={target} breakAfter="/" /></strong></> : null}
       , with exactly the payload below.
       {quorum > 1 && (voted
         ? ` You have voted; it needs ${quorum} approvals in total.`
         : ` It needs ${quorum} approvals; yours would be vote ${Math.min(votes + 1, quorum)} of ${quorum}.`)}
     </p>
+  );
+}
+
+/** Where hidden characters were found, as the warning names them. */
+export interface HiddenChars { total: number; places: string[] }
+
+export function findHiddenChars(detail: Pick<DetailResponse, 'payload' | 'tool_name' | 'actor_id'>, target: string | null | undefined): HiddenChars {
+  const counts: Array<[string, number]> = [
+    ['tool name', hiddenCount(detail.tool_name)],
+    ['agent ID', hiddenCount(detail.actor_id)],
+    ['target', target ? hiddenCount(target) : 0],
+    ['payload', hiddenCountInValue(detail.payload)],
+  ];
+  const found = counts.filter(([, n]) => n > 0);
+  return { total: found.reduce((sum, [, n]) => sum + n, 0), places: found.map(([p]) => p) };
+}
+
+function listWords(words: string[]): string {
+  return words.length <= 1 ? (words[0] ?? '') : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
+}
+
+/**
+ * Shown above everything else when the request has characters that are
+ * invisible or change text direction. Icon, heading and border, not colour alone.
+ */
+export function HiddenCharsWarning({ found }: { found: HiddenChars }) {
+  // The verb agrees with the places ("The payload contains", "The target and payload contain");
+  // the rest with the number of characters.
+  const onePlace = found.places.length === 1;
+  const one = found.total === 1;
+  return (
+    <div role="alert" data-hidden-chars-warning className="flex items-start gap-3 rounded-lg border-2 border-warning bg-warning/10 p-4 text-sm text-fg">
+      <span className="mt-0.5 text-warning"><WarningIcon /></span>
+      <div className="min-w-0 space-y-1">
+        <p className="font-semibold">Hidden characters in this request</p>
+        <p>
+          The {listWords(found.places)} {onePlace ? 'contains' : 'contain'} {found.total} character{one ? '' : 's'} that {one ? 'is' : 'are'} normally
+          invisible or {one ? 'changes' : 'change'} the direction of text. Each one is shown where it occurs as a boxed code, such as{' '}
+          <span className="whitespace-nowrap rounded-sm border border-dashed border-warning bg-warning/15 px-0.5 text-[0.8em] font-semibold">⟨U+202E⟩</span>.
+          The text may not mean what it first appears to: read the marked parts before you approve.
+        </p>
+      </div>
+    </div>
   );
 }
 
@@ -261,6 +306,10 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   const votes = Math.max(voteState?.votesSoFar ?? 0, run.votes_so_far ?? 0, detail?.votes_so_far ?? 0);
   const voted = detail?.has_voted === true || voteState !== null || actionError?.code === 'DUPLICATE_VOTE';
   const confirmed = !destructive || isDestructiveConfirmed(run.tool_name, confirmText);
+  const hiddenChars = useMemo(
+    () => detail ? findHiddenChars(detail, run.target) : { total: 0, places: [] },
+    [detail, run.target],
+  );
 
   async function readErrorCode(res: Response): Promise<string | null> {
     try {
@@ -289,7 +338,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
         setVoteState({ votesSoFar: body.votes_so_far, quorumThreshold: body.quorum_threshold });
       } else if (res.ok) {
         setDone('approved');
-        toast.success(`Approved ${run.tool_name}`);
+        toast.success(<>Approved <SafeText text={run.tool_name} /></>);
         onQueueChanged?.();
       } else {
         handleFailure('Approve', await readErrorCode(res), res.status);
@@ -310,7 +359,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       });
       if (res.ok) {
         setDone('rejected');
-        toast.success(`Rejected ${run.tool_name}`);
+        toast.success(<>Rejected <SafeText text={run.tool_name} /></>);
         onQueueChanged?.();
       } else {
         handleFailure('Reject', await readErrorCode(res), res.status);
@@ -397,8 +446,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
           )}
         </>
       }
-      title={run.tool_name}
-      subtitle={run.actor_id}
+      title={<SafeText text={run.tool_name} />}
+      subtitle={<SafeText text={run.actor_id} />}
       footer={footer}
     >
       <div className="space-y-6 p-6">
@@ -410,7 +459,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
           <div role="status" data-decided-elsewhere className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm text-fg">
             <p className="font-medium">No longer pending</p>
             <p className="mt-1">
-              {outcome ? outcomeText(outcome)
+              {outcome ? <SafeText text={outcomeText(outcome)} />
                 : auditLoading ? 'Checking what happened…'
                 : 'It was decided or expired elsewhere.'}
             </p>
@@ -433,13 +482,15 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
 
         {!done && actionError && (
           <p role="alert" className="text-sm text-danger">
-            {actionError.text}
-            {actionError.code && <span className="ml-2 font-mono text-xs text-fg-muted">{actionError.code}</span>}
+            <SafeText text={actionError.text} />
+            {actionError.code && <span className="ml-2 font-mono text-xs text-fg-muted"><SafeText text={actionError.code} /></span>}
           </p>
         )}
 
         {detail && !done && (
           <div data-panel-content className="fade-in space-y-6">
+            {hiddenChars.total > 0 && <HiddenCharsWarning found={hiddenChars} />}
+
             {/* 1. What approving will do */}
             <Section label="What approving will do" id="approve">
               <ApproveSentence detail={detail} target={run.target} votes={votes} voted={voted} />
@@ -455,8 +506,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
                 <p className="text-sm text-fg-muted">No escalation reason was recorded for this run.</p>
               ) : (
                 <p className="text-sm text-fg">
-                  {escalationText(escalation.reason)}{' '}
-                  <code className="font-mono text-xs text-fg-muted">{escalation.reason}</code>
+                  <SafeText text={escalationText(escalation.reason)} />{' '}
+                  <code className="font-mono text-xs text-fg-muted"><SafeText text={escalation.reason} /></code>
                 </p>
               )}
               {escalation && <PolicyVerdicts verdicts={escalation.verdicts} className="mt-3" />}

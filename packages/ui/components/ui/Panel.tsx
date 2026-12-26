@@ -52,6 +52,7 @@ export function Panel({ open, onClose, title, eyebrow, subtitle, dismissible = t
     <>
       <div
         data-panel-backdrop=""
+        data-open={open || undefined}
         aria-hidden="true"
         onClick={tryClose}
         className={cn(

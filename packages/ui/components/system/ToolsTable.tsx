@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { LoadError } from '@/components/ui/LoadError';
 import { Shimmer } from '@/components/ui/Shimmer';
+import { SafeText } from '@/components/ui/SafeText';
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
 import { fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
@@ -96,7 +97,7 @@ export function ToolsTable() {
             {rows.map(r => (
               <TR key={r.name} data-tool-row={r.name}>
                 <TD className="px-4 align-top">
-                  <span className="break-all font-mono text-sm text-fg">{r.name}</span>
+                  <span className="break-all font-mono text-sm text-fg"><SafeText text={r.name} /></span>
                   {!r.inCatalog && <span className="mt-1 block text-xs text-fg-muted">Not in the current catalog</span>}
                 </TD>
                 <TD label="Action" className="px-4 align-top">

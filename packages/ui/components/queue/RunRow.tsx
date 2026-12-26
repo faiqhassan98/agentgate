@@ -3,7 +3,8 @@
 import { useMemo } from 'react';
 import { useTTL } from '@/lib/useTTL';
 import { cn } from '@/lib/cn';
-import { softBreaks } from '@/components/ui/softBreaks';
+import { SafeText } from '@/components/ui/SafeText';
+import { safeString } from '@/lib/unsafeText';
 import { Badge } from '@/components/ui/Badge';
 import { TD, TR } from '@/components/ui/Table';
 import { TTLRing } from './TTLRing';
@@ -76,19 +77,19 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
           <button
             type="button"
             data-row-open={run.correlation_id}
-            aria-label={`Open ${run.tool_name} requested by ${run.actor_id}`}
+            aria-label={`Open ${safeString(run.tool_name)} requested by ${safeString(run.actor_id)}`}
             onClick={(e) => { e.stopPropagation(); onClick(); }}
             className={cn(rowOpenButton, 'text-fg [overflow-wrap:anywhere]')}
           >
-            {softBreaks(run.tool_name, '_')}
+            <SafeText text={run.tool_name} breakAfter="_" />
           </button>
           {actionClass && <Badge tone={ACTION_CLASS_TONE[actionClass]}>{actionClass}</Badge>}
         </div>
       </TD>
-      <TD label="Agent" className="font-mono text-xs text-fg-muted [overflow-wrap:anywhere]">{run.actor_id}</TD>
+      <TD label="Agent" className="font-mono text-xs text-fg-muted [overflow-wrap:anywhere]"><SafeText text={run.actor_id} /></TD>
       <TD label="Target" className="font-mono text-xs text-fg">
         {run.target
-          ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right">{softBreaks(run.target)}</span>
+          ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right"><SafeText text={run.target} breakAfter="/" /></span>
           : <span className="text-fg-subtle" aria-label="Not available">—</span>}
       </TD>
       <TD label="Risk">

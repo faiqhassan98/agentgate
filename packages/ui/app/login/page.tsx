@@ -159,7 +159,7 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden lg:flex-row">
+    <div data-login-page="" className="flex h-screen flex-col overflow-hidden lg:flex-row">
 
         {/* ── Left panel: brand / story. Always dark: the `dark` class scopes the dark tokens here. ── */}
         <div className="dark relative h-20 overflow-hidden bg-canvas lg:h-full lg:w-[58%]">

@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AuditTable } from './AuditTable';
 import { useDebouncedValue } from '@/lib/useDebouncedValue';
+import { SafeText } from '@/components/ui/SafeText';
 
 // Mirrors AUDIT_EVENT_TYPES in packages/gateway/src/audit/chain.ts.
 export const EVENT_TYPES = [
@@ -95,7 +96,7 @@ export function AuditFilters() {
           >
             <span className="min-w-0 break-all">
               {correlationValid ? 'Run ' : 'Not a valid run ID: '}
-              <code className="font-mono">{correlationId}</code>
+              <code className="font-mono"><SafeText text={correlationId} /></code>
             </span>
             <button
               type="button"

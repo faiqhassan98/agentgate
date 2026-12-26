@@ -5,7 +5,7 @@ import useSWR from 'swr';
 import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
 import { BADGE_TONE } from '@/components/ui/Badge';
-import { softBreaks } from '@/components/ui/softBreaks';
+import { SafeText } from '@/components/ui/SafeText';
 import { breakerSummary, breakerVerdict, type CircuitBreaker } from '@/lib/system';
 
 interface CircuitBreakersResponse {
@@ -40,7 +40,7 @@ function BreakerChip({ b }: { b: CircuitBreaker }) {
         {/* Wraps rather than truncating, so similar tool names stay distinguishable. */}
         <span className="inline-flex min-w-0 items-center gap-1.5">
           <span aria-hidden="true" className={cn('h-1.5 w-1.5 shrink-0 rounded-full', tone.dot)} />
-          <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{softBreaks(b.tool_name, '_')}</span>
+          <span className="min-w-0 font-mono [overflow-wrap:anywhere]"><SafeText text={b.tool_name} breakAfter="_" /></span>
         </span>
         <span className="whitespace-nowrap">· {v.label}</span>
       </span>
@@ -49,7 +49,7 @@ function BreakerChip({ b }: { b: CircuitBreaker }) {
         role="tooltip"
         className="absolute left-0 top-full z-50 mt-1 hidden w-56 rounded-md border border-line-strong bg-surface p-3 text-xs text-fg-muted shadow-panel group-hover:block group-focus-within:block"
       >
-        <div className="mb-2 font-medium text-fg">{b.tool_name}</div>
+        <div className="mb-2 font-medium text-fg"><SafeText text={b.tool_name} /></div>
         <div className="space-y-1">
           <div className="text-fg">{v.detail}</div>
           <div>Errors: <span className="font-mono">{b.error_count}</span></div>

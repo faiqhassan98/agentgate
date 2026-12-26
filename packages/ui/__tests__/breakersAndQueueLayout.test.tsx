@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { SystemStatusStrip } from '@/components/layout/SystemStatusStrip';
 import { RunRow, type QueueRun } from '@/components/queue/RunRow';
 import { breakerSummary, type CircuitBreaker } from '@/lib/system';
-import { softBreaks } from '@/components/ui/softBreaks';
+import { SafeText } from '@/components/ui/SafeText';
 
 // Sidebar circuit-breaker wording (shared with the System page) and the
 // queue row's wrap-don't-truncate layout.
@@ -103,14 +103,18 @@ describe('sidebar circuit breakers', () => {
   });
 });
 
-describe('softBreaks', () => {
+describe('SafeText breakAfter (soft breaks)', () => {
+  // Plain ASCII renders exactly as the old softBreaks did, with no wrapper.
+  const html = (text: string, after?: string) => renderToStaticMarkup(<SafeText text={text} breakAfter={after} />);
   it('keeps the text and adds a break opportunity after each joint', () => {
-    const html = renderToStaticMarkup(<span>{softBreaks('acme-corp/widgets/sub', '/')}</span>);
-    expect(html).toBe('<span>acme-corp/<wbr/>widgets/<wbr/>sub</span>');
-    expect(renderToStaticMarkup(<span>{softBreaks('create_pull_request', '_')}</span>)).toBe('<span>create_<wbr/>pull_<wbr/>request</span>');
-    expect(renderToStaticMarkup(<span>{softBreaks('plain')}</span>)).toBe('<span>plain</span>');
-    expect(renderToStaticMarkup(<span>{softBreaks('a//b/')}</span>)).toBe('<span>a/<wbr/>/<wbr/>b/<wbr/></span>');
-    expect(renderToStaticMarkup(<span>{softBreaks('')}</span>)).toBe('<span></span>');
+    expect(html('acme-corp/widgets/sub', '/')).toBe('acme-corp/<wbr/>widgets/<wbr/>sub');
+    expect(html('create_pull_request', '_')).toBe('create_<wbr/>pull_<wbr/>request');
+    expect(html('plain', '/')).toBe('plain');
+    expect(html('a//b/', '/')).toBe('a/<wbr/>/<wbr/>b/<wbr/>');
+    expect(html('', '/')).toBe('');
+    expect(html('a/b')).toBe('a/b');
+    // Non-ASCII text is isolated; the breaks still apply inside it.
+    expect(html('café/menü', '/')).toBe('<bdi data-untrusted="">café/<wbr/>menü</bdi>');
   });
 });
 
