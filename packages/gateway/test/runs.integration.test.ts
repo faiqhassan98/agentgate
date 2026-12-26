@@ -9,6 +9,7 @@ import { loadConfig, GatewayConfig } from '../src/config';
 import { loadCatalog } from '../src/tools/catalog';
 import { ToolCatalog } from '../src/tools/registry';
 import { applyEvent, type RepoConfig } from '../src/state-machine/repository';
+import { bindingHash } from '../src/audit/canonical';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DB_URL           = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
@@ -95,8 +96,6 @@ describe('GET /runs — auth', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Input validation
 // ---------------------------------------------------------------------------
 
 describe('GET /runs — input validation', () => {
@@ -545,3 +544,57 @@ describe('GET /runs — decided_by and decided_at', () => {
     expect(run).not.toHaveProperty('payload');
   });
 });
+
+// ---------------------------------------------------------------------------
+// payload_hash (the binding hash, for checking receipts in the UI)
+// ---------------------------------------------------------------------------
+
+describe('GET /runs — payload_hash', () => {
+  // Fresh schema: earlier tests in this file use up the agent's escalation cap
+  // (10 per 5 min), which would block the proposal below. Last block in the file.
+  beforeAll(async () => { await resetAndMigrate(pool); });
+
+  it('is the run\'s binding hash: equals bindingHash(tool, catalog_version, payload) and the detail route\'s binding_hash', async () => {
+    const payload = { x: 7 };
+    const res = await request(makeApp()).post('/actions').set(agentHeaders())
+      .send({ idempotency_key: `idem-hash-${randomUUID()}`, tool_name: 'test_write', payload });
+    expect(res.status).toBe(202);
+    const correlationId = res.body.correlation_id as string;
+
+    const list = await request(makeApp()).get('/runs?state=pending_approval&limit=100').set(approverHeaders());
+    const run = (list.body.runs as Array<Record<string, unknown>>).find(r => r['correlation_id'] === correlationId)!;
+    expect(run['payload_hash']).toMatch(/^[0-9a-f]{64}$/);
+
+    const { rows } = await pool.query<{ catalog_version: string | null }>(
+      'SELECT catalog_version FROM action_runs WHERE correlation_id = $1', [correlationId]);
+    expect(run['payload_hash']).toBe(bindingHash('test_write', rows[0]!.catalog_version, payload));
+
+    const detail = await request(makeApp()).get(`/approval/${correlationId}/detail`).set(approverHeaders());
+    expect(detail.status).toBe(200);
+    expect(run['payload_hash']).toBe(detail.body.binding_hash);
+  });
+
+  it('is present for every state, including decided ones', async () => {
+    const seeded = await seedRun({ state: 'rejected' });
+    const res = await request(makeApp()).get('/runs?state=rejected&limit=100').set(approverHeaders());
+    const run = (res.body.runs as Array<Record<string, unknown>>).find(r => r['correlation_id'] === seeded.correlationId)!;
+    expect(run['payload_hash']).toBe('0'.repeat(64));
+  });
+
+  it('agents still cannot list runs, so never see it', async () => {
+    const res = await request(makeApp()).get('/runs').set(agentHeaders());
+    expect(res.status).toBe(403);
+    expect(JSON.stringify(res.body)).not.toContain('payload_hash');
+  });
+
+  it('listing still writes no audit events', async () => {
+    await seedRun({});
+    const before = await pool.query('SELECT count(*)::int AS n FROM audit_events');
+    await request(makeApp()).get('/runs?state=pending_approval&limit=100').set(approverHeaders());
+    const after = await pool.query('SELECT count(*)::int AS n FROM audit_events');
+    expect(after.rows[0].n).toBe(before.rows[0].n);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Input validation

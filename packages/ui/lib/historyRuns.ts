@@ -19,6 +19,8 @@ export interface HistoryRun {
   decided_by?: string | null;
   /** Time of the approved/rejected event; null when the run had no such decision. */
   decided_at?: string | null;
+  /** The run's binding hash (approver-only); a receipt's binding_hash must equal it. */
+  payload_hash?: string;
 }
 
 export interface HistoryResponse {

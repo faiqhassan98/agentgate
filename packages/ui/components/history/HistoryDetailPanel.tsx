@@ -17,6 +17,8 @@ import type { HistoryRun } from '@/lib/historyRuns';
 import { RISK_LABEL, RISK_TONE, stateLabel, stateTone } from '@/lib/runDisplay';
 import { isPlainNavClick } from '@/lib/navClick';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
+import { EvidenceSection } from './EvidenceSection';
+import { ReceiptSection, canHaveReceipt } from './ReceiptSection';
 
 interface Props {
   /** Latest copy of the run from the list (it may change state while open). */
@@ -26,6 +28,9 @@ interface Props {
   /** Where focus goes when the panel closes (see useDialogFocus). */
   returnFocus?: () => HTMLElement | null;
 }
+
+export const EXPORT_REFRESH_TRIES = 4;
+export const EXPORT_REFRESH_GAP_MS = 600;
 
 const sectionLabel = 'mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle';
 
@@ -81,6 +86,19 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
   const quorum = run.quorum_threshold ?? 1;
   const payload = events?.find(e => e.event_type === 'proposed')?.payload_redacted ?? null;
   const loading = events === undefined && !error;
+
+  // evidence_exported is appended just after the gateway answers, so reload the
+  // trail until the new event shows (a few tries, then give up quietly).
+  async function refreshAfterExport() {
+    const count = (list: RunAuditEvent[] | undefined) => list?.filter(e => e.event_type === 'evidence_exported').length ?? 0;
+    const before = count(events);
+    for (let i = 0; i < EXPORT_REFRESH_TRIES; i++) {
+      try {
+        if (count(await mutate()) > before) return;
+      } catch { return; }
+      await new Promise(r => setTimeout(r, EXPORT_REFRESH_GAP_MS));
+    }
+  }
 
   return (
     <Panel
@@ -160,6 +178,23 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
           <h3 className={sectionLabel}>Lifecycle</h3>
           {events ? <AuditTimeline events={events} /> : loading ? <AuditTimelineSkeleton /> : null}
         </section>
+
+        {canHaveReceipt(run) && (
+          <ReceiptSection
+            key={`receipt-${run.correlation_id}`}
+            run={run}
+            receiptWriteFailed={events?.some(e => e.event_type === 'receipt_write_failed') ?? false}
+            sectionLabel={sectionLabel}
+          />
+        )}
+
+        <EvidenceSection
+          key={`evidence-${run.correlation_id}`}
+          correlationId={run.correlation_id}
+          state={run.current_state}
+          onExported={() => void refreshAfterExport()}
+          sectionLabel={sectionLabel}
+        />
 
         <Link
           href={auditHref}

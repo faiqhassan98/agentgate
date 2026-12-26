@@ -123,6 +123,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
         created_at_pg: string; // raw PG text with µs precision, used for the cursor
         updated_at_pg: string;
         approved_by: string | null;
+        payload_hash: string;
         quorum_threshold: number;
         votes_so_far: string; // COUNT(*) comes back as string from pg
         proposed_payload_redacted: unknown; // already-redacted payload; never the encrypted one
@@ -139,7 +140,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
       const selectCols = `ar.id, ar.correlation_id, ar.tool_name, ar.actor_id, ar.current_state, ar.risk_tier,
                   ar.ttl_expires_at, ar.created_at, ar.updated_at,
                   ar.created_at::text AS created_at_pg, ar.updated_at::text AS updated_at_pg,
-                  ar.approved_by, ar.quorum_threshold,
+                  ar.approved_by, ar.payload_hash, ar.quorum_threshold,
                   (SELECT COUNT(*) FROM quorum_votes WHERE action_run_id = ar.id) AS votes_so_far,
                   prop.payload_redacted AS proposed_payload_redacted,
                   dec.event_type AS decision_type, dec.actor_id AS decision_actor,
@@ -215,6 +216,10 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog): express.Router {
           created_at:       r.created_at,
           updated_at:       r.updated_at,
           approved_by:      r.approved_by,
+          // The binding hash (sha256 of the canonical tool, catalog version and
+          // payload). Approver-only like the whole route; the UI checks a
+          // receipt's binding_hash against it.
+          payload_hash:     r.payload_hash,
           quorum_threshold: r.quorum_threshold,
           ...(r.quorum_threshold > 1 ? { votes_so_far: Number(r.votes_so_far) } : {}),
           target:           resolveTarget(catalog.lookup(r.tool_name), r.proposed_payload_redacted),

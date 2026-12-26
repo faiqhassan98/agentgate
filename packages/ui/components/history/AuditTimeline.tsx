@@ -38,6 +38,7 @@ const LABEL: Record<string, string> = {
   idempotency_mismatch: 'Retry with a different payload refused',
   idempotency_mismatch_capped: 'Mismatched retries capped',
   receipt_write_failed: 'Receipt couldn’t be written',
+  evidence_exported: 'Evidence exported',
 };
 
 export type TimelineItem =
@@ -110,6 +111,7 @@ export function stepTitle(ev: RunAuditEvent): string {
       return 'Rejected';
     case 'quorum_vote': return `Vote by ${ev.actor_id}`;
     case 'detail_viewed': return `Viewed by ${ev.actor_id}`;
+    case 'evidence_exported': return `Evidence exported by ${ev.actor_id}`;
     case 'executing':
       return fromState(ev) === 'proposed' ? 'Allowed by policy, execution started' : 'Execution started';
     default: return LABEL[ev.event_type] ?? ev.event_type;

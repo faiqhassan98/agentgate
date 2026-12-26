@@ -31,6 +31,8 @@ import * as approve from '@/app/api/approval/[id]/approve/route';
 import * as reject from '@/app/api/approval/[id]/reject/route';
 import * as systemStatus from '@/app/api/system/status/route';
 import * as receiptKeys from '@/app/api/receipt-keys/route';
+import * as evidence from '@/app/api/actions/[id]/evidence/route';
+import * as receipt from '@/app/api/approval/[id]/receipt/route';
 
 const APP_URL = 'http://localhost:3001';
 const ID = '00000000-0000-4000-8000-000000000000';
@@ -62,6 +64,8 @@ const ROUTES: Record<string, Call> = {
   'approval/[id]/reject/route.ts':  () => reject.POST(post(`/api/approval/${ID}/reject`, {}), params),
   'system/status/route.ts':         () => systemStatus.GET(),
   'receipt-keys/route.ts':          () => receiptKeys.GET(),
+  'actions/[id]/evidence/route.ts': () => evidence.POST(post(`/api/actions/${ID}/evidence`, {}), params),
+  'approval/[id]/receipt/route.ts': () => receipt.GET(get(`/api/approval/${ID}/receipt`), params),
 };
 
 // Gateway calls a route makes when allowed (default 1). system/status checks /health and /ready.
