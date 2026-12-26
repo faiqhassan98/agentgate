@@ -13,6 +13,24 @@ function focusables(container: HTMLElement): HTMLElement[] {
     .filter(el => !el.closest('[hidden],[inert],[aria-hidden="true"]'));
 }
 
+/**
+ * Open dialogs, innermost last. Dialogs can stack (the command palette opens
+ * over the decision panel); only the top one handles Tab and Escape, so the
+ * one underneath doesn't pull focus back or close.
+ */
+const openDialogs: object[] = [];
+
+/** True while any modal dialog using this hook is open (shortcuts stay off then). */
+export function isDialogOpen(): boolean {
+  return openDialogs.length > 0;
+}
+
+type TextField = HTMLInputElement | HTMLTextAreaElement;
+function isTextField(el: Element | null): el is TextField {
+  return el instanceof HTMLTextAreaElement
+    || (el instanceof HTMLInputElement && ['text', 'search', 'url', 'email', 'password', 'tel', ''].includes(el.type));
+}
+
 interface Options {
   open: boolean;
   containerRef: RefObject<HTMLElement | null>;
@@ -42,10 +60,15 @@ export function useDialogFocus({ open, containerRef, onEscape, returnFocus }: Op
   useEffect(() => {
     if (!open) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Typed text is never touched; keep the caret too, so closing puts it back exactly.
+    const caret = isTextField(opener) ? [opener.selectionStart, opener.selectionEnd] as const : null;
+    const token = {};
+    openDialogs.push(token);
     const container = containerRef.current;
     container?.focus();
 
     function onKeyDown(e: KeyboardEvent) {
+      if (openDialogs[openDialogs.length - 1] !== token) return; // a dialog above this one handles it
       if (e.key === 'Escape') {
         e.stopPropagation();
         onEscapeRef.current();
@@ -78,9 +101,14 @@ export function useDialogFocus({ open, containerRef, onEscape, returnFocus }: Op
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       document.body.style.overflow = prevOverflow;
+      const i = openDialogs.indexOf(token);
+      if (i !== -1) openDialogs.splice(i, 1);
       const target = returnFocusRef.current?.() ?? opener;
       if (target && target.isConnected && target !== document.body) {
         target.focus();
+        if (caret && target === opener && isTextField(target) && caret[0] !== null) {
+          try { target.setSelectionRange(caret[0], caret[1]); } catch { /* type without selection API */ }
+        }
       } else {
         document.getElementById(PAGE_HEADING_ID)?.focus();
       }

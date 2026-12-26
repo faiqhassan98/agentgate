@@ -7,6 +7,8 @@ import { cn } from '@/lib/cn';
 import { useDialogFocus } from '@/lib/useDialogFocus';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 import { isPlainNavClick } from '@/lib/navClick';
+import { paletteShortcutLabel } from '@/lib/keyboard';
+import { openCommandPalette } from '@/components/palette/GlobalShortcuts';
 import { useToast } from '@/components/ui/Toast';
 import { hardNavigate } from '@/lib/hardNavigate';
 import { Wordmark } from '@/components/brand/Wordmark';
@@ -53,7 +55,39 @@ const NAV: { href: string; label: string; icon: ReactNode }[] = [
     href: '/audit', label: 'Audit log',
     icon: <svg {...iconProps}><path d="M10 2.5 16 5v4.5c0 3.8-2.6 6.6-6 8-3.4-1.4-6-4.2-6-8V5l6-2.5Z" /><path d="M7.5 10l2 2 3.5-4" /></svg>,
   },
+  {
+    href: '/system', label: 'System health',
+    icon: <svg {...iconProps}><path d="M2.5 10h3l2-4.5 3 9 2-4.5h5" /></svg>,
+  },
 ];
+
+/** Opens the command palette for pointer and touch users (the keyboard way is Ctrl/Cmd+K). */
+function PaletteButton({ collapsed }: { collapsed: boolean }) {
+  const [shortcut, setShortcut] = useState<string | null>(null);
+  useEffect(() => setShortcut(paletteShortcutLabel()), []);
+  return (
+    <button
+      type="button"
+      onClick={() => openCommandPalette()}
+      aria-label={collapsed ? 'Command palette' : undefined}
+      aria-keyshortcuts={shortcut === '⌘K' ? 'Meta+K' : 'Control+K'}
+      title={collapsed ? `Command palette${shortcut ? ` (${shortcut})` : ''}` : undefined}
+      className={cn(
+        'inline-flex w-full items-center gap-2.5 rounded-md p-2 text-left text-sm text-fg-muted hover:bg-surface-2 hover:text-fg',
+        'focus:outline-none focus-visible:ring-2 focus-visible:ring-focus motion-safe:transition-colors motion-safe:duration-150',
+        collapsed && 'justify-center',
+      )}
+    >
+      <svg {...iconProps}><circle cx="9" cy="9" r="5.5" /><path d="m13 13 4 4" /></svg>
+      {!collapsed && (
+        <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+          <span className="whitespace-nowrap">Command palette</span>
+          {shortcut && <kbd className="shrink-0 whitespace-nowrap rounded border border-line-strong px-1 font-mono text-[11px] text-fg-muted">{shortcut}</kbd>}
+        </span>
+      )}
+    </button>
+  );
+}
 
 function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
   const pathname = usePathname();
@@ -167,6 +201,7 @@ function SidebarFooter({ collapsed, showStatus }: { collapsed: boolean; showStat
     <div className="mt-auto flex flex-col gap-3">
       {showStatus && <SystemStatusStrip variant={collapsed ? 'rail' : 'sidebar'} />}
       <div className="flex flex-col gap-0.5 border-t border-line pt-3">
+        <PaletteButton collapsed={collapsed} />
         <ThemeToggle showLabel={!collapsed} className={cn('w-full', collapsed && 'justify-center')} />
         <SignOutButton collapsed={collapsed} />
       </div>
@@ -227,6 +262,9 @@ export function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const menuRef = useRef<HTMLButtonElement>(null);
+  const routePath = usePathname();
+  // Any route change (nav link, command palette) closes the narrow-screen drawer.
+  useEffect(() => { setDrawerOpen(false); }, [routePath]);
 
   // Read after mount so server and client render the same markup first.
   useEffect(() => {

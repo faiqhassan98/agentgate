@@ -168,13 +168,13 @@ describe('ActionDetailPanel while a decision is in flight', () => {
     };
     const user = userEvent.setup();
     const onClose = vi.fn();
-    const { container } = renderPanel(onClose);
+    renderPanel(onClose);
 
     await user.click(await screen.findByRole('button', { name: button }));
     await screen.findByRole('button', { name: action === 'approve' ? /Approving/ : /Rejecting/ });
 
     await user.keyboard('{Escape}');
-    await user.click(container.querySelector('[data-panel-backdrop]')!);
+    await user.click(document.querySelector('[data-panel-backdrop]')!);
     await user.click(screen.getByRole('button', { name: 'Close panel' }));
     expect(onClose).not.toHaveBeenCalled();
 

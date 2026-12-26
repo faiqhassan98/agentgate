@@ -2,7 +2,7 @@
 
 import useSWR, { useSWRConfig } from 'swr';
 import useSWRInfinite from 'swr/infinite';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RunRow, type QueueRun } from './RunRow';
 import { QUEUE_URL, fetchRunsPage, type RunsPage } from '@/lib/queuePage';
 
@@ -15,6 +15,9 @@ import { Skeleton } from '@/components/ui/Skeleton';
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
 import { fetchJson } from '@/lib/fetchJson';
 import { findRowOpener, isActionClass, rowOpenerAt, type ActionClass } from '@/lib/runDisplay';
+import { useRowNavigation } from '@/lib/useRowNavigation';
+import { publishLoadedRuns } from '@/lib/loadedRuns';
+import { useOpenRequests } from '@/lib/useOpenRequests';
 
 interface CatalogTool {
   name: string;
@@ -107,6 +110,7 @@ const QUEUE_EMPTY_ICON = (
 );
 
 export function RunsTable() {
+  useRowNavigation();
   const { blockedTools, actionClassOf, catalogError, retryCatalog } = useCatalog();
   const [selectedRun, setSelectedRun] = useState<Run | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
@@ -162,6 +166,15 @@ export function RunsTable() {
     setTimeout(() => setSelectedRun(null), 250);
   }
 
+  // For the command palette: what's loaded here, and "open this run" requests.
+  useEffect(() => {
+    publishLoadedRuns('queue', runs.map(r => ({
+      source: 'queue', correlation_id: r.correlation_id, tool_name: r.tool_name,
+      actor_id: r.actor_id, target: r.target ?? null, current_state: 'pending_approval',
+    })));
+  }, [runs]);
+  useOpenRequests('queue', rows, r => r.run.correlation_id, r => openPanel(r.run, r.page));
+
   return (
     <div>
       {catalogError !== undefined && (
@@ -193,7 +206,9 @@ export function RunsTable() {
         </div>
       )}
 
-      <Table stack>
+      {/* 768–1279px: the content area is ~720px, so cells get tighter padding and
+          tool / target wrap at their joints instead of scrolling sideways. */}
+      <Table stack className="md:max-xl:[&_td]:px-3 md:max-xl:[&_th]:px-3" data-queue-table>
         <THead>
           <tr>
             <TH>Tool</TH>

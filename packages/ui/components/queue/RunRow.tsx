@@ -3,6 +3,7 @@
 import { useMemo } from 'react';
 import { useTTL } from '@/lib/useTTL';
 import { cn } from '@/lib/cn';
+import { softBreaks } from '@/components/ui/softBreaks';
 import { Badge } from '@/components/ui/Badge';
 import { TD, TR } from '@/components/ui/Table';
 import { TTLRing } from './TTLRing';
@@ -66,7 +67,7 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
       className={cn(
         'cursor-pointer border-l-4 max-md:border-l-4',
         RISK_TIER_BORDER[run.risk_tier],
-        isSelected ? 'bg-brand-violet/10' : 'hover:bg-surface-2',
+        isSelected ? 'bg-brand-violet/10' : 'hover:bg-surface-2 focus-within:bg-surface-2',
       )}
     >
       <TD className="max-md:pb-2">
@@ -77,16 +78,18 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
             data-row-open={run.correlation_id}
             aria-label={`Open ${run.tool_name} requested by ${run.actor_id}`}
             onClick={(e) => { e.stopPropagation(); onClick(); }}
-            className={cn(rowOpenButton, 'text-fg')}
+            className={cn(rowOpenButton, 'text-fg [overflow-wrap:anywhere]')}
           >
-            {run.tool_name}
+            {softBreaks(run.tool_name, '_')}
           </button>
           {actionClass && <Badge tone={ACTION_CLASS_TONE[actionClass]}>{actionClass}</Badge>}
         </div>
       </TD>
-      <TD label="Agent" className="font-mono text-xs text-fg-muted">{run.actor_id}</TD>
-      <TD label="Target" className="font-mono text-xs text-fg md:max-w-[14rem] md:truncate">
-        {run.target ? <span title={run.target}>{run.target}</span> : <span className="text-fg-subtle" aria-label="Not available">—</span>}
+      <TD label="Agent" className="font-mono text-xs text-fg-muted [overflow-wrap:anywhere]">{run.actor_id}</TD>
+      <TD label="Target" className="font-mono text-xs text-fg">
+        {run.target
+          ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right">{softBreaks(run.target)}</span>
+          : <span className="text-fg-subtle" aria-label="Not available">—</span>}
       </TD>
       <TD label="Risk">
         <Badge tone={RISK_TONE[run.risk_tier]}>{RISK_SHORT[run.risk_tier]}</Badge>

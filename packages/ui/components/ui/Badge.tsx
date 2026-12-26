@@ -3,7 +3,8 @@ import { cn } from '@/lib/cn';
 
 export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'brand';
 
-const TONE: Record<BadgeTone, { chip: string; dot: string }> = {
+/** Chip and dot classes per tone, shared with status chips that can't be a <Badge> (e.g. focusable ones). */
+export const BADGE_TONE: Record<BadgeTone, { chip: string; dot: string }> = {
   neutral: { chip: 'text-fg-muted bg-surface-2 ring-line-strong', dot: 'bg-fg-subtle' },
   success: { chip: 'text-success bg-success/10 ring-success/25', dot: 'bg-success' },
   warning: { chip: 'text-warning bg-warning/10 ring-warning/25', dot: 'bg-warning' },
@@ -20,7 +21,7 @@ interface Props {
 }
 
 export function Badge({ tone = 'neutral', children, dot = false, className }: Props) {
-  const t = TONE[tone];
+  const t = BADGE_TONE[tone];
   return (
     <span className={cn('inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset whitespace-nowrap', t.chip, className)}>
       {dot && <span aria-hidden="true" className={cn('h-1.5 w-1.5 rounded-full', t.dot)} />}

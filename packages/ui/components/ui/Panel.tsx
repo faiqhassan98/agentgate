@@ -1,6 +1,7 @@
 'use client';
 
-import { useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { cn } from '@/lib/cn';
 import { useDialogFocus } from '@/lib/useDialogFocus';
 
@@ -27,15 +28,27 @@ interface Props {
   children: ReactNode;
 }
 
-/** Right-hand modal sheet. */
+// useLayoutEffect on the client (portal target set before first paint); useEffect on the server, where neither runs.
+const useClientLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
+
+/**
+ * Right-hand modal sheet. Rendered through a portal into document.body, so a
+ * parent's layout (e.g. space-y-* margins, transforms, overflow) can never
+ * offset or clip the fixed backdrop and sheet.
+ */
 export function Panel({ open, onClose, title, eyebrow, subtitle, dismissible = true, returnFocus, footer, tone = 'default', children }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const tryClose = () => { if (dismissible) onClose(); };
+  // No document on the server: the portal renders from the client's first layout pass.
+  const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
+  useClientLayoutEffect(() => setPortalTarget(document.body), []);
 
-  useDialogFocus({ open, containerRef: ref, onEscape: tryClose, returnFocus });
+  // Gated on the portal so focus moves in only once the sheet exists (a panel can mount already open).
+  useDialogFocus({ open: open && portalTarget !== null, containerRef: ref, onEscape: tryClose, returnFocus });
 
-  return (
+  if (!portalTarget) return null;
+  return createPortal(
     <>
       <div
         data-panel-backdrop=""
@@ -86,6 +99,7 @@ export function Panel({ open, onClose, title, eyebrow, subtitle, dismissible = t
         <div data-panel-body className="flex-1 overflow-y-auto">{children}</div>
         {footer && <div data-panel-footer className="border-t border-line bg-surface px-6 py-4">{footer}</div>}
       </div>
-    </>
+    </>,
+    portalTarget,
   );
 }

@@ -72,25 +72,25 @@ describe('Panel keyboard behaviour', () => {
   it('the close button and backdrop close it too', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    const { container } = render(<PanelHarness onCloseSpy={onClose} />);
+    render(<PanelHarness onCloseSpy={onClose} />);
 
     await user.click(screen.getByRole('button', { name: 'Open panel' }));
     await user.click(screen.getByRole('button', { name: 'Close panel' }));
     expect(onClose).toHaveBeenCalledTimes(1);
 
     await user.click(screen.getByRole('button', { name: 'Open panel' }));
-    await user.click(container.querySelector('[data-panel-backdrop]')!);
+    await user.click(document.querySelector('[data-panel-backdrop]')!);
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
   it('when not dismissible, Escape, backdrop and the close button do nothing', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    const { container } = render(<PanelHarness onCloseSpy={onClose} dismissible={false} />);
+    render(<PanelHarness onCloseSpy={onClose} dismissible={false} />);
 
     await user.click(screen.getByRole('button', { name: 'Open panel' }));
     await user.keyboard('{Escape}');
-    await user.click(container.querySelector('[data-panel-backdrop]')!);
+    await user.click(document.querySelector('[data-panel-backdrop]')!);
     await user.click(screen.getByRole('button', { name: 'Close panel' }));
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Close panel' })).toHaveAttribute('aria-disabled', 'true');

@@ -29,6 +29,8 @@ import * as circuitBreakers from '@/app/api/circuit-breakers/route';
 import * as detail from '@/app/api/approval/[id]/detail/route';
 import * as approve from '@/app/api/approval/[id]/approve/route';
 import * as reject from '@/app/api/approval/[id]/reject/route';
+import * as systemStatus from '@/app/api/system/status/route';
+import * as receiptKeys from '@/app/api/receipt-keys/route';
 
 const APP_URL = 'http://localhost:3001';
 const ID = '00000000-0000-4000-8000-000000000000';
@@ -58,7 +60,12 @@ const ROUTES: Record<string, Call> = {
   'approval/[id]/detail/route.ts':  () => detail.GET(get(`/api/approval/${ID}/detail`), params),
   'approval/[id]/approve/route.ts': () => approve.POST(post(`/api/approval/${ID}/approve`, { binding_hash: 'a'.repeat(64) }), params),
   'approval/[id]/reject/route.ts':  () => reject.POST(post(`/api/approval/${ID}/reject`, {}), params),
+  'system/status/route.ts':         () => systemStatus.GET(),
+  'receipt-keys/route.ts':          () => receiptKeys.GET(),
 };
+
+// Gateway calls a route makes when allowed (default 1). system/status checks /health and /ready.
+const GATEWAY_CALLS: Record<string, number> = { 'system/status/route.ts': 2 };
 
 beforeAll(() => {
   process.env.NEXT_PUBLIC_APP_URL = APP_URL;
@@ -69,7 +76,7 @@ beforeEach(() => {
   vi.mocked(gatewayFetch).mockClear();
 });
 
-describe.each(Object.entries(ROUTES))('%s', (_file, call) => {
+describe.each(Object.entries(ROUTES))('%s', (file, call) => {
   it('no session cookie → 401 and gateway never called', async () => {
     const res = await call();
     expect(res.status).toBe(401);
@@ -88,7 +95,7 @@ describe.each(Object.entries(ROUTES))('%s', (_file, call) => {
     cookieState.value = await sealData({ authenticated: true }, { password: sessionOptions.password });
     const res = await call();
     expect(res.status).toBe(200);
-    expect(gatewayFetch).toHaveBeenCalledTimes(1);
+    expect(gatewayFetch).toHaveBeenCalledTimes(GATEWAY_CALLS[file] ?? 1);
   });
 });
 

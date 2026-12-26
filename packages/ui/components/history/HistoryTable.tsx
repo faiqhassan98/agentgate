@@ -1,7 +1,7 @@
 'use client';
 
 import useSWRInfinite from 'swr/infinite';
-import { Fragment, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { HistoryDetailPanel } from './HistoryDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
 import { Badge } from '@/components/ui/Badge';
@@ -10,6 +10,7 @@ import { ChipGroup } from '@/components/ui/ChipGroup';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Shimmer } from '@/components/ui/Shimmer';
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
+import { softBreaks } from '@/components/ui/softBreaks';
 import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
 import {
@@ -17,6 +18,9 @@ import {
   type HistoryResponse, type HistoryRun, type OutcomeChip,
 } from '@/lib/historyRuns';
 import { RISK_SHORT, RISK_TONE, findRowOpener, rowOpenButton, stateTone } from '@/lib/runDisplay';
+import { useRowNavigation } from '@/lib/useRowNavigation';
+import { publishLoadedRuns } from '@/lib/loadedRuns';
+import { useOpenRequests } from '@/lib/useOpenRequests';
 
 export type { HistoryRun } from '@/lib/historyRuns';
 
@@ -43,16 +47,6 @@ const EMPTY_TEXT: Record<OutcomeChip, { title: string; description: string }> = 
   failed: { title: 'No failed runs', description: 'Runs that failed before or during execution appear here.' },
   outcome_unknown: { title: 'No runs with an unknown outcome', description: 'Runs whose effect the connector could not confirm appear here.' },
 };
-
-/**
- * "owner/repo" may break after each "/" first (the full target stays readable
- * instead of truncating); overflow-wrap: anywhere still breaks a long segment.
- */
-function breakAfterSlashes(target: string): ReactNode {
-  return target.split('/').map((part, i, all) => (
-    <Fragment key={i}>{part}{i < all.length - 1 && <>/<wbr /></>}</Fragment>
-  ));
-}
 
 const COLS = 7;
 
@@ -82,6 +76,7 @@ const HISTORY_EMPTY_ICON = (
 );
 
 export function HistoryTable() {
+  useRowNavigation();
   const [chip, setChip] = useState<OutcomeChip>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
@@ -120,6 +115,15 @@ export function HistoryTable() {
     setPanelOpen(false);
     setTimeout(() => setSelectedId(null), 250);
   }
+
+  // For the command palette: what's loaded here, and "open this run" requests.
+  useEffect(() => {
+    publishLoadedRuns('history', runs.map(r => ({
+      source: 'history', correlation_id: r.correlation_id, tool_name: r.tool_name,
+      actor_id: r.actor_id, target: r.target ?? null, current_state: r.current_state,
+    })));
+  }, [runs]);
+  useOpenRequests('history', runs, r => r.correlation_id, openPanel);
 
   const empty = EMPTY_TEXT[chip];
 
@@ -176,7 +180,7 @@ export function HistoryTable() {
                   data-selected={selectedId === run.id || undefined}
                   className={cn(
                     'cursor-pointer',
-                    selectedId === run.id ? 'bg-brand-violet/10' : 'hover:bg-surface-2',
+                    selectedId === run.id ? 'bg-brand-violet/10' : 'hover:bg-surface-2 focus-within:bg-surface-2',
                   )}
                 >
                   <TD className="px-3 md:truncate">
@@ -194,7 +198,7 @@ export function HistoryTable() {
                   <TD label="Agent" className="px-3 font-mono text-xs text-fg-muted md:truncate" title={run.actor_id}>{run.actor_id}</TD>
                   <TD label="Target" className="px-3 font-mono text-xs text-fg">
                     {run.target
-                      ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right">{breakAfterSlashes(run.target)}</span>
+                      ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right">{softBreaks(run.target)}</span>
                       : <span aria-label="Not available" className="text-fg-muted">—</span>}
                   </TD>
                   <TD label="Outcome" className="px-3">

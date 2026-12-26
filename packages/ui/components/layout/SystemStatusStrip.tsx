@@ -4,15 +4,9 @@ import { useId } from 'react';
 import useSWR from 'swr';
 import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
-
-interface CircuitBreaker {
-  tool_name: string;
-  error_count: number;
-  last_error_at: string | null;
-  tripped: boolean;
-  tripped_at: string | null;
-  reset_at: string | null;
-}
+import { BADGE_TONE } from '@/components/ui/Badge';
+import { softBreaks } from '@/components/ui/softBreaks';
+import { breakerSummary, breakerVerdict, type CircuitBreaker } from '@/lib/system';
 
 interface CircuitBreakersResponse {
   circuit_breakers: CircuitBreaker[];
@@ -27,6 +21,9 @@ function formatDate(iso: string | null): string {
 
 function BreakerChip({ b }: { b: CircuitBreaker }) {
   const tipId = useId();
+  // Same wording as the System page: no row or no errors is "No errors recorded", never "ok".
+  const v = breakerVerdict(b);
+  const tone = BADGE_TONE[v.tone];
   return (
     <div className="group relative max-w-full">
       {/* Focusable so the details are reachable by keyboard, not only on hover. */}
@@ -34,14 +31,18 @@ function BreakerChip({ b }: { b: CircuitBreaker }) {
         tabIndex={0}
         aria-describedby={tipId}
         className={cn(
-          'inline-flex max-w-full items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset cursor-default',
+          'inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset cursor-default',
           'focus:outline-none focus-visible:ring-2 focus-visible:ring-focus',
-          b.tripped ? 'bg-danger/10 text-danger ring-danger/25' : 'bg-success/10 text-success ring-success/25',
+          tone.chip,
         )}
+        data-breaker-chip={b.tool_name}
       >
-        <span aria-hidden="true" className={cn('h-1.5 w-1.5 shrink-0 rounded-full', b.tripped ? 'bg-danger' : 'bg-success')} />
-        <span className="min-w-0 truncate font-mono">{b.tool_name}</span>
-        <span className="shrink-0">· {b.tripped ? 'tripped' : 'ok'}</span>
+        {/* Wraps rather than truncating, so similar tool names stay distinguishable. */}
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <span aria-hidden="true" className={cn('h-1.5 w-1.5 shrink-0 rounded-full', tone.dot)} />
+          <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{softBreaks(b.tool_name, '_')}</span>
+        </span>
+        <span className="whitespace-nowrap">· {v.label}</span>
       </span>
       <div
         id={tipId}
@@ -50,6 +51,7 @@ function BreakerChip({ b }: { b: CircuitBreaker }) {
       >
         <div className="mb-2 font-medium text-fg">{b.tool_name}</div>
         <div className="space-y-1">
+          <div className="text-fg">{v.detail}</div>
           <div>Errors: <span className="font-mono">{b.error_count}</span></div>
           <div>Tripped: <span className="font-mono">{b.tripped ? 'yes' : 'no'}</span></div>
           {b.tripped_at && <div>Tripped at: <span className="font-mono">{formatDate(b.tripped_at)}</span></div>}
@@ -74,21 +76,19 @@ export function SystemStatusStrip({ variant }: Props) {
   if (breakers.length === 0) return null;
 
   if (variant === 'rail') {
-    const tripped = breakers.filter(b => b.tripped).length;
-    const label = tripped > 0
-      ? `${tripped} circuit breaker${tripped === 1 ? '' : 's'} tripped`
-      : 'All circuit breakers ok';
+    const sum = breakerSummary(breakers);
     return (
       <div
-        title={label}
+        title={sum.label}
+        data-breaker-rail={sum.tone}
         className={cn(
           'mx-auto flex flex-col items-center rounded px-1 py-1 text-[10px] font-semibold leading-tight ring-1 ring-inset',
-          tripped > 0 ? 'bg-danger/10 text-danger ring-danger/25' : 'bg-success/10 text-success ring-success/25',
+          BADGE_TONE[sum.tone].chip,
         )}
       >
-        <span aria-hidden="true">{tripped > 0 ? tripped : 'ok'}</span>
-        <span aria-hidden="true">{tripped > 0 ? 'tripped' : 'cb'}</span>
-        <span className="sr-only">{label}</span>
+        <span aria-hidden="true">{sum.short[0]}</span>
+        <span aria-hidden="true">{sum.short[1]}</span>
+        <span className="sr-only">{sum.label}</span>
       </div>
     );
   }
