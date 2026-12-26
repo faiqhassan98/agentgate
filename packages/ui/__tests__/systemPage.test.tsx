@@ -182,6 +182,17 @@ describe('System page', () => {
     expect(document.body.textContent).not.toMatch(/allowlist|allowed resources|healthy/i);
   });
 
+  it('a full 64-character catalog version is shown whole and may break anywhere', async () => {
+    const version = 'a1b2c3d4e5f6'.repeat(5) + 'abcd';
+    expect(version).toHaveLength(64);
+    routes.catalog = json(200, { ...CATALOG, catalog_version: version });
+    renderPage();
+    const el = await waitFor(() => { const e = card('tools').querySelector('[data-catalog-version]'); expect(e).toHaveTextContent(version); return e as HTMLElement; });
+    expect(el.textContent).toBe(version);
+    expect(el.className).toContain('[overflow-wrap:anywhere]');
+    expect(el.parentElement!.className).toContain('min-w-0');
+  });
+
   it('empty catalog', async () => {
     routes.catalog = json(200, { catalog_version: 'v0', tools: [] });
     renderPage();

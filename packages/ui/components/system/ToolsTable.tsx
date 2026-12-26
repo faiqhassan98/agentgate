@@ -62,8 +62,9 @@ export function ToolsTable() {
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 id="tools-title" className="font-display text-base font-semibold text-fg">Tools and circuit breakers</h2>
         {catalog.data && (
-          <p className="text-xs text-fg-muted">
-            Catalog version <code data-catalog-version className="font-mono text-fg">{catalog.data.catalog_version ?? 'not set'}</code>
+          <p className="min-w-0 max-w-full text-xs text-fg-muted">
+            {/* A version can be a 64-character hash with no break points: let it break anywhere. */}
+            Catalog version <code data-catalog-version className="font-mono text-fg [overflow-wrap:anywhere]">{catalog.data.catalog_version ?? 'not set'}</code>
             {' · '}{catalog.data.tools.length} tool{catalog.data.tools.length === 1 ? '' : 's'}
             {breakers.data && <>{' · '}{tripped} blocking</>}
           </p>

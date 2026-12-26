@@ -173,6 +173,8 @@ export function RunsTable() {
       actor_id: r.actor_id, target: r.target ?? null, current_state: 'pending_approval',
     })));
   }, [runs]);
+  // Off the page, nothing refreshes these rows: drop them so the palette never shows a stale "pending approval".
+  useEffect(() => () => publishLoadedRuns('queue', []), []);
   useOpenRequests('queue', rows, r => r.run.correlation_id, r => openPanel(r.run, r.page));
 
   return (

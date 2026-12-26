@@ -21,13 +21,23 @@ const loaded: Record<RunSource, LoadedRun[]> = { queue: [], history: [] };
 let pendingOpen: { source: RunSource; correlationId: string } | null = null;
 const listeners = new Set<() => void>();
 
-/** Called by a table whenever its loaded rows change. Kept after unmount: the rows are still in SWR's cache. */
+/**
+ * Called by a table whenever its loaded rows change. Queue clears its rows on
+ * unmount (publish []): its "pending approval" is only true while the table is
+ * live-refreshing, and the run may be decided elsewhere after you leave.
+ */
 export function publishLoadedRuns(source: RunSource, runs: LoadedRun[]): void {
   loaded[source] = runs;
 }
 
+/**
+ * Queue rows first, then History, one entry per run. When both hold a run,
+ * History's wins: a decided run never goes back to pending, so its state is
+ * the newer one.
+ */
 export function loadedRuns(): LoadedRun[] {
-  return [...loaded.queue, ...loaded.history];
+  const inHistory = new Set(loaded.history.map(r => r.correlation_id));
+  return [...loaded.queue.filter(r => !inHistory.has(r.correlation_id)), ...loaded.history];
 }
 
 const MAX_RESULTS = 8;

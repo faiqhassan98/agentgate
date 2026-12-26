@@ -387,6 +387,43 @@ describe('command palette', () => {
     expect(push).not.toHaveBeenCalled();
   });
 
+  it('leaving Queue drops its rows: no stale "pending approval · Queue" afterwards', async () => {
+    queue = [run(1), run(2, { tool_name: 'close_issue', actor_id: 'triage-bot' }), run(3)];
+    for (const r of queue) audit[r.correlation_id] = escalated(r.correlation_id);
+    const user = userEvent.setup();
+    const { rerender } = render(<App><RunsTable /></App>);
+    await waitFor(() => expect(rowIds()).toHaveLength(3));
+    act(() => { ctrlK(); });
+    await user.type(within(palette()!).getByRole('combobox'), 'triage');
+    expect(within(palette()!).getByRole('option', { name: /close_issue · triage-bot/ })).toHaveTextContent(/pending approval.*Queue/i);
+    await user.keyboard('{Escape}');
+
+    // Navigate away: the Queue table unmounts.
+    mockPath = '/system';
+    rerender(<App><div /></App>);
+    act(() => { ctrlK(); });
+    await user.type(within(palette()!).getByRole('combobox'), 'triage');
+    expect(within(palette()!).queryByRole('option', { name: /close_issue · triage-bot/ })).toBeNull();
+    expect(palette()!.textContent).not.toMatch(/pending approval/i);
+  });
+
+  it('a run decided since Queue loaded shows its History state, not pending', async () => {
+    // Queue loaded run 2 earlier; then History loaded it as rejected.
+    queue = [run(1), run(2, { tool_name: 'close_issue', actor_id: 'triage-bot' })];
+    for (const r of queue) audit[r.correlation_id] = escalated(r.correlation_id);
+    history = [run(2, { tool_name: 'close_issue', actor_id: 'triage-bot', current_state: 'rejected', updated_at: iso(0) })];
+    const user = userEvent.setup();
+    mockPath = '/history';
+    render(<App><RunsTable /><HistoryTable /></App>);
+    await waitFor(() => expect(rowIds()).toHaveLength(3));
+    act(() => { ctrlK(); });
+    await user.type(within(palette()!).getByRole('combobox'), 'triage');
+    const options = within(palette()!).getAllByRole('option', { name: /close_issue · triage-bot/ });
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveTextContent(/rejected.*History/i);
+    expect(options[0]).not.toHaveTextContent(/pending/i);
+  });
+
   it('a pasted run ID is looked up read-only; the status is the latest state change, not a view or an export', async () => {
     const id = uuid(42);
     audit[id] = [
