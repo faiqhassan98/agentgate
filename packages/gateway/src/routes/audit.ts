@@ -184,75 +184,63 @@ export function auditRouter(pool: Pool): express.Router {
 
   // -------------------------------------------------------------------------
   // GET /audit/chain-status — lightweight head consistency check (not a full
-  // chain walk; use the verify-chain CLI for full integrity verification)
+  // chain walk; use the verify-chain CLI for full integrity verification).
+  //
+  // Passes only when all of these hold:
+  //   1. the head points at an event row that exists (or, at seq 0, no events exist);
+  //   2. that event's event_hash equals the head's event_hash;
+  //   3. no event has a seq_no greater than the head's (the head is the newest event).
+  // Head, head event and newest seq_no are read in ONE statement, so they come
+  // from one snapshot. The writer inserts an event and moves the head in the
+  // same transaction, so a concurrent append is seen in full or not at all and
+  // can't produce a false failure.
   // -------------------------------------------------------------------------
 
   router.get('/chain-status', requireRole('approver'), async (_req, res, next): Promise<void> => {
     try {
-      const { rows: headRows } = await pool.query<{
-        seq_no: string; event_hash: string;
-      }>('SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1');
+      const { rows } = await pool.query<{
+        head_seq_no: string | null; head_event_hash: string | null;
+        ev_event_hash: string | null; ev_event_type: string | null; ev_created_at: Date | null;
+        newest_seq_no: string | null; now: Date;
+      }>(
+        `SELECT h.seq_no      AS head_seq_no,
+                h.event_hash  AS head_event_hash,
+                ev.event_hash AS ev_event_hash,
+                ev.event_type AS ev_event_type,
+                ev.created_at AS ev_created_at,
+                (SELECT max(seq_no) FROM audit_events) AS newest_seq_no,
+                clock_timestamp() AS now
+           FROM (SELECT 1) AS one
+           LEFT JOIN audit_chain_head h ON h.id = 1
+           LEFT JOIN audit_events ev ON ev.seq_no = h.seq_no`,
+      );
+      const r = rows[0]!;
 
-      if (!headRows[0]) {
+      if (r.head_seq_no === null || r.head_event_hash === null) {
         res.status(503).json({ error: 'CHAIN_HEAD_MISSING' });
         return;
       }
 
-      const headSeqNo    = Number(headRows[0].seq_no);
-      const headEventHash = headRows[0].event_hash;
+      const headSeqNo   = Number(r.head_seq_no);
+      const newestSeqNo = r.newest_seq_no === null ? 0 : Number(r.newest_seq_no);
+
+      // The first condition (numbered above) that fails; null when all pass.
+      // These name checks, not run outcomes, so they aren't ReasonCodes.
+      let failedCheck: 'head_event_exists' | 'head_hash_matches' | 'head_is_newest' | null = null;
+      if (headSeqNo > 0 && r.ev_event_hash === null) failedCheck = 'head_event_exists';
+      else if (headSeqNo > 0 && r.ev_event_hash !== r.head_event_hash) failedCheck = 'head_hash_matches';
+      else if (newestSeqNo > headSeqNo) failedCheck = 'head_is_newest';
 
       res.setHeader('Cache-Control', 'no-store');
-
-      // Genesis state: no events written yet — head is valid by definition.
-      if (headSeqNo === 0) {
-        const { rows: nowRows } = await pool.query<{ now: Date }>(
-          'SELECT clock_timestamp() AS now',
-        );
-        res.status(200).json({
-          head_seq_no:              0,
-          head_event_hash:          headEventHash,
-          head_event_type:          null,
-          head_created_at:          null,
-          head_matches_events_table: true,
-          checked_at:               nowRows[0]!.now,
-          note: 'lightweight check only — run verify-chain CLI for full integrity verification',
-        });
-        return;
-      }
-
-      const { rows: evRows } = await pool.query<{
-        event_hash: string; event_type: string; created_at: Date; now: Date;
-      }>(
-        `SELECT event_hash, event_type, created_at, clock_timestamp() AS now
-         FROM audit_events WHERE seq_no = $1`,
-        [headSeqNo],
-      );
-
-      if (!evRows[0]) {
-        // Head seq_no has no matching event row — this is a tamper signal.
-        const { rows: nowRows } = await pool.query<{ now: Date }>(
-          'SELECT clock_timestamp() AS now',
-        );
-        res.status(200).json({
-          head_seq_no:              headSeqNo,
-          head_event_hash:          headEventHash,
-          head_event_type:          null,
-          head_created_at:          null,
-          head_matches_events_table: false,
-          checked_at:               nowRows[0]!.now,
-          note: 'lightweight check only — run verify-chain CLI for full integrity verification',
-        });
-        return;
-      }
-
-      const ev = evRows[0];
       res.status(200).json({
-        head_seq_no:              headSeqNo,
-        head_event_hash:          headEventHash,
-        head_event_type:          ev.event_type,
-        head_created_at:          ev.created_at,
-        head_matches_events_table: ev.event_hash === headEventHash,
-        checked_at:               ev.now,
+        head_seq_no:               headSeqNo,
+        head_event_hash:           r.head_event_hash,
+        head_event_type:           r.ev_event_type,
+        head_created_at:           r.ev_created_at,
+        newest_seq_no:             newestSeqNo,
+        head_matches_events_table: failedCheck === null,
+        failed_check:              failedCheck,
+        checked_at:                r.now,
         note: 'lightweight check only — run verify-chain CLI for full integrity verification',
       });
     } catch (err) { next(err); }

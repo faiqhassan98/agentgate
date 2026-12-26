@@ -34,6 +34,10 @@ const LABEL: Record<string, string> = {
   outcome_unknown: 'Outcome unknown',
   quorum_vote: 'Vote recorded',
   detail_viewed: 'Viewed',
+  approval_hash_mismatch: 'Approval attempt with a different payload',
+  idempotency_mismatch: 'Retry with a different payload refused',
+  idempotency_mismatch_capped: 'Mismatched retries capped',
+  receipt_write_failed: 'Receipt couldn’t be written',
 };
 
 export type TimelineItem =
@@ -140,17 +144,21 @@ function EventStep({ ev, last }: { ev: RunAuditEvent; last: boolean }) {
   const verdicts = readVerdicts(ev.metadata);
   const note = ev.event_type === 'rejected' ? readRejectionNote(ev.metadata) : null;
   const mismatch = ev.event_type === 'rejected' && reason === 'PAYLOAD_HASH_MISMATCH';
-  const showReason = reason !== null && reason !== 'REJECTED_BY_APPROVER';
-  const sentence = showReason ? reasonText(reason) : null;
+  const strikes = (ev.metadata as { strikes?: unknown } | null)?.strikes;
+  // Every recorded reason code stays visible, after its plain sentence when there is one.
+  const sentence: ReactNode = reason === null ? null
+    : mismatch ? (
+      // ApprovalService rejects on the third approval attempt whose payload hash didn't match.
+      <>
+        The approval by <span className="font-mono">{ev.actor_id}</span> was refused because the payload didn’t match what
+        was approved{typeof strikes === 'number' ? ` (attempt ${strikes} with a different payload)` : ''}. Nothing ran.
+      </>
+    )
+    : reasonText(reason, ev.event_type);
 
   return (
     <Step severity={auditSeverity(ev.event_type)} title={stepTitle(ev)} time={ev.created_at} actor={stepActor(ev)} last={last}>
-      {mismatch && (
-        <p className="text-xs text-fg">
-          The approval by <span className="font-mono">{ev.actor_id}</span> was refused because the payload didn’t match what was approved. Nothing ran.
-        </p>
-      )}
-      {showReason && (
+      {reason !== null && (
         <p data-step-reason className="text-xs text-fg">
           {sentence && <>{sentence} </>}
           <code className={sentence ? 'font-mono text-[11px] text-fg-muted' : 'font-mono'}>{reason}</code>

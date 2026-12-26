@@ -529,47 +529,112 @@ describe('GET /audit/chain-status — auth', () => {
 // ---------------------------------------------------------------------------
 
 describe('GET /audit/chain-status — responses', () => {
-  it('returns head_matches_events_table=true after seeding an event', async () => {
-    // Seed an event so seq_no > 0
-    await seedAuditEvent({ eventType: 'approved' });
+  const chainStatus = () => request(makeApp()).get('/audit/chain-status').set(approverHeaders());
+  const newest = async () => (await pool.query<{ seq_no: string; event_hash: string }>(
+    'SELECT seq_no, event_hash FROM audit_events ORDER BY seq_no DESC LIMIT 1')).rows[0]!;
+  const setHead = (seq: number | string, hash: string) =>
+    pool.query('UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1', [seq, hash]);
 
-    const res = await request(makeApp()).get('/audit/chain-status').set(approverHeaders());
+  // Every test may tamper with the head; put the real one back afterwards.
+  afterEach(async () => {
+    const { rows } = await pool.query<{ seq_no: string; event_hash: string }>(
+      'SELECT seq_no, event_hash FROM audit_events ORDER BY seq_no DESC LIMIT 1');
+    if (rows[0]) await setHead(rows[0].seq_no, rows[0].event_hash);
+  });
+
+  it('normal: head is the newest event and its hash matches → passes', async () => {
+    await seedAuditEvent({ eventType: 'approved' });
+    const last = await newest();
+
+    const res = await chainStatus();
     expect(res.status).toBe(200);
     expect(res.body.head_matches_events_table).toBe(true);
-    expect(typeof res.body.head_seq_no).toBe('number');
-    expect(res.body.head_seq_no).toBeGreaterThan(0);
-    expect(res.body.head_event_type).toBeDefined();
+    expect(res.body.failed_check).toBeNull();
+    expect(res.body.head_seq_no).toBe(Number(last.seq_no));
+    expect(res.body.newest_seq_no).toBe(Number(last.seq_no));
+    expect(res.body.head_event_hash).toBe(last.event_hash);
+    expect(res.body.head_event_type).toBe('approved');
     expect(res.body.checked_at).toBeDefined();
     expect(res.body.note).toMatch(/verify-chain/);
     expect(res.headers['cache-control']).toBe('no-store');
   });
 
-  it('returns head_matches_events_table=false when chain_head is tampered', async () => {
-    // Point audit_chain_head to a seq_no that doesn't exist in audit_events.
-    const { rows } = await pool.query<{ seq_no: string }>(
-      'SELECT seq_no FROM audit_chain_head WHERE id = 1',
-    );
-    const fakeSeq = Number(rows[0]!.seq_no) + 9999;
-    await pool.query(
-      'UPDATE audit_chain_head SET seq_no = $1 WHERE id = 1',
-      [fakeSeq],
-    );
+  it('head behind the newest event (events after the head) → fails, even though the head row itself matches', async () => {
+    await seedAuditEvent({ eventType: 'proposed' });
+    const behind = await newest();
+    await seedAuditEvent({ eventType: 'approved' });
+    const ahead = await newest();
+    // Head points at a real event with its real hash, but a newer event exists.
+    await setHead(behind.seq_no, behind.event_hash);
 
-    const res = await request(makeApp()).get('/audit/chain-status').set(approverHeaders());
+    const res = await chainStatus();
     expect(res.status).toBe(200);
     expect(res.body.head_matches_events_table).toBe(false);
-    expect(res.body.head_seq_no).toBe(fakeSeq);
+    expect(res.body.failed_check).toBe('head_is_newest');
+    expect(res.body.head_seq_no).toBe(Number(behind.seq_no));
+    expect(res.body.newest_seq_no).toBe(Number(ahead.seq_no));
+  });
 
-    // Restore a valid chain_head so subsequent tests are not broken.
-    // Re-read the actual last event's seq_no and event_hash.
-    const { rows: lastRows } = await pool.query<{ seq_no: string; event_hash: string }>(
-      'SELECT seq_no, event_hash FROM audit_events ORDER BY seq_no DESC LIMIT 1',
-    );
-    if (lastRows[0]) {
+  it('head at seq 0 (genesis) while events exist → fails', async () => {
+    await seedAuditEvent({ eventType: 'proposed' });
+    await setHead(0, '0'.repeat(64));
+
+    const res = await chainStatus();
+    expect(res.status).toBe(200);
+    expect(res.body.head_matches_events_table).toBe(false);
+    expect(res.body.failed_check).toBe('head_is_newest');
+    expect(res.body.head_seq_no).toBe(0);
+    expect(res.body.newest_seq_no).toBeGreaterThan(0);
+  });
+
+  it('head hash mismatch: head seq is the newest event but the hash differs → fails', async () => {
+    await seedAuditEvent({ eventType: 'approved' });
+    const last = await newest();
+    await setHead(last.seq_no, 'f'.repeat(64));
+
+    const res = await chainStatus();
+    expect(res.status).toBe(200);
+    expect(res.body.head_matches_events_table).toBe(false);
+    expect(res.body.failed_check).toBe('head_hash_matches');
+    expect(res.body.head_event_hash).toBe('f'.repeat(64));
+  });
+
+  it('head points at a seq with no event row → fails', async () => {
+    const last = await newest();
+    const fakeSeq = Number(last.seq_no) + 9999;
+    await setHead(fakeSeq, last.event_hash);
+
+    const res = await chainStatus();
+    expect(res.status).toBe(200);
+    expect(res.body.head_matches_events_table).toBe(false);
+    expect(res.body.failed_check).toBe('head_event_exists');
+    expect(res.body.head_seq_no).toBe(fakeSeq);
+    expect(res.body.head_event_type).toBeNull();
+  });
+
+  it('chain head row missing → 503 CHAIN_HEAD_MISSING', async () => {
+    const { rows } = await pool.query('SELECT * FROM audit_chain_head WHERE id = 1');
+    await pool.query('DELETE FROM audit_chain_head WHERE id = 1');
+    try {
+      const res = await chainStatus();
+      expect(res.status).toBe(503);
+      expect(res.body.error).toBe('CHAIN_HEAD_MISSING');
+    } finally {
+      const cols = Object.keys(rows[0]);
       await pool.query(
-        'UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1',
-        [lastRows[0].seq_no, lastRows[0].event_hash],
-      );
+        `INSERT INTO audit_chain_head (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')})`,
+        cols.map(c => rows[0][c]));
+    }
+  });
+
+  it('a concurrent append never causes a false failure (head, event and newest seq come from one snapshot)', async () => {
+    await seedAuditEvent({ eventType: 'proposed' });
+    const appends = Array.from({ length: 20 }, () => seedAuditEvent({ eventType: 'approved' }));
+    const checks = Array.from({ length: 20 }, () => chainStatus());
+    const [, results] = await Promise.all([Promise.all(appends), Promise.all(checks)]);
+    for (const res of results) {
+      expect(res.status).toBe(200);
+      expect(res.body.head_matches_events_table).toBe(true);
     }
   });
 });

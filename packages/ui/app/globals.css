@@ -24,8 +24,8 @@
     --on-brand: 255 255 255;      /* white on violet 7.1:1, on magenta 6.3:1 */
     --primary-from: 109 40 217;   /* #6d28d9 primary button gradient; white 7.1:1 */
     --primary-to: 162 28 175;     /* #a21caf; white 6.3:1 */
-    --success: 21 128 61;         /* #15803d   5.0:1 on white (no neon green on white) */
-    --warning: 180 83 9;          /* #b45309   5.0:1 */
+    --success: 22 101 52;         /* #166534   7.1:1 on white; >= 4.86:1 on its /10-/15 tints, incl. over the selected row */
+    --warning: 146 64 14;         /* #92400e   7.1:1 on white; >= 4.81:1 on its /10-/15 tints, incl. over the selected row */
     --danger: 185 28 28;          /* #b91c1c   6.5:1 */
     --on-danger: 255 255 255;     /* white on danger 6.5:1 */
     --focus: 109 40 217;          /* #6d28d9 */

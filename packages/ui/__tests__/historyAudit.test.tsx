@@ -414,6 +414,31 @@ describe('Chain banner', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(text);
   });
 
+  it.each([
+    ['head_event_exists', { head_seq_no: 42, newest_seq_no: 41 }, 'The chain head points at event #42, but no event with that number exists.'],
+    ['head_hash_matches', { head_seq_no: 42, newest_seq_no: 42 }, 'The chain head’s hash doesn’t match the hash stored on event #42.'],
+    ['head_is_newest', { head_seq_no: 42, newest_seq_no: 45 }, 'Events up to #45 exist, but the chain head stops at #42.'],
+    ['head_is_newest', { head_seq_no: 0, newest_seq_no: 3 }, 'The chain head is still at the start (#0), but events up to #3 exist.'],
+    [null, { head_seq_no: 42 }, 'The chain head doesn’t match the events table.'],
+  ])('failed check %s: says exactly which condition failed', async (failed_check, over, sentence) => {
+    handler = () => json(200, { ...CHAIN_OK, ...over, head_matches_events_table: false, failed_check });
+    renderBanner();
+    await waitFor(() => expect(chainState()).toBe('failed'));
+    expect(document.querySelector('[data-chain-failure]')).toHaveTextContent(sentence);
+    expect(screen.getByRole('alert')).toHaveTextContent(`Chain head check FAILED at seq #${over.head_seq_no}.`);
+    expect(screen.getByRole('alert')).toHaveTextContent(/verify-chain/);
+  });
+
+  it('passed wording names the two things checked and says it is not a full chain walk', async () => {
+    handler = () => json(200, { ...CHAIN_OK, newest_seq_no: 42, failed_check: null });
+    renderBanner();
+    await waitFor(() => expect(chainState()).toBe('passed'));
+    const banner = document.querySelector('[data-chain-state]')!;
+    expect(banner).toHaveTextContent('The chain head is the newest event in the log, and its hash matches the hash stored on that event.');
+    expect(banner).toHaveTextContent(/not a walk of the whole chain/);
+    expect(banner).not.toHaveTextContent(/verified/i);
+  });
+
   it('unavailable on an error, including a failed refresh after a pass (stale data is never green)', async () => {
     let fail = false;
     handler = () => fail ? json(502, { error: 'GATEWAY_UNREACHABLE' }) : json(200, CHAIN_OK);
@@ -735,5 +760,83 @@ describe('One date format', () => {
       .filter(f => !f.endsWith(join('lib', 'datetime.ts')))
       .filter(f => /toLocale(Date|Time)?String\(|Intl\.DateTimeFormat/.test(readFileSync(f, 'utf8')));
     expect(offenders).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fixes: reason sentences for every audit-metadata code, wrapping target
+// ---------------------------------------------------------------------------
+
+// Every code the gateway writes to audit metadata.reason, with the event it lands on.
+const METADATA_REASONS: Array<[code: string, eventType: string]> = [
+  ['APPROVAL_EXPIRED', 'expired'],
+  ['REJECTED_BY_APPROVER', 'rejected'],
+  ['CATALOG_CHANGED', 'failed'],
+  ['EXECUTION_FAILED', 'failed'],
+  ['EXECUTION_OUTCOME_UNKNOWN', 'outcome_unknown'],
+  ['NOT_EXECUTED', 'failed'],
+  ['QUORUM_NOT_MET', 'failed'],
+  ['PAYLOAD_HASH_MISMATCH', 'failed'],
+  ['BLOCKED_RESOURCE_NOT_ALLOWED', 'failed'],
+  ['BLOCKED_CIRCUIT_OPEN', 'failed'],
+  ['IDEMPOTENCY_KEY_PAYLOAD_MISMATCH', 'idempotency_mismatch'],
+  ['IDEMPOTENCY_MISMATCH_CAP', 'idempotency_mismatch_capped'],
+];
+
+describe('Reason codes in the timeline', () => {
+  it('every listed code is a real gateway ReasonCode', () => {
+    for (const [code] of METADATA_REASONS) expect(GATEWAY_CODES).toContain(`${code} = '${code}'`);
+    expect(GATEWAY_CODES).toContain("PAYLOAD_INTEGRITY_FAILED = 'PAYLOAD_INTEGRITY_FAILED'");
+    expect(reasonText('PAYLOAD_INTEGRITY_FAILED')).toMatch(/integrity check/);
+  });
+
+  it.each(METADATA_REASONS)('%s on a %s step: a plain sentence, with the code still visible', async (code, eventType) => {
+    const sentence = reasonText(code, eventType);
+    expect(sentence).toMatch(/^[A-Z].{10,240}\.$/);
+    const dialog = renderPanel(hrun(1), [aev(1, 'proposed'), aev(2, eventType, { metadata: { reason: code } })]);
+    await waitFor(() => expect(dialog.querySelector('[data-timeline]')).not.toBeNull());
+    const reason = [...dialog.querySelectorAll('[data-step]')][1]!.querySelector('[data-step-reason]')!;
+    expect(reason.textContent).toBe(`${sentence} ${code}`);
+    expect(reason.querySelector('code')).toHaveTextContent(code);
+  });
+
+  it('the same code reads differently where it means something different (executor re-check vs policy block)', () => {
+    expect(reasonText('BLOCKED_RESOURCE_NOT_ALLOWED', 'failed')).toMatch(/^Right before running/);
+    expect(reasonText('BLOCKED_RESOURCE_NOT_ALLOWED', 'blocked')).toMatch(/^The target isn’t on/);
+    expect(reasonText('PAYLOAD_HASH_MISMATCH', 'failed')).toMatch(/integrity check/);
+  });
+
+  it('a rejected mismatch names the approver and the attempt count, with the code visible', async () => {
+    const dialog = renderPanel(hrun(1, { current_state: 'rejected', decided_by: null }), [
+      aev(1, 'proposed'),
+      aev(2, 'rejected', { actor_id: 'approver-002', metadata: { reason: 'PAYLOAD_HASH_MISMATCH', strikes: 3 } }),
+    ]);
+    await waitFor(() => expect(dialog.querySelector('[data-timeline]')).not.toBeNull());
+    const reason = dialog.querySelector('[data-step-reason]')!;
+    expect(reason).toHaveTextContent('The approval by approver-002 was refused because the payload didn’t match what was approved (attempt 3 with a different payload). Nothing ran.');
+    expect(reason.querySelector('code')).toHaveTextContent('PAYLOAD_HASH_MISMATCH');
+  });
+
+  it('run-scoped non-transition events get readable titles, not raw event types', async () => {
+    const dialog = renderPanel(hrun(1), [
+      aev(1, 'proposed'),
+      aev(2, 'approval_hash_mismatch', { actor_id: 'approver-001' }),
+      aev(3, 'idempotency_mismatch', { metadata: { reason: 'IDEMPOTENCY_KEY_PAYLOAD_MISMATCH' } }),
+    ]);
+    await waitFor(() => expect(dialog.querySelector('[data-timeline]')).not.toBeNull());
+    expect(stepTitles(dialog)).toEqual(['Proposed', 'Approval attempt with a different payload', 'Retry with a different payload refused']);
+  });
+});
+
+describe('History target column', () => {
+  it('shows the full target, breakable after each "/", instead of truncating it', async () => {
+    decided = [hrun(1, { target: 'demo-org/demo-repo' })];
+    render(<Page><HistoryTable /></Page>);
+    await waitFor(() => expect(document.querySelector('[data-target]')).not.toBeNull());
+    const target = document.querySelector('[data-target]') as HTMLElement;
+    expect(target).toHaveTextContent('demo-org/demo-repo');
+    expect(target.innerHTML).toBe('demo-org/<wbr>demo-repo');
+    expect(target.className).toMatch(/overflow-wrap:anywhere/);
+    expect(target.closest('td')!.className).not.toMatch(/truncate/);
   });
 });

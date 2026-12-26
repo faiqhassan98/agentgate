@@ -1,7 +1,7 @@
 'use client';
 
 import useSWRInfinite from 'swr/infinite';
-import { useMemo, useRef, useState } from 'react';
+import { Fragment, useMemo, useRef, useState, type ReactNode } from 'react';
 import { HistoryDetailPanel } from './HistoryDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
 import { Badge } from '@/components/ui/Badge';
@@ -43,6 +43,16 @@ const EMPTY_TEXT: Record<OutcomeChip, { title: string; description: string }> = 
   failed: { title: 'No failed runs', description: 'Runs that failed before or during execution appear here.' },
   outcome_unknown: { title: 'No runs with an unknown outcome', description: 'Runs whose effect the connector could not confirm appear here.' },
 };
+
+/**
+ * "owner/repo" may break after each "/" first (the full target stays readable
+ * instead of truncating); overflow-wrap: anywhere still breaks a long segment.
+ */
+function breakAfterSlashes(target: string): ReactNode {
+  return target.split('/').map((part, i, all) => (
+    <Fragment key={i}>{part}{i < all.length - 1 && <>/<wbr /></>}</Fragment>
+  ));
+}
 
 const COLS = 7;
 
@@ -182,8 +192,10 @@ export function HistoryTable() {
                     </button>
                   </TD>
                   <TD label="Agent" className="px-3 font-mono text-xs text-fg-muted md:truncate" title={run.actor_id}>{run.actor_id}</TD>
-                  <TD label="Target" className="px-3 font-mono text-xs text-fg md:truncate" title={run.target ?? undefined}>
-                    {run.target ?? <span aria-label="Not available" className="text-fg-subtle">—</span>}
+                  <TD label="Target" className="px-3 font-mono text-xs text-fg">
+                    {run.target
+                      ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right">{breakAfterSlashes(run.target)}</span>
+                      : <span aria-label="Not available" className="text-fg-subtle">—</span>}
                   </TD>
                   <TD label="Outcome" className="px-3">
                     {/* A plain space (not stateLabel's no-break space) so "outcome unknown" can wrap in the narrow 1024px column. */}

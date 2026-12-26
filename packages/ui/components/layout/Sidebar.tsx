@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/cn';
 import { useDialogFocus } from '@/lib/useDialogFocus';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
+import { isPlainNavClick } from '@/lib/navClick';
 import { useToast } from '@/components/ui/Toast';
 import { hardNavigate } from '@/lib/hardNavigate';
 import { Wordmark } from '@/components/brand/Wordmark';
@@ -53,16 +54,6 @@ const NAV: { href: string; label: string; icon: ReactNode }[] = [
     icon: <svg {...iconProps}><path d="M10 2.5 16 5v4.5c0 3.8-2.6 6.6-6 8-3.4-1.4-6-4.2-6-8V5l6-2.5Z" /><path d="M7.5 10l2 2 3.5-4" /></svg>,
   },
 ];
-
-/**
- * Page-change loader on nav clicks: not for the current page, and not when the
- * browser opens the link elsewhere (ctrl/cmd/shift/alt or non-primary button).
- */
-function isPlainNavClick(e: MouseEvent, href: string, pathname: string): boolean {
-  if (href === pathname) return false;
-  if (e.defaultPrevented || e.button !== 0) return false;
-  return !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey);
-}
 
 function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
   const pathname = usePathname();

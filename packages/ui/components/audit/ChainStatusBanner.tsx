@@ -16,8 +16,37 @@ interface ChainStatus {
   head_event_type: string | null;
   head_created_at: string | null;
   head_matches_events_table: boolean;
+  /** Highest seq_no in audit_events (0 when empty). */
+  newest_seq_no?: number;
+  /** The first of the gateway's three checks that failed; null when all passed. */
+  failed_check?: FailedCheck | null;
   checked_at: string;
   note: string;
+}
+
+/**
+ * What GET /audit/chain-status checks (one snapshot, no chain walk):
+ *  head_event_exists  the head points at an event row that exists (or seq 0 with no events);
+ *  head_hash_matches  that event's hash equals the head's hash;
+ *  head_is_newest     no event has a higher seq_no than the head.
+ */
+type FailedCheck = 'head_event_exists' | 'head_hash_matches' | 'head_is_newest';
+
+/** Why the head check failed, in words, from the check that failed. */
+function failureText(s: ChainStatus): string {
+  const head = `#${s.head_seq_no}`;
+  switch (s.failed_check) {
+    case 'head_event_exists':
+      return `The chain head points at event ${head}, but no event with that number exists.`;
+    case 'head_hash_matches':
+      return `The chain head’s hash doesn’t match the hash stored on event ${head}.`;
+    case 'head_is_newest':
+      return s.head_seq_no === 0
+        ? `The chain head is still at the start (#0), but events up to #${s.newest_seq_no ?? '?'} exist.`
+        : `Events up to #${s.newest_seq_no ?? '?'} exist, but the chain head stops at ${head}.`;
+    default:
+      return 'The chain head doesn’t match the events table.';
+  }
 }
 
 /** A check result plus when this browser received it. */
@@ -68,7 +97,7 @@ const TONE: Record<ChainState, string> = {
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle">{label}</dt>
+      <dt className="text-[11px] font-medium uppercase tracking-[0.06em] text-fg-muted">{label}</dt>
       <dd className="mt-0.5 text-sm text-fg">{children}</dd>
     </div>
   );
@@ -142,13 +171,13 @@ export function ChainStatusBanner() {
   switch (state) {
     case 'failed':
       title = headMissing
-        ? 'Chain integrity check FAILED: chain head is missing.'
-        : `Chain integrity check FAILED at seq #${data!.status.head_seq_no}.`;
+        ? 'Chain head check FAILED: chain head is missing.'
+        : `Chain head check FAILED at seq #${data!.status.head_seq_no}.`;
       body = (
         <p>
           {headMissing
             ? 'The gateway has no chain head row. That is a tamper signal, not an outage.'
-            : 'The chain head does not match the newest event in the log. That is a tamper signal.'}{' '}
+            : <><span data-chain-failure>{failureText(data!.status)}</span> That is a tamper signal.</>}{' '}
           Run <code className="font-mono">verify-chain</code> now.
         </p>
       );
@@ -166,14 +195,15 @@ export function ChainStatusBanner() {
       break;
     case 'checking':
       title = 'Checking the chain head…';
-      body = <p>Asking the gateway whether the chain head matches the newest event.</p>;
+      body = <p>Asking the gateway whether the chain head is the newest event and its hash matches.</p>;
       break;
     case 'passed':
       title = `Head check passed at seq #${data!.status.head_seq_no}`;
       body = (
         <p>
-          The chain head matches the newest event in the log. This is a head check only, not a walk of the whole
-          chain: run <code className="font-mono">verify-chain</code> for the full integrity check.
+          The chain head is the newest event in the log, and its hash matches the hash stored on that event. This is
+          a head check only, not a walk of the whole chain: run <code className="font-mono">verify-chain</code> for
+          the full integrity check.
         </p>
       );
       break;

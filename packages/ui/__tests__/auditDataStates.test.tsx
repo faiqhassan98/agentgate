@@ -177,7 +177,7 @@ describe('ChainStatusBanner', () => {
   it('503 CHAIN_HEAD_MISSING → FAILED, chain head is missing', async () => {
     handler = () => json(503, { error: 'CHAIN_HEAD_MISSING' });
     render(<ChainStatusBanner />, { wrapper: Wrapper });
-    await screen.findByText(/Chain integrity check FAILED: chain head is missing/);
+    await screen.findByText(/Chain head check FAILED: chain head is missing/);
     expect(screen.queryByText('Chain status unavailable')).not.toBeInTheDocument();
   });
 
@@ -191,7 +191,7 @@ describe('ChainStatusBanner', () => {
   it('ok with head_matches_events_table=false → FAILED at that seq', async () => {
     handler = () => json(200, { ...CHAIN_OK, head_matches_events_table: false });
     render(<ChainStatusBanner />, { wrapper: Wrapper });
-    await screen.findByText(/Chain integrity check FAILED at seq #42/);
+    await screen.findByText(/Chain head check FAILED at seq #42/);
   });
 
   it('ok with head_matches_events_table=true → head check passed, says it is a head check only', async () => {

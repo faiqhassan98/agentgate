@@ -30,9 +30,56 @@ const BLOCK_TEXT: Record<string, string> = {
   BLOCKED_IDEMPOTENCY_GRIND: 'The agent started more than 50 new write or destructive runs in the last 10 minutes.',
 };
 
-/** A plain sentence for an ESCALATED_* or BLOCKED_* code; null for codes without one (show the code alone). */
-export function reasonText(reason: string): string | null {
-  return ESCALATION_TEXT[reason] ?? BLOCK_TEXT[reason] ?? null;
+/**
+ * Plain sentences for the other reason codes the gateway writes to audit
+ * metadata.reason, from where each is emitted (gateway src/):
+ *  APPROVAL_EXPIRED            expired       state-machine: TTL passed (sweeper or a late approve)
+ *  REJECTED_BY_APPROVER        rejected      state-machine: an approver's reject
+ *  CATALOG_CHANGED             failed        state-machine: approve attempted after the catalog version changed
+ *  EXECUTION_FAILED            failed        executor: connector returned an error (or a late failure after outcome_unknown)
+ *  EXECUTION_OUTCOME_UNKNOWN   outcome_unknown executor: side-effecting call timed out / got a 5xx
+ *  NOT_EXECUTED                failed        stale sweeper: executing run never claimed by the executor
+ *  QUORUM_NOT_MET              failed        executor: votes re-counted below quorum at execution time
+ *  IDEMPOTENCY_KEY_PAYLOAD_MISMATCH idempotency_mismatch  ActionService: key reused with another payload
+ *  IDEMPOTENCY_MISMATCH_CAP    idempotency_mismatch_capped ActionService: 10 mismatches / actor / 5 min
+ *  PAYLOAD_INTEGRITY_FAILED    (API response and log only today; never in audit metadata)
+ * PAYLOAD_HASH_MISMATCH and the executor's BLOCKED_* failures depend on the
+ * event, so they're handled in reasonText.
+ */
+const OTHER_TEXT: Record<string, string> = {
+  APPROVAL_EXPIRED: 'Nobody approved or rejected it before its time limit ran out, so it can no longer run.',
+  REJECTED_BY_APPROVER: 'An approver turned it down, so nothing ran.',
+  CATALOG_CHANGED:
+    'The tool catalog changed after it was proposed, so it couldn’t be approved under the rules it was proposed with. Nothing ran.',
+  EXECUTION_FAILED: 'The tool call returned an error, so the action didn’t complete.',
+  EXECUTION_OUTCOME_UNKNOWN:
+    'The tool call timed out or got a server error, so it may or may not have taken effect. Check the target before retrying.',
+  NOT_EXECUTED: 'The executor never picked it up in time, so it was marked failed without running.',
+  QUORUM_NOT_MET: 'When it was about to run, it no longer had enough approval votes for its quorum, so it didn’t run.',
+  IDEMPOTENCY_KEY_PAYLOAD_MISMATCH:
+    'The agent reused this run’s idempotency key with a different payload. That request was refused; this run is unchanged.',
+  IDEMPOTENCY_MISMATCH_CAP:
+    'The agent sent 10 or more mismatched idempotency-key requests in 5 minutes, so it’s being refused for now.',
+  PAYLOAD_INTEGRITY_FAILED: 'The stored payload failed its integrity check, so it can’t be shown or approved.',
+};
+
+/** Same code, different event: the executor re-checks right before running. */
+const FAILED_TEXT: Record<string, string> = {
+  PAYLOAD_HASH_MISMATCH:
+    'Right before running, the stored payload failed its integrity check (it couldn’t be decrypted, or it no longer matched the approved payload), so it didn’t run.',
+  BLOCKED_RESOURCE_NOT_ALLOWED:
+    'Right before running, the target was no longer on this tool’s resource allowlist, so it didn’t run.',
+  BLOCKED_CIRCUIT_OPEN: 'The circuit breaker for this tool tripped right before it ran, so it didn’t run.',
+};
+
+/**
+ * A plain sentence for a reason code as it appears on an event; null when there
+ * isn't one (show the code alone). eventType picks the right sentence where the
+ * same code means different things on different events.
+ */
+export function reasonText(reason: string, eventType?: string): string | null {
+  if (eventType === 'failed' && FAILED_TEXT[reason]) return FAILED_TEXT[reason];
+  return ESCALATION_TEXT[reason] ?? BLOCK_TEXT[reason] ?? OTHER_TEXT[reason] ?? null;
 }
 
 export interface PolicyVerdict {

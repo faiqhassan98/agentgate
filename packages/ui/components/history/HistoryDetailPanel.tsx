@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import type { ReactNode } from 'react';
 import useSWR from 'swr';
 import { AuditTimeline, AuditTimelineSkeleton, stepTitle } from './AuditTimeline';
@@ -14,6 +15,8 @@ import { fetchRunAudit, type RunAuditEvent } from '@/lib/runAudit';
 import { formatDateTime } from '@/lib/datetime';
 import type { HistoryRun } from '@/lib/historyRuns';
 import { RISK_LABEL, RISK_TONE, stateLabel, stateTone } from '@/lib/runDisplay';
+import { isPlainNavClick } from '@/lib/navClick';
+import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 
 interface Props {
   /** Latest copy of the run from the list (it may change state while open). */
@@ -60,6 +63,9 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 }
 
 export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props) {
+  const pathname = usePathname();
+  const { show: showLoader } = useBrandLoader();
+  const auditHref = `/audit?correlation_id=${encodeURIComponent(run.correlation_id)}`;
   // Keyed by run and state: a state change while open (approved → executed)
   // reloads the trail; another run never shows this run's events.
   const { data: events, error, mutate } = useSWR(
@@ -156,7 +162,8 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
         </section>
 
         <Link
-          href={`/audit?correlation_id=${encodeURIComponent(run.correlation_id)}`}
+          href={auditHref}
+          onClick={(e) => { if (isPlainNavClick(e, auditHref, pathname)) showLoader(); }}
           className="inline-flex items-center gap-1.5 rounded text-sm font-medium text-brand-violet underline underline-offset-2 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
         >
           View in audit log
