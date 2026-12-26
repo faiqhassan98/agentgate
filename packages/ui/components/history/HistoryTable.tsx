@@ -195,7 +195,7 @@ export function HistoryTable() {
                   <TD label="Target" className="px-3 font-mono text-xs text-fg">
                     {run.target
                       ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right">{breakAfterSlashes(run.target)}</span>
-                      : <span aria-label="Not available" className="text-fg-subtle">—</span>}
+                      : <span aria-label="Not available" className="text-fg-muted">—</span>}
                   </TD>
                   <TD label="Outcome" className="px-3">
                     {/* A plain space (not stateLabel's no-break space) so "outcome unknown" can wrap in the narrow 1024px column. */}
@@ -203,10 +203,10 @@ export function HistoryTable() {
                   </TD>
                   <TD label="Decided by" className="px-3 text-xs text-fg-muted">
                     <span data-decided-by className="block font-mono md:truncate" title={run.decided_by ?? undefined}>
-                      {run.decided_by ?? <span aria-label="No approver" className="text-fg-subtle">—</span>}
+                      {run.decided_by ?? <span aria-label="No approver" className="text-fg-muted">—</span>}
                     </span>
                     {/* Folded "Decided at" for 768–1279px. */}
-                    <span className="hidden tabular-nums text-fg-subtle md:max-xl:block">{formatDateTime(at)}</span>
+                    <span className="hidden tabular-nums text-fg-muted md:max-xl:block">{formatDateTime(at)}</span>
                   </TD>
                   <TD label="Decided at" className={cn('px-3 whitespace-nowrap text-xs tabular-nums text-fg-muted', WIDE_ONLY)}>
                     <time data-decided-at dateTime={at} title={run.decided_at ? at : `Last update ${at}`}>{formatDateTime(at)}</time>

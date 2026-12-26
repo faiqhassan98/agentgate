@@ -87,6 +87,19 @@ describe('light theme status text contrast (WCAG AA 4.5:1)', () => {
     }
   });
 
+  it('History secondary text (folded "Decided at", "—" placeholders) uses fg-muted, readable on the selected row', () => {
+    const selected = bases['selected row (brand-violet/10)']!;
+    const muted = ratio(token('fg-muted'), selected);
+    expect({ fg: 'fg-muted', ok: muted >= 4.5, r: muted.toFixed(2) }).toMatchObject({ ok: true });
+    // Why not fg-subtle: it falls just short on the selected row.
+    expect(ratio(token('fg-subtle'), selected)).toBeLessThan(4.5);
+
+    const table = readFileSync(join(__dirname, '../components/history/HistoryTable.tsx'), 'utf8');
+    expect(table).not.toMatch(/text-fg-subtle/);
+    expect(table).toMatch(/className="hidden tabular-nums text-fg-muted md:max-xl:block"/);
+    expect(table.match(/className="text-fg-muted">—</g)).toHaveLength(2);
+  });
+
   it('uses the darker light-theme tokens; the dark theme is unchanged', () => {
     expect(token('success')).toEqual([22, 101, 52]);
     expect(token('warning')).toEqual([146, 64, 14]);
