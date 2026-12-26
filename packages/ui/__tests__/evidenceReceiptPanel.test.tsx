@@ -25,7 +25,10 @@ import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-interface Vector { name: string; valid: boolean; receipt: { correlation_id: string; binding_hash: string; approver_id: string; decision: string }; signature: string }
+interface Vector {
+  name: string; valid: boolean; signature: string;
+  receipt: { correlation_id: string; binding_hash: string; approver_id: string; decision: string; audit_seq_no: number; audit_event_hash: string };
+}
 const VECTORS = JSON.parse(readFileSync(join(__dirname, '..', '..', 'gateway', 'test', 'fixtures', 'receipt-vectors.json'), 'utf8')) as {
   key: { key_id: string; public_key_pem: string }; vectors: Vector[];
 };
@@ -47,14 +50,16 @@ const ev = (seq: number, event_type: string, over: Record<string, unknown> = {})
   seq_no: seq, event_type, actor_id: 'release-bot', tool_name: 'create_pull_request', payload_redacted: null,
   metadata: {}, created_at: `2026-12-26T12:00:0${Math.min(seq, 9)}.000Z`, ...over,
 });
+// The receipt vectors point at audit event #214 with this hash: the run's "approved" event.
+const DECISION_HASH = APPROVED.receipt.audit_event_hash;
 const TRAIL = [
-  ev(1, 'proposed'),
-  ev(2, 'escalated', { metadata: { from: 'proposed', to: 'pending_approval', reason: 'ESCALATED_WRITE_ACTION' } }),
-  ev(3, 'approved', { actor_id: 'approver-001', metadata: { from: 'pending_approval', to: 'approved' } }),
-  ev(4, 'executed', { actor_id: 'executor', metadata: { from: 'executing', to: 'executed' } }),
+  ev(212, 'proposed', { event_hash: 'a'.repeat(64) }),
+  ev(213, 'escalated', { event_hash: 'b'.repeat(64), metadata: { from: 'proposed', to: 'pending_approval', reason: 'ESCALATED_WRITE_ACTION' } }),
+  ev(214, 'approved', { event_hash: DECISION_HASH, actor_id: 'approver-001', metadata: { from: 'pending_approval', to: 'approved' } }),
+  ev(215, 'executed', { event_hash: 'd'.repeat(64), actor_id: 'executor', metadata: { from: 'executing', to: 'executed' } }),
 ];
 
-let audit: unknown[];
+let audit: unknown[] | null; // null = the audit request fails
 let auditAfterExport: unknown[][];
 let evidenceRes: () => Response;
 let receiptRes: () => Response;
@@ -63,7 +68,7 @@ let keysRes: () => Response;
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), 'http://localhost');
   const method = (init?.method ?? 'GET').toUpperCase();
-  if (url.pathname === '/api/audit') return json(200, { events: audit, next_cursor: null });
+  if (url.pathname === '/api/audit') return audit === null ? json(502, { error: 'GATEWAY_UNREACHABLE' }) : json(200, { events: audit, next_cursor: null });
   if (url.pathname.endsWith('/evidence') && method === 'POST') {
     const r = evidenceRes();
     if (r.ok) audit = auditAfterExport.shift() ?? audit;
@@ -155,7 +160,7 @@ describe('evidence bundle', () => {
   });
 
   it('after an export the trail reloads until the evidence_exported event shows, with its label', async () => {
-    const exported = ev(5, 'evidence_exported', { actor_id: 'approver-001', metadata: { bundle_kind: 'single_run', run_count: 1 } });
+    const exported = ev(216, 'evidence_exported', { actor_id: 'approver-001', metadata: { bundle_kind: 'single_run', run_count: 1 } });
     // The event is written just after the answer: the first reload doesn't have it yet.
     auditAfterExport = [TRAIL];
     const user = userEvent.setup();
@@ -206,6 +211,7 @@ describe('verify receipt', () => {
   async function verify(run: HistoryRun = hrun()) {
     const user = userEvent.setup();
     const dialog = renderPanel(run);
+    await waitFor(() => expect(stepTitles(dialog).length).toBeGreaterThan(0));
     const sec = section(dialog, 'receipt')!;
     await user.click(within(sec).getByRole('button', { name: 'Verify receipt' }));
     return { user, dialog, sec };
@@ -220,12 +226,15 @@ describe('verify receipt', () => {
     expect(callsTo('/receipt-keys')).toHaveLength(0);
   });
 
-  it('a gateway-signed receipt for this run: verified, all five checks pass, and the limits are spelled out', async () => {
+  it('a gateway-signed receipt for this run: verified, all six checks pass, and the limits are spelled out', async () => {
     const { sec } = await verify();
     await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'verified'));
     expect(result(sec)).toHaveTextContent('Receipt verified');
-    expect(checkStatus(sec)).toEqual({ signature: 'pass', run_id: 'pass', binding_hash: 'pass', decision: 'pass', approver: 'pass' });
-    expect(sec.querySelector('[data-receipt-scope]')).toHaveTextContent(/doesn’t show the gateway is honest.*same|both come from this gateway/);
+    expect(checkStatus(sec)).toEqual({ signature: 'pass', run_id: 'pass', binding_hash: 'pass', decision: 'pass', audit_event: 'pass', approver: 'pass' });
+    const scope = sec.querySelector('[data-receipt-scope]');
+    expect(scope).toHaveTextContent(/^This shows/);
+    expect(scope).toHaveTextContent('the audit event in this run’s trail that recorded the decision');
+    expect(scope).toHaveTextContent(/doesn’t show the gateway is honest: the key, the receipt and the audit trail all come from this gateway/);
     await waitFor(() => expect(sec.querySelector('[data-receipt-key-fingerprint]')).toHaveTextContent(/^SHA-256 [0-9a-f]{4}/));
     expect(within(sec).getByRole('link', { name: 'System health' })).toHaveAttribute('href', '/system');
   });
@@ -280,7 +289,7 @@ describe('verify receipt', () => {
   });
 
   it('no receipt, and the trail says writing it failed: says that too', async () => {
-    audit = [...TRAIL, ev(5, 'receipt_write_failed', { actor_id: 'approver-001' })];
+    audit = [...TRAIL, ev(216, 'receipt_write_failed', { actor_id: 'approver-001' })];
     receiptRes = () => json(404, { error: 'NOT_FOUND' });
     const user = userEvent.setup();
     const dialog = renderPanel(hrun());
@@ -331,10 +340,44 @@ describe('verify receipt', () => {
   it('offered for a rejection by an approver, and the rejected receipt verifies', async () => {
     const r = V('rejected');
     receiptRes = () => json(200, { receipt: r.receipt, signature: r.signature });
+    audit = [
+      ev(213, 'escalated', { event_hash: 'b'.repeat(64), metadata: { from: 'proposed', to: 'pending_approval' } }),
+      ev(214, 'rejected', { event_hash: r.receipt.audit_event_hash, actor_id: r.receipt.approver_id, metadata: { from: 'pending_approval', to: 'rejected' } }),
+    ];
     const { sec } = await verify(hrun({
       correlation_id: r.receipt.correlation_id, current_state: 'rejected', approved_by: null,
       decided_by: r.receipt.approver_id, payload_hash: r.receipt.binding_hash,
     }));
     await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'verified'));
+  });
+
+  describe('audit event check against the loaded trail', () => {
+    it('the trail’s decision event has the receipt’s seq_no, type and hash: pass', async () => {
+      const { sec } = await verify();
+      await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'verified'));
+      const li = sec.querySelector('[data-receipt-check="audit_event"]');
+      expect(li).toHaveAttribute('data-status', 'pass');
+      expect(li).toHaveTextContent('#214');
+    });
+
+    it('the event at that seq_no has a different hash: fail', async () => {
+      audit = TRAIL.map(e => e.seq_no === 214 ? { ...e, event_hash: 'f'.repeat(64) } : e);
+      const { sec } = await verify();
+      await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'failed'));
+      expect(checkStatus(sec)).toMatchObject({ signature: 'pass', audit_event: 'fail' });
+      expect(sec.querySelector('[data-receipt-check="audit_event"]')).toHaveTextContent('different event hash');
+    });
+
+    it('trail not loaded (audit request failed): not checked, so not verified', async () => {
+      audit = null;
+      const user = userEvent.setup();
+      const dialog = renderPanel(hrun());
+      await waitFor(() => expect(callsTo('/api/audit').length).toBeGreaterThan(0));
+      const sec = section(dialog, 'receipt')!;
+      await user.click(within(sec).getByRole('button', { name: 'Verify receipt' }));
+      await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'cant_verify'));
+      expect(checkStatus(sec)).toMatchObject({ signature: 'pass', audit_event: 'not_checked' });
+      expect(result(sec)).not.toHaveTextContent('Receipt verified');
+    });
   });
 });

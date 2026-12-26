@@ -184,6 +184,7 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
             key={`receipt-${run.correlation_id}`}
             run={run}
             receiptWriteFailed={events?.some(e => e.event_type === 'receipt_write_failed') ?? false}
+            auditEvents={events ?? null}
             sectionLabel={sectionLabel}
           />
         )}

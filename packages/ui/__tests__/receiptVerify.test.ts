@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { webcrypto } from 'node:crypto';
 import { canonicalize } from '@/lib/canonical';
-import { isStoredReceipt, verifyEd25519, verifyReceipt, type ApprovalReceipt, type RunFacts, type StoredReceipt } from '@/lib/receiptVerify';
+import { isStoredReceipt, verifyEd25519, verifyReceipt, type ApprovalReceipt, type AuditLink, type RunFacts, type StoredReceipt } from '@/lib/receiptVerify';
 import type { ReceiptKey } from '@/lib/system';
 
 // Shared with the gateway (gateway/test/receipt-vectors.test.ts), signed by the
@@ -17,11 +17,20 @@ const KEYS: ReceiptKey[] = [{ id: file.key.key_id, public_key_pem: file.key.publ
 const vector = (name: string) => file.vectors.find(v => v.name === name)!;
 const stored = (v: Vector): StoredReceipt => ({ receipt: v.receipt, signature: v.signature });
 
-/** The run as GET /runs would describe the receipt's own run. */
+/** The run's audit trail as the panel loads it, with the receipt's decision event in place. */
+function trailFor(r: ApprovalReceipt): AuditLink[] {
+  return [
+    { seq_no: r.audit_seq_no - 2, event_type: 'proposed', event_hash: 'a'.repeat(64) },
+    { seq_no: r.audit_seq_no - 1, event_type: 'escalated', event_hash: 'b'.repeat(64) },
+    { seq_no: r.audit_seq_no, event_type: r.decision, event_hash: r.audit_event_hash },
+  ];
+}
+
+/** The run as GET /runs (plus its loaded audit trail) would describe the receipt's own run. */
 function runFor(r: ApprovalReceipt, over: Partial<RunFacts> = {}): RunFacts {
   return {
     correlation_id: r.correlation_id, current_state: r.decision === 'rejected' ? 'rejected' : 'executed',
-    payload_hash: r.binding_hash, decided_by: r.approver_id, ...over,
+    payload_hash: r.binding_hash, decided_by: r.approver_id, audit_events: trailFor(r), ...over,
   };
 }
 
@@ -72,7 +81,7 @@ describe('verifyReceipt', () => {
     const res = await verifyReceipt(stored(v), KEYS, runFor(v.receipt), subtle);
     expect(res.overall).toBe('verified');
     expect(res.checks.map(c => [c.id, c.status])).toEqual([
-      ['signature', 'pass'], ['run_id', 'pass'], ['binding_hash', 'pass'], ['decision', 'pass'], ['approver', 'pass'],
+      ['signature', 'pass'], ['run_id', 'pass'], ['binding_hash', 'pass'], ['decision', 'pass'], ['audit_event', 'pass'], ['approver', 'pass'],
     ]);
     expect(res.key?.id).toBe('k1');
   });
@@ -139,6 +148,73 @@ describe('verifyReceipt', () => {
     const bad = { ...v.receipt, audit_seq_no: Number.NaN };
     const res = await verifyReceipt({ receipt: bad, signature: v.signature }, KEYS, runFor(v.receipt), subtle);
     expect(res.overall).toBe('failed');
+  });
+});
+
+describe('verifyReceipt: the receipt’s audit event against this run’s trail', () => {
+  const v = vector('approved');
+  const r = v.receipt;
+  const auditCheck = async (audit_events: AuditLink[] | null | undefined) => {
+    const res = await verifyReceipt(stored(v), KEYS, runFor(r, { audit_events }), subtle);
+    return { res, check: res.checks.find(c => c.id === 'audit_event')! };
+  };
+
+  it('matching seq_no, event type and event hash: pass', async () => {
+    const { res, check } = await auditCheck(trailFor(r));
+    expect(check.status).toBe('pass');
+    expect(res.overall).toBe('verified');
+  });
+
+  it('wrong hash on the event at that seq_no: fail', async () => {
+    const trail = trailFor(r).map(e => e.seq_no === r.audit_seq_no ? { ...e, event_hash: 'f'.repeat(64) } : e);
+    const { res, check } = await auditCheck(trail);
+    expect(check.status).toBe('fail');
+    expect(check.detail).toMatch(/different event hash/);
+    expect(res.overall).toBe('failed');
+  });
+
+  it('wrong seq_no (the trail has no event #n, even if the hash is elsewhere in it): fail', async () => {
+    const trail = trailFor(r).map(e => e.seq_no === r.audit_seq_no ? { ...e, seq_no: r.audit_seq_no + 1 } : e);
+    const { res, check } = await auditCheck(trail);
+    expect(check.status).toBe('fail');
+    expect(check.detail).toMatch(new RegExp(`no event #${r.audit_seq_no}`));
+    expect(res.overall).toBe('failed');
+  });
+
+  it('wrong event type at that seq_no (same hash): fail', async () => {
+    for (const type of ['rejected', 'executed', 'quorum_vote', 'escalated']) {
+      const trail = trailFor(r).map(e => e.seq_no === r.audit_seq_no ? { ...e, event_type: type } : e);
+      const { res, check } = await auditCheck(trail);
+      expect(check.status).toBe('fail');
+      expect(check.detail).toContain(`“${type}”, not “approved”`);
+      expect(res.overall).toBe('failed');
+    }
+  });
+
+  it('a rejected receipt needs a "rejected" event', async () => {
+    const rej = vector('rejected');
+    const res = await verifyReceipt(stored(rej), KEYS, runFor(rej.receipt), subtle);
+    expect(res.checks.find(c => c.id === 'audit_event')!.status).toBe('pass');
+    const wrong = trailFor(rej.receipt).map(e => e.seq_no === rej.receipt.audit_seq_no ? { ...e, event_type: 'approved' } : e);
+    expect((await verifyReceipt(stored(rej), KEYS, runFor(rej.receipt, { audit_events: wrong }), subtle)).overall).toBe('failed');
+  });
+
+  it.each([['null', null], ['absent', undefined]] as const)('trail not loaded (%s): not checked, never a pass, so not verified', async (_n, t) => {
+    const { res, check } = await auditCheck(t);
+    expect(check.status).toBe('not_checked');
+    expect(res.overall).toBe('cant_verify');
+  });
+
+  it('an empty loaded trail is a fail, not "not checked"', async () => {
+    const { check } = await auditCheck([]);
+    expect(check.status).toBe('fail');
+  });
+
+  it('event found but the trail carries no event hash (older gateway): not checked, never a pass', async () => {
+    const trail = trailFor(r).map(e => ({ seq_no: e.seq_no, event_type: e.event_type }));
+    const { res, check } = await auditCheck(trail);
+    expect(check.status).toBe('not_checked');
+    expect(res.overall).toBe('cant_verify');
   });
 });
 

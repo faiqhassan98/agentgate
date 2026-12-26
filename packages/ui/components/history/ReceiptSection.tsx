@@ -9,6 +9,7 @@ import { formatDateTime } from '@/lib/datetime';
 import { isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { keyFingerprint } from '@/lib/keyFingerprint';
 import { isStoredReceipt, verifyReceipt, type CheckStatus, type Overall, type RunFacts, type StoredReceipt, type VerifyResult } from '@/lib/receiptVerify';
+import type { RunAuditEvent } from '@/lib/runAudit';
 import type { ReceiptKey } from '@/lib/system';
 
 /**
@@ -67,11 +68,13 @@ interface Props {
   run: RunFacts & { decided_by?: string | null };
   /** The run's audit trail, if loaded: a receipt_write_failed event explains a missing receipt. */
   receiptWriteFailed: boolean;
+  /** The run's audit trail if loaded (null = not loaded): the receipt's audit event is checked against it. */
+  auditEvents: readonly RunAuditEvent[] | null;
   sectionLabel: string;
 }
 
 /** "Verify receipt": loads the stored receipt and checks it in this browser, on click only. */
-export function ReceiptSection({ run, receiptWriteFailed, sectionLabel }: Props) {
+export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLabel }: Props) {
   const [s, setS] = useState<State>({ kind: 'idle' });
   const headingId = `receipt-${run.correlation_id}`;
 
@@ -91,7 +94,7 @@ export function ReceiptSection({ run, receiptWriteFailed, sectionLabel }: Props)
         setS({ kind: 'error', text: 'The gateway’s answer wasn’t a receipt, so nothing was checked.' });
         return;
       }
-      setS({ kind: 'done', stored: body, result: await verifyReceipt(body, keys, run) });
+      setS({ kind: 'done', stored: body, result: await verifyReceipt(body, keys, { ...run, audit_events: auditEvents }) });
     } catch (err) {
       setS({ kind: 'error', text: errorText(err) });
     }
@@ -158,9 +161,9 @@ export function ReceiptSection({ run, receiptWriteFailed, sectionLabel }: Props)
               </dl>
               <p data-receipt-scope className="text-fg-muted">
                 {s.result.overall === 'verified' ? 'This shows' : 'A pass would show'} that the key this gateway publishes
-                as “{s.stored.receipt.key_id}” signed this receipt, and that the receipt records this run, its binding hash and its decision.
-                It doesn’t show the gateway is honest: the key and the receipt both come from this gateway, so whoever controls it could sign
-                a false receipt. Compare the key’s fingerprint with one you got another way (the{' '}
+                as “{s.stored.receipt.key_id}” signed this receipt, and that the receipt records this run, its binding hash, its decision
+                and the audit event in this run’s trail that recorded the decision. It doesn’t show the gateway is honest: the key, the receipt
+                and the audit trail all come from this gateway, so whoever controls it could sign a false receipt to match. Compare the key’s fingerprint with one you got another way (the{' '}
                 <Link href="/system" className="underline underline-offset-2 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">System health</Link>{' '}
                 page shows this gateway’s keys).
               </p>

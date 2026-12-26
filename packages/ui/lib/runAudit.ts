@@ -9,6 +9,8 @@ export interface RunAuditEvent {
   /** Gateway-written metadata, e.g. { from, to, reason, policy } on state changes. */
   metadata?: unknown;
   created_at: string;
+  /** Chain link (HMAC output) for this event; a receipt names its decision event's hash. */
+  event_hash?: string;
 }
 
 interface AuditPage {

@@ -41,8 +41,10 @@ export function EvidenceSection({ correlationId, state, onExported, sectionLabel
       ) : (
         <div className="space-y-3">
           <p className="text-xs text-fg-muted">
-            A JSON file with this run, its audit events and its receipt. The gateway signs it when a receipt key is configured.
-            Every download is recorded in the audit log.
+            A JSON file with this run, its audit events and its receipt. To keep the hash chain unbroken it also includes
+            neighbouring audit events from other runs: the event just before this run’s first one, and any that fall between this
+            run’s events (their type, actor, tool, metadata and payload hash, but not the payload). The gateway signs it when a receipt key is
+            configured. Every download is recorded in the audit log.
           </p>
           <Button size="sm" onClick={() => void exportNow()} loading={s.kind === 'busy'} disabled={s.kind === 'busy'} data-evidence-download>
             {s.kind === 'busy' ? 'Preparing…' : 'Download evidence bundle'}
@@ -56,7 +58,8 @@ export function EvidenceSection({ correlationId, state, onExported, sectionLabel
                 {s.result.signed ? (
                   <p className="flex flex-wrap items-center gap-2">
                     <Badge tone="success">Signed</Badge>
-                    <span className="text-fg-muted">with key <code className="font-mono">{s.result.keyId}</code>. Check it with the gateway’s verify-evidence command.</span>
+                    <span className="text-fg-muted">with key <code className="font-mono">{s.result.keyId}</code>. Check it with the gateway’s verify-evidence command; in the
+                      --key-file, put a <code className="font-mono">#&nbsp;key_id: &lt;id&gt;</code> line above each public key.</span>
                   </p>
                 ) : (
                   <p className="flex flex-wrap items-center gap-2" data-evidence-unsigned>

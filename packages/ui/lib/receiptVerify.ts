@@ -25,7 +25,7 @@ export interface StoredReceipt { receipt: ApprovalReceipt; signature: string }
 
 /** pass / fail are results; unavailable = couldn't run here; not_checked = nothing to compare with. */
 export type CheckStatus = 'pass' | 'fail' | 'unavailable' | 'not_checked';
-export type CheckId = 'signature' | 'run_id' | 'binding_hash' | 'decision' | 'approver';
+export type CheckId = 'signature' | 'run_id' | 'binding_hash' | 'decision' | 'audit_event' | 'approver';
 export interface Check { id: CheckId; status: CheckStatus; label: string; detail: string }
 
 /**
@@ -43,7 +43,12 @@ export interface RunFacts {
   /** Binding hash from GET /runs (payload_hash); absent on an older gateway. */
   payload_hash?: string | null;
   decided_by?: string | null;
+  /** This run's audit trail as the panel loaded it; null/absent = not loaded. */
+  audit_events?: readonly AuditLink[] | null;
 }
+
+/** The fields of an audit event the receipt points at. */
+export interface AuditLink { seq_no: number; event_type: string; event_hash?: string }
 
 function base64urlToBytes(s: string): Uint8Array<ArrayBuffer> | null {
   let b64 = s.split('-').join('+').split('_').join('/');
@@ -102,6 +107,27 @@ function expectedDecision(state: string): 'approved' | 'rejected' {
   return state === 'rejected' ? 'rejected' : 'approved';
 }
 
+function auditEventCheck(receipt: ApprovalReceipt, trail: readonly AuditLink[] | null | undefined): Check {
+  const base = { id: 'audit_event' as const, label: 'Audit event' };
+  const n = receipt.audit_seq_no;
+  if (!trail) {
+    return { ...base, status: 'not_checked', detail: 'This run’s audit trail isn’t loaded, so the receipt’s audit event wasn’t compared.' };
+  }
+  const ev = trail.find(e => e.seq_no === n);
+  if (!ev) {
+    return { ...base, status: 'fail', detail: `This run’s audit trail has no event #${n}.` };
+  }
+  if (ev.event_type !== receipt.decision) {
+    return { ...base, status: 'fail', detail: `Event #${n} in this run’s trail is “${ev.event_type}”, not “${receipt.decision}”.` };
+  }
+  if (typeof ev.event_hash !== 'string') {
+    return { ...base, status: 'not_checked', detail: `The audit trail didn’t include event #${n}’s hash, so it wasn’t compared.` };
+  }
+  return ev.event_hash === receipt.audit_event_hash
+    ? { ...base, status: 'pass', detail: `Points at event #${n} (“${ev.event_type}”) in this run’s trail, with the same event hash.` }
+    : { ...base, status: 'fail', detail: `Event #${n} in this run’s trail has a different event hash.` };
+}
+
 export async function verifyReceipt(
   stored: StoredReceipt,
   keys: ReceiptKey[],
@@ -156,7 +182,11 @@ export async function verifyReceipt(
     detail: receipt.decision === want ? `Records “${receipt.decision}”, matching the run.` : `Records “${receipt.decision}”, but the run was ${want}.`,
   });
 
-  // 5. Approver (when the run list names one).
+  // 5. The audit event the receipt points at: same seq_no, the decision's
+  // event type and the same event hash, in this run's trail.
+  checks.push(auditEventCheck(receipt, run.audit_events));
+
+  // 6. Approver (when the run list names one).
   if (typeof run.decided_by === 'string') {
     const ok = receipt.approver_id === run.decided_by;
     checks.push({
