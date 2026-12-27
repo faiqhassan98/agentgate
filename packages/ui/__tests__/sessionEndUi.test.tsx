@@ -10,7 +10,8 @@ vi.mock('next/navigation', () => ({ usePathname: () => nav.path, useRouter: () =
 const hardNavigate = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/hardNavigate', () => ({ hardNavigate: (url: string) => hardNavigate(url) }));
 
-import { ActionDetailPanel, SESSION_ENDED_TEXT, UNCONFIRMED_TEXT } from '@/components/queue/ActionDetailPanel';
+import { ActionDetailPanel, SESSION_ENDED_TEXT, UNCONFIRMED_TEXT, sessionEndedAfterUnconfirmedText } from '@/components/queue/ActionDetailPanel';
+import { FORBIDDEN_TEXT, INVALID_TOKEN_TEXT, loginErrorText } from '@/lib/loginErrors';
 import { SessionEndedBanner, SessionEndedDialog, SessionSWRConfig } from '@/components/layout/SessionEnded';
 import { RunsTable } from '@/components/queue/RunsTable';
 import { ToastProvider } from '@/components/ui/Toast';
@@ -432,5 +433,131 @@ describe('polling', () => {
     expect(box).toHaveTextContent('Your session has ended');
     expect(within(box).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('UNAUTHENTICATED');
+  });
+});
+
+// ── Login: each failure says what actually went wrong ────────────────────────
+
+describe('loginErrorText', () => {
+  it.each([
+    [401, null, INVALID_TOKEN_TEXT],
+    [403, null, FORBIDDEN_TEXT],
+    [429, '300', 'Too many sign-in attempts. Try again in 5 minutes.'],
+    [429, '61', 'Too many sign-in attempts. Try again in 2 minutes.'],
+    [429, '60', 'Too many sign-in attempts. Try again in 1 minute.'],
+    [429, '45', 'Too many sign-in attempts. Try again in 45 seconds.'],
+    [429, '1', 'Too many sign-in attempts. Try again in 1 second.'],
+    [429, null, 'Too many sign-in attempts. Try again later.'],
+    [429, 'Wed, 21 Oct 2026 07:28:00 GMT', 'Too many sign-in attempts. Try again later.'],
+    [429, '-5', 'Too many sign-in attempts. Try again later.'],
+    [400, null, 'Sign-in failed (HTTP 400). Please try again.'],
+    [500, null, 'Sign-in failed (HTTP 500). Please try again.'],
+    [502, null, 'Sign-in failed (HTTP 502). Please try again.'],
+  ])('%i (Retry-After %j) → %s', (status, retryAfter, text) => {
+    expect(loginErrorText(status, retryAfter)).toBe(text);
+  });
+
+  it('the 403 text names the setting', () => {
+    expect(FORBIDDEN_TEXT).toContain('NEXT_PUBLIC_APP_URL');
+  });
+});
+
+describe('the login page on a failed sign-in', () => {
+  function renderLogin() {
+    render(
+      <ThemeProvider attribute="class" defaultTheme="light">
+        <BrandLoaderProvider><LoginPage /></BrandLoaderProvider>
+      </ThemeProvider>,
+    );
+    return { input: screen.getByLabelText('Approver token') as HTMLInputElement, button: screen.getByRole('button', { name: 'Sign in' }) };
+  }
+  async function submit(answer: Response) {
+    other = (url) => url.pathname === '/api/auth/login' ? answer : undefined;
+    const els = renderLogin();
+    const user = userEvent.setup();
+    await user.type(els.input, 'tok');
+    els.button.focus();
+    await user.keyboard('{Enter}');
+    const alert = await screen.findByRole('alert');
+    return { ...els, alert };
+  }
+
+  it('401 INVALID_TOKEN → "Invalid token", field focused with its text selected, aria-invalid', async () => {
+    const { input, alert } = await submit(json(401, { error: 'INVALID_TOKEN' }));
+    expect(alert).toHaveTextContent(INVALID_TOKEN_TEXT);
+    await waitFor(() => expect(input).toHaveFocus());
+    expect(input.selectionEnd).toBe(3);
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input.getAttribute('aria-describedby')).toContain(alert.id);
+  });
+
+  it.each([
+    ['403 FORBIDDEN', () => json(403, { error: 'FORBIDDEN' }), FORBIDDEN_TEXT],
+    ['429 with Retry-After', () => new Response(JSON.stringify({ error: 'TOO_MANY_REQUESTS' }), { status: 429, headers: { 'retry-after': '240' } }), 'Too many sign-in attempts. Try again in 4 minutes.'],
+    ['429 without Retry-After', () => json(429, { error: 'TOO_MANY_REQUESTS' }), 'Too many sign-in attempts. Try again later.'],
+    ['500', () => json(500, { error: 'internal' }), 'Sign-in failed (HTTP 500). Please try again.'],
+    ['400 INVALID_BODY', () => json(400, { error: 'INVALID_BODY' }), 'Sign-in failed (HTTP 400). Please try again.'],
+    ['502 HTML page', () => new Response('<html>bad gateway</html>', { status: 502 }), 'Sign-in failed (HTTP 502). Please try again.'],
+  ])('%s → its own message, not "Invalid token"; the token isn’t marked invalid and the button keeps focus', async (_what, answer, text) => {
+    const { input, button, alert } = await submit(answer());
+    expect(alert).toHaveTextContent(text);
+    expect(alert).not.toHaveTextContent('Invalid token');
+    expect(input).not.toHaveAttribute('aria-invalid');
+    expect(input.getAttribute('aria-describedby')).toContain(alert.id);
+    await waitFor(() => expect(button).not.toHaveAttribute('aria-disabled'));
+    expect(button).toHaveFocus();
+    expect(input.value).toBe('tok');
+    expect(nav.push).not.toHaveBeenCalled();
+  });
+});
+
+// ── Session ends after an unconfirmed decision ───────────────────────────────
+
+describe('session-ended text after an earlier unconfirmed approve or reject', () => {
+  it.each([
+    ['Approve', 'a dropped connection', () => json(502, { error: 'GATEWAY_CONNECTION_LOST' }), 'approve'],
+    ['Approve', 'a timeout', () => json(502, { error: 'GATEWAY_TIMEOUT' }), 'approve'],
+    ['Reject', 'a network error', () => Promise.reject(new TypeError('Failed to fetch')), 'reject'],
+    ['Reject', 'a gateway 500', () => json(500, { error: 'internal' }), 'reject'],
+  ] as const)('%s ended with %s → never "nothing was sent from here"', async (button, _what, answer, word) => {
+    decide = async () => answer();
+    renderPanel();
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: button }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(UNCONFIRMED_TEXT);
+
+    act(() => { markSessionEnded(); });
+
+    const reason = dialog.querySelector('[data-blocked-reason]')!;
+    expect(reason).toHaveTextContent(sessionEndedAfterUnconfirmedText(button));
+    expect(reason).toHaveTextContent(`Your earlier ${word} from this panel couldn't be confirmed`);
+    expect(reason).toHaveTextContent('Sign in again and check this run.');
+    expect(dialog).not.toHaveTextContent(/nothing was sent from here/i);
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+  });
+
+  it('unconfirmed approve, then a retry refused by the UI’s 401: that retry says nothing was approved, the reason still says the earlier one is unconfirmed', async () => {
+    let answer: () => Response = () => json(502, { error: 'GATEWAY_CONNECTION_LOST' });
+    decide = async () => answer();
+    renderPanel();
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    await within(dialog).findByText(UNCONFIRMED_TEXT, { exact: false });
+
+    answer = UI_401;
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Your session ended before this was sent. Nothing was approved.');
+    expect(dialog.querySelector('[data-blocked-reason]')).toHaveTextContent(sessionEndedAfterUnconfirmedText('Approve'));
+    expect(dialog).not.toHaveTextContent(/nothing was sent from here/i);
+  });
+
+  it('control: a definite refusal (not unconfirmed) keeps "nothing was sent from here"', async () => {
+    decide = async () => json(400, { error: 'BAD_REQUEST' });
+    renderPanel();
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    await within(dialog).findByRole('alert');
+    act(() => { markSessionEnded(); });
+    expect(dialog.querySelector('[data-blocked-reason]')).toHaveTextContent(SESSION_ENDED_TEXT);
   });
 });

@@ -3,6 +3,7 @@
 import { useState, useEffect, useLayoutEffect, useRef, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { safeNext } from '@/lib/nextPath';
+import { INVALID_TOKEN_TEXT, loginErrorText } from '@/lib/loginErrors';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 import { Wordmark } from '@/components/brand/Wordmark';
@@ -167,8 +168,9 @@ export default function LoginPage() {
           router.push(safeNext(new URLSearchParams(window.location.search).get('next')));
         }, 1000);
       } else {
-        setError('Invalid token. Please try again.');
-        setRejectedAt(Date.now());
+        setError(loginErrorText(res.status, res.headers.get('retry-after')));
+        // Only a wrong token sends focus back to the field; otherwise the button keeps it.
+        if (res.status === 401) setRejectedAt(Date.now());
       }
     } catch {
       // The button keeps focus (it stayed focusable while busy).
@@ -275,7 +277,7 @@ export default function LoginPage() {
                   onChange={e => setToken(e.target.value)}
                   required
                   aria-describedby={error ? 'token-hint token-error' : 'token-hint'}
-                  aria-invalid={error === 'Invalid token. Please try again.' || undefined}
+                  aria-invalid={error === INVALID_TOKEN_TEXT || undefined}
                   className="w-full rounded-md border border-field bg-surface-2 px-3 py-2.5 font-mono text-sm text-fg focus:outline-none focus-visible:border-focus focus-visible:ring-2 focus-visible:ring-focus motion-safe:transition-shadow motion-safe:duration-150"
                 />
                 <p id="token-hint" className="mt-1.5 text-xs text-fg-muted">

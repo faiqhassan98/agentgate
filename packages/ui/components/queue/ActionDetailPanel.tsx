@@ -223,6 +223,14 @@ export const UNCONFIRMED_TEXT = "Couldn't confirm the request. Check the queue b
  */
 export const SESSION_ENDED_TEXT = 'Your session ended, so nothing was sent from here. Sign in again to check this run.';
 
+/**
+ * Session ended after an earlier approve or reject from this panel couldn't be
+ * confirmed: that one may have gone through, so "nothing was sent" would be wrong.
+ */
+export function sessionEndedAfterUnconfirmedText(verb: 'Approve' | 'Reject'): string {
+  return `Your session ended. Your earlier ${verb === 'Approve' ? 'approve' : 'reject'} from this panel couldn't be confirmed, so it may have gone through. Sign in again and check this run.`;
+}
+
 /** For the request that itself got the UI's 401: the UI refused it before sending it to the gateway. */
 export function sessionEndedRequestText(verb: 'Approve' | 'Reject'): string {
   return `Your session ended before this was sent. Nothing was ${verb === 'Approve' ? 'approved' : 'rejected'}.`;
@@ -248,6 +256,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   /** Our own request was refused in a way that ends acting on this run here. */
   const [stopped, setStopped] = useState(false);
   const [rejectionNote, setRejectionNote] = useState('');
+  /** The last approve/reject from this panel whose outcome couldn't be confirmed (it may have been applied). */
+  const [unconfirmedVerb, setUnconfirmedVerb] = useState<'Approve' | 'Reject' | null>(null);
   /**
    * Synchronous guard: one approve or reject at a time. State alone can't stop
    * a double click or a repeated Enter that lands before the next render.
@@ -357,7 +367,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       return;
     }
     // Timed out, connection dropped after sending, unreadable answer, gateway 5xx: it may have been applied.
-    if (decisionUnconfirmed(status, code)) { handleUnconfirmed(code); return; }
+    if (decisionUnconfirmed(status, code)) { handleUnconfirmed(verb, code); return; }
     setActionError({ text: actionErrorText(verb, code, status), code });
     if (meansNoLongerPending(code)) { setGoneByServer(true); onQueueChanged?.(); }
     else if (code !== null && STOPPING_CODES.has(code)) setStopped(true);
@@ -368,8 +378,9 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
    * error, a proxy page instead of JSON): it may or may not have been applied.
    * Say so, and refresh the queue so the row shows what really happened.
    */
-  function handleUnconfirmed(code: string | null = null) {
+  function handleUnconfirmed(verb: 'Approve' | 'Reject', code: string | null = null) {
     setActionError({ text: UNCONFIRMED_TEXT, code });
+    setUnconfirmedVerb(verb);
     onQueueChanged?.();
   }
 
@@ -395,7 +406,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
         handleFailure('Approve', await readErrorCode(res), res.status);
       }
     } catch {
-      handleUnconfirmed();
+      handleUnconfirmed('Approve');
     } finally {
       decisionRef.current = false;
       setPendingAction(null);
@@ -421,7 +432,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
         handleFailure('Reject', await readErrorCode(res), res.status);
       }
     } catch {
-      handleUnconfirmed();
+      handleUnconfirmed('Reject');
     } finally {
       decisionRef.current = false;
       setPendingAction(null);
@@ -457,7 +468,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   // Why the buttons can't be used right now, in words.
   const blockedReason =
     decidedElsewhere ? "This run is no longer pending, so it can't be approved or rejected here."
-    : sessionEnded ? SESSION_ENDED_TEXT
+    : sessionEnded ? (unconfirmedVerb ? sessionEndedAfterUnconfirmedText(unconfirmedVerb) : SESSION_ENDED_TEXT)
     : timeUp ? `Time ran out at ${formatDateTime(run.ttl_expires_at!)}. This run can't be approved or rejected now.`
     : stopped ? 'This run can no longer be approved or rejected here.'
     : null;

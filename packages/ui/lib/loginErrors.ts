@@ -1,0 +1,26 @@
+export const INVALID_TOKEN_TEXT = 'Invalid token. Please try again.';
+export const FORBIDDEN_TEXT =
+  "Sign-in was refused: this page's address doesn't match NEXT_PUBLIC_APP_URL in the UI's settings. Open the UI at that address, or update the setting.";
+
+/** "in 5 minutes" / "in 30 seconds" from a Retry-After header (seconds); null if absent or not a number. */
+function retryIn(retryAfter: string | null): string | null {
+  if (retryAfter === null || !/^\d{1,7}$/.test(retryAfter.trim())) return null;
+  const s = Number(retryAfter.trim());
+  if (s < 60) return `in ${s} second${s === 1 ? '' : 's'}`;
+  const m = Math.ceil(s / 60);
+  return `in ${m} minute${m === 1 ? '' : 's'}`;
+}
+
+/**
+ * What a failed sign-in says. Only a 401 means the token was wrong; the
+ * others (origin refused, rate limited, server errors) are not the token's fault.
+ */
+export function loginErrorText(status: number, retryAfter: string | null): string {
+  if (status === 401) return INVALID_TOKEN_TEXT;
+  if (status === 403) return FORBIDDEN_TEXT;
+  if (status === 429) {
+    const when = retryIn(retryAfter);
+    return `Too many sign-in attempts. Try again ${when ?? 'later'}.`;
+  }
+  return `Sign-in failed (HTTP ${status}). Please try again.`;
+}
