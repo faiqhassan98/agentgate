@@ -3,7 +3,9 @@
 import { useLayoutEffect, useRef } from 'react';
 import { cn } from '@/lib/cn';
 import { focusEl, focusIsLost } from '@/lib/focus';
-import { isGatewayUnreachable } from '@/lib/gatewayErrors';
+import { FetchError } from '@/lib/fetchJson';
+import { GATEWAY_AUTH_TEXT, isGatewayUnreachable } from '@/lib/gatewayErrors';
+import { requestSignIn } from '@/lib/sessionEnd';
 import { Button } from './Button';
 import { SafeText } from './SafeText';
 
@@ -39,8 +41,18 @@ function UnplugIcon({ large }: { large: boolean }) {
   );
 }
 
+function LockIcon({ large }: { large: boolean }) {
+  const size = large ? 28 : 16;
+  return (
+    <svg data-icon="session-ended" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="shrink-0 mt-0.5 text-warning">
+      <rect x="4.5" y="10.5" width="15" height="10" rx="2" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
+    </svg>
+  );
+}
+
 /**
- * Error with Retry. When the UI's proxy couldn't reach the gateway at all
+ * Error with Retry. When the browser's sign-in has ended (the UI's own 401
+ * UNAUTHENTICATED) it says so and offers Sign in instead: retrying can't help. When the UI's proxy couldn't reach the gateway at all
  * (GATEWAY_UNREACHABLE / GATEWAY_TIMEOUT) it shows a distinct state, so an
  * outage reads differently from a request the gateway refused.
  */
@@ -63,25 +75,37 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget 
     };
   }, []);
 
-  const detail = error instanceof Error ? error.message : null;
+  const sessionEnded = error instanceof FetchError && error.sessionEnded;
+  const authFailed = error instanceof FetchError && error.code === 'GATEWAY_AUTH_FAILED';
+  const detail = !sessionEnded && error instanceof Error ? error.message : null;
   const unreachable = isGatewayUnreachable(error);
+  const kind = sessionEnded ? 'session' : unreachable ? 'unreachable' : 'error';
+  const warningTone = sessionEnded || unreachable;
 
   return (
     <div
       ref={boxRef}
       role="alert"
-      data-error-kind={unreachable ? 'unreachable' : 'error'}
+      data-error-kind={kind}
       className={cn(
         compact
           ? cn('mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-lg border px-4 py-3 text-sm',
-            unreachable ? 'border-warning/40 bg-warning/10' : 'border-danger/30 bg-danger/10')
+            warningTone ? 'border-warning/40 bg-warning/10' : 'border-danger/30 bg-danger/10')
           : 'flex flex-col items-center justify-center py-16 px-4 text-center',
       )}
     >
       <div className={cn('flex min-w-0 gap-2.5', !compact && 'flex-col items-center')}>
-        {unreachable ? <UnplugIcon large={!compact} /> : <AlertIcon />}
+        {sessionEnded ? <LockIcon large={!compact} /> : unreachable ? <UnplugIcon large={!compact} /> : <AlertIcon />}
         <div className="min-w-0">
-          {unreachable ? (
+          {sessionEnded ? (
+            <>
+              <p className="font-medium text-fg">Your session has ended</p>
+              <p className="mt-1 text-fg-muted">{title}</p>
+              <p className={cn('mt-1 text-xs text-fg-muted', !compact && 'mx-auto max-w-sm')}>
+                Sign in again to load it. Nothing is sent to the gateway until you do.
+              </p>
+            </>
+          ) : unreachable ? (
             <>
               <p className="font-medium text-fg">Can&apos;t reach the Pactra gateway</p>
               <p className="mt-1 text-fg-muted">{title}</p>
@@ -90,13 +114,16 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget 
               </p>
             </>
           ) : (
-            <p className="font-medium text-danger">{title}</p>
+            <>
+              <p className="font-medium text-danger">{title}</p>
+              {authFailed && <p className="mt-1 text-fg-muted">{GATEWAY_AUTH_TEXT}</p>}
+            </>
           )}
           {detail && <p className="mt-1 break-words font-mono text-xs text-fg-muted"><SafeText text={detail} /></p>}
         </div>
       </div>
-      <Button size="sm" onClick={onRetry} className={cn('shrink-0', !compact && 'mt-4')}>
-        Retry
+      <Button size="sm" onClick={sessionEnded ? requestSignIn : onRetry} className={cn('shrink-0', !compact && 'mt-4')}>
+        {sessionEnded ? 'Sign in' : 'Retry'}
       </Button>
     </div>
   );

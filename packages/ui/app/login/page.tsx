@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useLayoutEffect, useRef, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import { safeNext } from '@/lib/nextPath';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 import { Wordmark } from '@/components/brand/Wordmark';
@@ -162,7 +163,8 @@ export default function LoginPage() {
         signedIn = true;
         show();
         setTimeout(() => {
-          router.push('/');
+          // Back to the page the user came from, only if it is on the allowlist (exact match).
+          router.push(safeNext(new URLSearchParams(window.location.search).get('next')));
         }, 1000);
       } else {
         setError('Invalid token. Please try again.');

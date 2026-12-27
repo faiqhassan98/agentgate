@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { gatewayFetch } from '@/lib/gateway';
 import { requireSession } from '@/lib/requireSession';
 import { checkOrigin } from '@/lib/checkOrigin';
-import { jsonNoStore, NO_STORE, passThroughJson } from '@/lib/proxy';
+import { bodyReadErrorCode, jsonNoStore, NO_STORE, passThroughJson } from '@/lib/proxy';
 import { UUID_RE } from '@/lib/runLookup';
 
 /**
@@ -24,7 +24,12 @@ export async function POST(
   const res = await gatewayFetch(`/actions/${encodeURIComponent(id)}/evidence`, { method: 'GET' });
   if (res.status !== 200) return passThroughJson(res);
 
-  const bytes = await res.arrayBuffer();
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await res.arrayBuffer();
+  } catch (err) {
+    return jsonNoStore(502, { error: bodyReadErrorCode(err) });
+  }
   try {
     JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch {

@@ -88,6 +88,8 @@ npm run dev       # listens on http://localhost:3001
 
 Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOKEN`.
 
+> **Session lifetime:** a sign-in lasts 8 hours, enforced on the sealed cookie value itself, not only the cookie's expiry. **Upgrading an existing install:** rotate `SESSION_PASSWORD` once (`openssl rand -base64 32`) and restart the UI. Cookies sealed before the 8-hour limit carry a 14-day expiry, and only a new password makes the server reject them; everyone has to sign in again. After a session ends the UI stops polling, says so, and returns you to the page you were on after sign-in.
+
 > **Login rate limit:** 10 wrong tokens within 5 minutes lock sign-in for 5 minutes. By default (`UI_TRUST_PROXY_HOPS=0`) the UI ignores `X-Forwarded-For`, which any client can set, so all attempts share one bucket. The trade-off: someone guessing tokens also locks the real approver out for those 5 minutes. If the UI runs behind reverse proxies you trust, set `UI_TRUST_PROXY_HOPS` to how many of them append to `X-Forwarded-For`; the address that many places from the right is used, giving each client its own bucket. Set it only when every request passes through those proxies, or clients can choose their own bucket.
 
 > **Warning:** `npm run test:integration` drops and recreates the `public` schema. Do not point your local dev `DATABASE_URL` at the same database used for integration tests (`agentgate_test`). Keep them separate.

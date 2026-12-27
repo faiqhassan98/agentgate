@@ -19,7 +19,9 @@ import { TTLRing } from './TTLRing';
 import { ttlWindowMs, type QueueRun } from './RunRow';
 import { FetchError, fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
-import { actionErrorText, meansNoLongerPending } from '@/lib/gatewayErrors';
+import { actionErrorText, decisionUnconfirmed, meansNoLongerPending } from '@/lib/gatewayErrors';
+import { isSessionEndAnswer, markSessionEnded, requestSignIn, setUnsentNote } from '@/lib/sessionEnd';
+import { useSessionEnd } from '@/lib/useSessionEnd';
 import { escalationText, readEscalation, readOutcome, type RunOutcome } from '@/lib/escalation';
 import { fetchRunAudit } from '@/lib/runAudit';
 import { useTTL } from '@/lib/useTTL';
@@ -214,10 +216,23 @@ const SuccessState = forwardRef<HTMLDivElement, { kind: 'approved' | 'rejected' 
 
 export const UNCONFIRMED_TEXT = "Couldn't confirm the request. Check the queue before trying again.";
 
+/**
+ * The browser's sign-in ended while the panel was open. Only says what this
+ * panel did (nothing was sent from here); the run may have been decided
+ * elsewhere meanwhile, and the queue can't be checked until sign-in.
+ */
+export const SESSION_ENDED_TEXT = 'Your session ended, so nothing was sent from here. Sign in again to check this run.';
+
+/** For the request that itself got the UI's 401: the UI refused it before sending it to the gateway. */
+export function sessionEndedRequestText(verb: 'Approve' | 'Reject'): string {
+  return `Your session ended before this was sent. Nothing was ${verb === 'Approve' ? 'approved' : 'rejected'}.`;
+}
+
 const STOPPING_CODES = new Set(['APPROVAL_EXPIRED', 'PAYLOAD_HASH_MISMATCH', 'CATALOG_CHANGED', 'PAYLOAD_INTEGRITY_FAILED', 'OUTCOME_UNKNOWN']);
 
 export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus, onQueueChanged }: Props) {
   const toast = useToast();
+  const { ended: sessionEnded } = useSessionEnd();
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -335,6 +350,14 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   }
 
   function handleFailure(verb: 'Approve' | 'Reject', code: string | null, status: number) {
+    // The UI's own 401: its route refused the request before calling the gateway.
+    if (isSessionEndAnswer(status, code)) {
+      markSessionEnded();
+      setActionError({ text: sessionEndedRequestText(verb), code: null });
+      return;
+    }
+    // Timed out, connection dropped after sending, unreadable answer, gateway 5xx: it may have been applied.
+    if (decisionUnconfirmed(status, code)) { handleUnconfirmed(code); return; }
     setActionError({ text: actionErrorText(verb, code, status), code });
     if (meansNoLongerPending(code)) { setGoneByServer(true); onQueueChanged?.(); }
     else if (code !== null && STOPPING_CODES.has(code)) setStopped(true);
@@ -345,8 +368,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
    * error, a proxy page instead of JSON): it may or may not have been applied.
    * Say so, and refresh the queue so the row shows what really happened.
    */
-  function handleUnconfirmed() {
-    setActionError({ text: UNCONFIRMED_TEXT, code: null });
+  function handleUnconfirmed(code: string | null = null) {
+    setActionError({ text: UNCONFIRMED_TEXT, code });
     onQueueChanged?.();
   }
 
@@ -434,11 +457,20 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   // Why the buttons can't be used right now, in words.
   const blockedReason =
     decidedElsewhere ? "This run is no longer pending, so it can't be approved or rejected here."
+    : sessionEnded ? SESSION_ENDED_TEXT
     : timeUp ? `Time ran out at ${formatDateTime(run.ttl_expires_at!)}. This run can't be approved or rejected now.`
     : stopped ? 'This run can no longer be approved or rejected here.'
     : null;
   // Unavailable: native disabled. In flight: `busy` (aria-disabled, keeps focus, ignores presses).
   const actionsOff = done !== null || blockedReason !== null || detail === null;
+
+  // A typed note that can't be sent now: "Sign in" asks before leaving it behind.
+  const noteKey = `rejection-note:${run.correlation_id}`;
+  const noteUnsent = sessionEnded && done === null && rejectionNote.trim() !== '';
+  useEffect(() => {
+    setUnsentNote(noteKey, noteUnsent);
+    return () => setUnsentNote(noteKey, false);
+  }, [noteKey, noteUnsent]);
 
   // The buttons can also become unavailable with no request of ours (decided
   // elsewhere, time ran out). If one had focus, keep focus in the panel, on
@@ -453,12 +485,17 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   const footer = done === null && (loading || detail !== null || decidedElsewhere) ? (
     <div className="space-y-3">
       {blockedReason ? (
-        <p data-blocked-reason tabIndex={-1} className="flex items-start gap-2 text-sm text-fg focus:outline-none">
-          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true" className="mt-0.5 shrink-0 text-warning">
-            <circle cx="10" cy="10" r="7.5" /><path d="M10 6v4.5l2.5 1.5" />
-          </svg>
-          {blockedReason}
-        </p>
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+          <p data-blocked-reason tabIndex={-1} className="flex min-w-0 flex-1 items-start gap-2 text-sm text-fg focus:outline-none">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true" className="mt-0.5 shrink-0 text-warning">
+              <circle cx="10" cy="10" r="7.5" /><path d="M10 6v4.5l2.5 1.5" />
+            </svg>
+            {blockedReason}
+          </p>
+          {sessionEnded && !decidedElsewhere && (
+            <Button size="sm" onClick={requestSignIn} data-panel-sign-in>Sign in</Button>
+          )}
+        </div>
       ) : destructive ? (
         <DestructiveConfirm toolName={run.tool_name} value={confirmText} onChange={setConfirmText} disabled={inFlight} />
       ) : null}
@@ -641,13 +678,17 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
                 id="rejection-note"
                 value={rejectionNote}
                 onChange={e => setRejectionNote(e.target.value)}
+                // Session ended: still readable and copyable, but it can't be sent from here.
+                readOnly={sessionEnded}
                 maxLength={500}
                 rows={2}
                 aria-describedby="rejection-note-hint"
                 className="w-full rounded-md border border-field bg-surface px-3 py-2 text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
               />
               <p id="rejection-note-hint" className="mt-1 text-xs text-fg-muted">
-                Saved permanently in the audit log. Don&apos;t include personal data.
+                {noteUnsent
+                  ? 'Not sent: your session ended. Copy the note if you need it; it isn’t kept after you sign in.'
+                  : <>Saved permanently in the audit log. Don&apos;t include personal data.</>}
               </p>
             </Section>
 

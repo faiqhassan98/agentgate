@@ -3,7 +3,7 @@ import { gatewayFetch } from '@/lib/gateway';
 import { requireSession } from '@/lib/requireSession';
 import { jsonNoStore, readGatewayJson } from '@/lib/proxy';
 
-const UNREACHABLE = new Set(['GATEWAY_UNREACHABLE', 'GATEWAY_TIMEOUT']);
+const UNREACHABLE = new Set(['GATEWAY_UNREACHABLE', 'GATEWAY_TIMEOUT', 'GATEWAY_CONNECTION_LOST']);
 
 function errorCode(body: unknown): string | null {
   const e = (body as { error?: unknown } | null)?.error;

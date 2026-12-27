@@ -51,6 +51,8 @@ const EVIDENCE_ERROR_TEXT: Record<string, string> = {
   GATEWAY_UNREACHABLE: 'Can’t reach the gateway. Nothing was exported.',
   GATEWAY_TIMEOUT: 'The gateway didn’t answer in time. If the export finished there, it shows in the audit log.',
   GATEWAY_BAD_RESPONSE: 'The gateway’s answer wasn’t a valid evidence bundle. Nothing was saved.',
+  GATEWAY_CONNECTION_LOST: 'The connection to the gateway dropped. If the export finished there, it shows in the audit log.',
+  GATEWAY_AUTH_FAILED: 'The gateway didn’t accept the UI’s credentials. Nothing was exported. Check APPROVER_TOKEN in the UI’s settings.',
   UNAUTHENTICATED: 'Your session has ended. Sign in again to export.',
 };
 

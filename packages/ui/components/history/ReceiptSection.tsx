@@ -60,6 +60,8 @@ async function loadKeys(): Promise<ReceiptKey[]> {
 }
 
 function errorText(err: unknown): string {
+  if (err instanceof FetchError && err.sessionEnded) return 'Your session has ended. Sign in again to check the receipt.';
+  if (err instanceof FetchError && err.code === 'GATEWAY_AUTH_FAILED') return 'The gateway didn’t accept the UI’s credentials, so the receipt can’t be loaded. Check APPROVER_TOKEN in the UI’s settings.';
   if (isGatewayUnreachable(err)) return 'Can’t reach the gateway, so the receipt can’t be loaded.';
   if (err instanceof FetchError) return `Couldn’t load the receipt (${err.code ?? `HTTP ${err.status}`}).`;
   return 'Couldn’t load the receipt.';

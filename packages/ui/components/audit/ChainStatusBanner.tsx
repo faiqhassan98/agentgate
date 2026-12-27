@@ -205,7 +205,9 @@ export function ChainStatusBanner() {
       break;
     case 'unavailable':
       title = 'Chain status unavailable';
-      body = error && isGatewayUnreachable(error)
+      body = error instanceof FetchError && error.sessionEnded
+        ? <p>Your session has ended, so the chain head can&apos;t be checked. Nothing here counts as a pass. Sign in again to check it.</p>
+        : error && isGatewayUnreachable(error)
         ? <p>Can&apos;t reach the Pactra gateway, so the chain head can&apos;t be checked. Nothing here counts as a pass.</p>
         : (
           <p>

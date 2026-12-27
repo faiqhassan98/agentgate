@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { Bricolage_Grotesque, Inter, JetBrains_Mono } from 'next/font/google';
 import { ThemeProvider } from 'next-themes';
 import { AppChrome } from '@/components/layout/AppChrome';
+import { SessionEndedBanner, SessionEndedDialog, SessionSWRConfig } from '@/components/layout/SessionEnded';
 import { BrandLoaderProvider } from '@/components/brand/BrandLoaderProvider';
 import { ToastProvider } from '@/components/ui/Toast';
 import './globals.css';
@@ -32,6 +33,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className="bg-canvas text-fg font-sans antialiased">
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
           <BrandLoaderProvider>
+            <SessionSWRConfig>
             <ToastProvider>
               <a
                 href="#main"
@@ -41,9 +43,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               </a>
               <div className="min-h-screen lg:flex">
                 <AppChrome />
-                <main id="main" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">{children}</main>
+                <main id="main" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
+                  <SessionEndedBanner />
+                  {children}
+                </main>
               </div>
+              <SessionEndedDialog />
             </ToastProvider>
+            </SessionSWRConfig>
           </BrandLoaderProvider>
         </ThemeProvider>
       </body>

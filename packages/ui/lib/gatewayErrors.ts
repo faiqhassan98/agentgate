@@ -1,7 +1,7 @@
 import { FetchError } from './fetchJson';
 
 /** Codes the UI's gateway proxy (lib/gateway.ts) returns when the gateway didn't answer. */
-const UNREACHABLE_CODES = new Set(['GATEWAY_UNREACHABLE', 'GATEWAY_TIMEOUT']);
+const UNREACHABLE_CODES = new Set(['GATEWAY_UNREACHABLE', 'GATEWAY_TIMEOUT', 'GATEWAY_CONNECTION_LOST']);
 
 export function isGatewayUnreachable(error: unknown): boolean {
   return error instanceof FetchError && error.code !== null && UNREACHABLE_CODES.has(error.code);
@@ -14,6 +14,9 @@ export function meansNoLongerPending(code: string | null): boolean {
   return code !== null && NO_LONGER_PENDING.has(code);
 }
 
+/** The gateway refused the UI's own credentials (its 401, passed on by the proxy as 502 GATEWAY_AUTH_FAILED). */
+export const GATEWAY_AUTH_TEXT = "The gateway didn't accept the UI's credentials, so nothing was decided. Check APPROVER_TOKEN in the UI's settings.";
+
 const ACTION_ERROR_TEXT: Record<string, string> = {
   APPROVAL_EXPIRED: 'Time ran out before the gateway received this. Nothing was approved.',
   PAYLOAD_HASH_MISMATCH: "The payload didn't match the one you reviewed, so the gateway rejected the run.",
@@ -25,9 +28,23 @@ const ACTION_ERROR_TEXT: Record<string, string> = {
   NOT_FOUND: 'This run is no longer pending.',
   STATE_CONFLICT: 'This run is no longer pending.',
   INVALID_TRANSITION: 'This run is no longer pending.',
+  // Only when no connection was made (lib/gateway.ts): then nothing was sent.
   GATEWAY_UNREACHABLE: "Can't reach the gateway. Nothing was sent; try again when it's back.",
-  GATEWAY_TIMEOUT: "The gateway didn't answer in time. Check the queue before trying again.",
+  GATEWAY_AUTH_FAILED: GATEWAY_AUTH_TEXT,
 };
+
+/**
+ * 5xx answers that prove the decision wasn't applied: the UI never connected
+ * to the gateway, or the gateway refused the UI's own token before reading
+ * the request. Every other 5xx (a timeout, a dropped connection, an answer
+ * that isn't JSON, the gateway's own 500/503) may come after the gateway
+ * applied it, so the outcome is unknown.
+ */
+const NOT_APPLIED_5XX = new Set(['GATEWAY_UNREACHABLE', 'GATEWAY_AUTH_FAILED']);
+
+export function decisionUnconfirmed(status: number, code: string | null): boolean {
+  return status >= 500 && !(code !== null && NOT_APPLIED_5XX.has(code));
+}
 
 /** A plain sentence for a failed approve or reject. */
 export function actionErrorText(verb: 'Approve' | 'Reject', code: string | null, status: number): string {

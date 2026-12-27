@@ -1,0 +1,436 @@
+import { act, render, screen, waitFor, within, fireEvent } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { vi, beforeEach, afterEach } from 'vitest';
+import useSWR, { SWRConfig } from 'swr';
+import type { ReactNode } from 'react';
+import { ThemeProvider } from 'next-themes';
+
+const nav = vi.hoisted(() => ({ path: '/', push: vi.fn() }));
+vi.mock('next/navigation', () => ({ usePathname: () => nav.path, useRouter: () => ({ push: nav.push, replace: vi.fn() }) }));
+const hardNavigate = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/hardNavigate', () => ({ hardNavigate: (url: string) => hardNavigate(url) }));
+
+import { ActionDetailPanel, SESSION_ENDED_TEXT, UNCONFIRMED_TEXT } from '@/components/queue/ActionDetailPanel';
+import { SessionEndedBanner, SessionEndedDialog, SessionSWRConfig } from '@/components/layout/SessionEnded';
+import { RunsTable } from '@/components/queue/RunsTable';
+import { ToastProvider } from '@/components/ui/Toast';
+import { BrandLoaderProvider } from '@/components/brand/BrandLoaderProvider';
+import LoginPage from '@/app/login/page';
+import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
+import { assertOk, fetchJson } from '@/lib/fetchJson';
+import { GATEWAY_AUTH_TEXT } from '@/lib/gatewayErrors';
+import { provesNoConnection } from '@/lib/gateway';
+import { safeNext, signInUrl } from '@/lib/nextPath';
+import { isSessionEndAnswer, isSessionEnded, markSessionEnded } from '@/lib/sessionEnd';
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', date: new Date().toUTCString() } });
+}
+const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
+const UI_401 = () => json(401, { error: 'UNAUTHENTICATED' });
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+const run = {
+  id: '00000000-0000-4000-8000-000000000001',
+  correlation_id: 'c-1',
+  tool_name: 'create_pull_request',
+  actor_id: 'agent-01',
+  current_state: 'pending_approval',
+  risk_tier: 2 as const,
+  ttl_expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+  created_at: new Date(Date.now() - 60_000).toISOString(),
+  target: 'acme/widgets',
+};
+
+let decide: () => Promise<Response>;
+let detailRes: () => Response;
+let other: (url: URL) => Response | undefined;
+const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  const url = new URL(String(input), 'http://localhost');
+  const o = other(url);
+  if (o) return o;
+  if (url.pathname === '/api/catalog') return json(200, { catalog_version: 'v1', tools: [] });
+  if (url.pathname === '/api/audit') return json(200, { events: [], next_cursor: null });
+  if (url.pathname === '/api/approval/c-1/detail') return detailRes();
+  if (url.pathname === '/api/approval/c-1/approve' || url.pathname === '/api/approval/c-1/reject') return decide();
+  throw new Error(`unexpected ${url.toString()}`);
+});
+const decisionCalls = () => fetchMock.mock.calls.filter(([u]) => /\/(approve|reject)$/.test(String(u)));
+
+beforeEach(() => {
+  nav.path = '/';
+  nav.push.mockClear();
+  hardNavigate.mockClear();
+  window.history.replaceState(null, '', '/');
+  fetchMock.mockClear();
+  other = () => undefined;
+  detailRes = () => json(200, {
+    payload: { title: 'x' }, binding_hash: 'a'.repeat(64), catalog_version: 'v1',
+    tool_name: run.tool_name, action_class: 'write', actor_id: run.actor_id, ttl_expires_at: null,
+  });
+  vi.stubGlobal('fetch', fetchMock);
+});
+afterEach(() => { vi.unstubAllGlobals(); });
+
+// ── next= allowlist ──────────────────────────────────────────────────────────
+
+describe('next= must match the allowlist exactly', () => {
+  it.each(['/', '/history', '/audit', '/system'])('%s is allowed', (p) => {
+    expect(safeNext(p)).toBe(p);
+  });
+
+  it.each([
+    '//evil.example', '/\\evil', '/\\evil.example', '\\\\evil.example', 'https://evil.example', 'http:/evil.example',
+    '/history?x=1', '/history#x', '/history/', '/history/../audit', '/History', ' /history', '/history ',
+    '%2Fhistory', '/%2Fhistory', '%2F%2Fevil.example', '/login', '/api/runs', '', null, undefined,
+  ])('%j falls back to the queue', (raw) => {
+    expect(safeNext(raw)).toBe('/');
+  });
+
+  // What the login page does: URLSearchParams decodes once, then the exact match.
+  it.each([
+    ['?next=%2Fhistory', '/history'],
+    ['?next=/audit', '/audit'],
+    ['?next=%2F%2Fevil.example', '/'],
+    ['?next=//evil.example', '/'],
+    ['?next=/%5Cevil', '/'],
+    ['?next=%2F%5Cevil.example', '/'],
+    ['?next=%252Fhistory', '/'],
+    ['?next=%2Fhistory%3Fx%3D1', '/'],
+    ['?next=/history?x=1', '/'],
+    ['?next=%2Fhistory%23frag', '/'],
+    ['?next=https%3A%2F%2Fevil.example', '/'],
+    ['?next=%2Fhistory%00', '/'],
+    ['?next=/system&next=//evil.example', '/system'],
+    ['?next=//evil.example&next=/system', '/'],
+    ['', '/'],
+  ])('login query %j → %s', (search, expected) => {
+    expect(safeNext(new URLSearchParams(search).get('next'))).toBe(expected);
+  });
+
+  it('sign-in URLs carry next only for allowed pages other than the queue', () => {
+    expect(signInUrl('/history')).toBe('/login?next=%2Fhistory');
+    expect(signInUrl('/system')).toBe('/login?next=%2Fsystem');
+    expect(signInUrl('/')).toBe('/login');
+    expect(signInUrl('//evil.example')).toBe('/login');
+    expect(signInUrl('/history/x')).toBe('/login');
+  });
+});
+
+describe('the login page returns only to an allowed page', () => {
+  function renderLogin() {
+    render(
+      <ThemeProvider attribute="class" defaultTheme="light">
+        <BrandLoaderProvider><LoginPage /></BrandLoaderProvider>
+      </ThemeProvider>,
+    );
+  }
+  it.each([
+    ['?next=%2Fhistory', '/history'],
+    ['?next=%2F%2Fevil.example', '/'],
+    ['?next=/%5Cevil', '/'],
+    ['?next=%252Fsystem', '/'],
+    ['?next=%2Faudit%3Fevent_type%3Dx', '/'],
+    ['', '/'],
+  ])('%j → router.push(%s)', async (search, expected) => {
+    window.history.replaceState(null, '', `/login${search}`);
+    other = (url) => url.pathname === '/api/auth/login' ? json(200, { ok: true }) : undefined;
+    renderLogin();
+    await userEvent.type(screen.getByLabelText('Approver token'), 'tok');
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await waitFor(() => expect(nav.push).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    expect(nav.push).toHaveBeenCalledWith(expected);
+  });
+});
+
+// ── What ends the session ────────────────────────────────────────────────────
+
+describe('only the UI’s own 401 UNAUTHENTICATED ends the session', () => {
+  it('isSessionEndAnswer', () => {
+    expect(isSessionEndAnswer(401, 'UNAUTHENTICATED')).toBe(true);
+    expect(isSessionEndAnswer(401, 'Unauthorized')).toBe(false);     // the gateway's own 401
+    expect(isSessionEndAnswer(502, 'GATEWAY_AUTH_FAILED')).toBe(false);
+    expect(isSessionEndAnswer(401, 'INVALID_TOKEN')).toBe(false);    // a wrong token at sign-in
+    expect(isSessionEndAnswer(401, null)).toBe(false);
+    expect(isSessionEndAnswer(403, 'UNAUTHENTICATED')).toBe(false);
+  });
+
+  it.each([
+    [json(401, { error: 'Unauthorized' }), 'a gateway 401 that reached the browser'],
+    [json(502, { error: 'GATEWAY_AUTH_FAILED' }), 'the proxy’s GATEWAY_AUTH_FAILED'],
+    [new Response('<html>401</html>', { status: 401 }), 'a 401 with no code'],
+  ])('%s (%s) does not', async (res) => {
+    await expect(assertOk(res)).rejects.toThrow();
+    await tick();
+    expect(isSessionEnded()).toBe(false);
+  });
+
+  it('the UI’s 401 UNAUTHENTICATED does', async () => {
+    await expect(assertOk(UI_401())).rejects.toMatchObject({ sessionEnded: true });
+    await tick();
+    expect(isSessionEnded()).toBe(true);
+  });
+});
+
+describe('provesNoConnection: only causes showing no connection was made', () => {
+  const te = (cause: unknown) => new TypeError('fetch failed', { cause });
+  const coded = (code: string) => Object.assign(new Error(code), { code });
+  it.each(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT'])('%s → yes', (code) => {
+    expect(provesNoConnection(te(coded(code)))).toBe(true);
+  });
+  it.each(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'])('%s → no', (code) => {
+    expect(provesNoConnection(te(coded(code)))).toBe(false);
+  });
+  it('no cause, or a cause with no code → no', () => {
+    expect(provesNoConnection(new TypeError('fetch failed'))).toBe(false);
+    expect(provesNoConnection(te(new Error('other side closed')))).toBe(false);
+  });
+  it('every address refused (AggregateError) → yes; one of them got further → no', () => {
+    expect(provesNoConnection(te(new AggregateError([coded('ECONNREFUSED'), coded('ECONNREFUSED')])))).toBe(true);
+    expect(provesNoConnection(te(new AggregateError([coded('ECONNREFUSED'), coded('ECONNRESET')])))).toBe(false);
+    expect(provesNoConnection(te(new AggregateError([])))).toBe(false);
+  });
+});
+
+// ── The open decision panel ──────────────────────────────────────────────────
+
+function renderPanel(extra: ReactNode = null) {
+  const onQueueChanged = vi.fn();
+  const onClose = vi.fn();
+  render(
+    <SessionSWRConfig>
+      <SWRConfig value={SWR_TEST_CONFIG}>
+        <ToastProvider>
+          <h1 id={PAGE_HEADING_ID} tabIndex={-1}>Queue</h1>
+          <ActionDetailPanel run={run} isOpen onClose={onClose} onQueueChanged={onQueueChanged} />
+          {extra}
+        </ToastProvider>
+      </SWRConfig>
+    </SessionSWRConfig>,
+  );
+  return { onQueueChanged, onClose };
+}
+async function panelReady() {
+  const dialog = await screen.findByRole('dialog');
+  await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled());
+  return dialog;
+}
+
+describe.each([
+  ['Approve', 'approved'],
+  ['Reject', 'rejected'],
+] as const)('%s answered by the UI’s own 401', (button, word) => {
+  it(`says nothing was ${word}, never looks like success, and stops acting`, async () => {
+    decide = async () => UI_401();
+    const { onQueueChanged } = renderPanel();
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: button }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(`Your session ended before this was sent. Nothing was ${word}.`);
+    expect(dialog.querySelector('[data-success]')).toBeNull();
+    expect(screen.queryByText(/^(Approved|Rejected)\b/)).toBeNull(); // no success toast
+    expect(onQueueChanged).not.toHaveBeenCalled();
+    expect(isSessionEnded()).toBe(true);
+    // Unavailable now: native disabled. The reason says only what this panel did.
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Reject' })).toBeDisabled();
+    expect(dialog.querySelector('[data-blocked-reason]')).toHaveTextContent(SESSION_ENDED_TEXT);
+    expect(within(dialog).getByRole('button', { name: 'Sign in' })).toBeEnabled();
+    expect(decisionCalls()).toHaveLength(1);
+  });
+});
+
+describe('the session ends while the panel is open (another request got the 401)', () => {
+  it('panel stays open and read-only; the typed note is kept; nothing claims the run is undecided or that anything was approved/rejected', async () => {
+    const { onClose } = renderPanel();
+    const dialog = await panelReady();
+    const note = within(dialog).getByLabelText('Rejection note (optional)') as HTMLTextAreaElement;
+    await userEvent.type(note, 'Wrong repo');
+
+    act(() => { markSessionEnded(); });
+
+    expect(dialog.querySelector('[data-blocked-reason]')).toHaveTextContent(SESSION_ENDED_TEXT);
+    expect(dialog).not.toHaveTextContent(/Nothing was (approved|rejected)/);
+    expect(dialog).not.toHaveTextContent(/still pending|undecided/i);
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Reject' })).toBeDisabled();
+    expect(note.value).toBe('Wrong repo');
+    expect(note).toHaveAttribute('readonly');
+    expect(note).not.toBeDisabled();
+    expect(dialog).toHaveTextContent('Not sent: your session ended.');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(decisionCalls()).toHaveLength(0);
+  });
+
+  it('a detail load refused by the UI shows "Your session has ended" with Sign in, not the raw code', async () => {
+    detailRes = UI_401;
+    renderPanel();
+    const dialog = await screen.findByRole('dialog');
+    const box = await waitFor(() => { const b = dialog.querySelector('[data-error-kind="session"]'); expect(b).not.toBeNull(); return b as HTMLElement; });
+    expect(box).toHaveTextContent('Your session has ended');
+    expect(within(box).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(dialog).not.toHaveTextContent('UNAUTHENTICATED');
+  });
+});
+
+describe('the gateway refusing the UI’s token is not the end of the session', () => {
+  it('approve answered 502 GATEWAY_AUTH_FAILED → its own readable error; session still on; buttons usable', async () => {
+    decide = async () => json(502, { error: 'GATEWAY_AUTH_FAILED' });
+    const { onQueueChanged } = renderPanel(<SessionEndedDialog />);
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(GATEWAY_AUTH_TEXT);
+    await tick();
+    expect(isSessionEnded()).toBe(false);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(onQueueChanged).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled();
+  });
+
+  it('a raw gateway 401 {error:"Unauthorized"} doesn’t end the session either', async () => {
+    decide = async () => json(401, { error: 'Unauthorized' });
+    renderPanel(<SessionEndedDialog />);
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    await within(dialog).findByRole('alert');
+    await tick();
+    expect(isSessionEnded()).toBe(false);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('a table load answered GATEWAY_AUTH_FAILED explains it and offers Retry', async () => {
+    other = (url) => url.pathname === '/api/runs' ? json(502, { error: 'GATEWAY_AUTH_FAILED' }) : undefined;
+    render(<SWRConfig value={SWR_TEST_CONFIG}><RunsTable /></SWRConfig>);
+    expect(await screen.findByText(GATEWAY_AUTH_TEXT)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(isSessionEnded()).toBe(false);
+  });
+});
+
+describe('approve/reject: "nothing was sent" only when that is proven', () => {
+  it.each([
+    [502, { error: 'GATEWAY_CONNECTION_LOST' }],
+    [502, { error: 'GATEWAY_TIMEOUT' }],
+    [502, { error: 'GATEWAY_BAD_RESPONSE' }],
+    [500, { error: 'internal' }],
+    [503, { error: 'UNAVAILABLE' }],
+    [500, null],
+  ])('%i %j → "Couldn’t confirm", queue refreshed, no success', async (status, body) => {
+    decide = async () => body === null ? new Response('<html>500</html>', { status }) : json(status, body);
+    const { onQueueChanged } = renderPanel();
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(UNCONFIRMED_TEXT);
+    expect(alert).not.toHaveTextContent('Nothing was sent');
+    expect(onQueueChanged).toHaveBeenCalledTimes(1);
+    expect(dialog.querySelector('[data-success]')).toBeNull();
+  });
+
+  it.each(['Approve', 'Reject'])('%s: 502 GATEWAY_UNREACHABLE (no connection made) → "Nothing was sent"', async (button) => {
+    decide = async () => json(502, { error: 'GATEWAY_UNREACHABLE' });
+    const { onQueueChanged } = renderPanel();
+    const dialog = await panelReady();
+    await userEvent.click(within(dialog).getByRole('button', { name: button }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent("Can't reach the gateway. Nothing was sent");
+    expect(onQueueChanged).not.toHaveBeenCalled();
+  });
+});
+
+// ── Dialog, banner, sign-in, polling ─────────────────────────────────────────
+
+describe('the session-ended dialog and the rejection note', () => {
+  it('Sign in with an unsent note asks first; "Sign in anyway" leaves; Escape keeps the panel open', async () => {
+    const { onClose } = renderPanel(<SessionEndedDialog />);
+    const panel = await panelReady();
+    await userEvent.type(within(panel).getByLabelText('Rejection note (optional)'), 'Keep me');
+
+    act(() => { markSessionEnded(); });
+    const alert = await screen.findByRole('alertdialog');
+    expect(alert).toHaveAccessibleName('Your session has ended');
+    await waitFor(() => expect(alert.contains(document.activeElement)).toBe(true));
+
+    // Escape closes only the session dialog.
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await userEvent.click(within(panel).getByRole('button', { name: 'Sign in' }));
+    const confirm = await screen.findByRole('alertdialog');
+    expect(confirm).toHaveAccessibleName('Leave without sending your rejection note?');
+    expect(confirm).toHaveAccessibleDescription(/hasn’t been sent, and it isn’t kept/);
+    expect(hardNavigate).not.toHaveBeenCalled();
+    await waitFor(() => expect(confirm.contains(document.activeElement)).toBe(true));
+
+    await userEvent.click(within(confirm).getByRole('button', { name: 'Stay on this page' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(hardNavigate).not.toHaveBeenCalled();
+    expect((within(panel).getByLabelText('Rejection note (optional)') as HTMLTextAreaElement).value).toBe('Keep me');
+
+    await userEvent.click(within(panel).getByRole('button', { name: 'Sign in' }));
+    await userEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Sign in anyway' }));
+    expect(hardNavigate).toHaveBeenCalledWith('/login');
+  });
+
+  it('with no note, Sign in leaves straight away, back to this page', async () => {
+    nav.path = '/history';
+    window.history.replaceState(null, '', '/history');
+    render(<><SessionEndedBanner /><SessionEndedDialog /></>);
+    act(() => { markSessionEnded(); });
+    await userEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Sign in' }));
+    expect(hardNavigate).toHaveBeenCalledWith('/login?next=%2Fhistory');
+  });
+
+  it('nothing shows on the login page itself', () => {
+    nav.path = '/login';
+    render(<><SessionEndedBanner /><SessionEndedDialog /></>);
+    act(() => { markSessionEnded(); });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(document.querySelector('[data-session-banner]')).toBeNull();
+  });
+});
+
+function Poller() {
+  const { data, error } = useSWR<{ n: number }>('/api/poll', (u: string) => fetchJson(u), { refreshInterval: 30 });
+  return <p data-poll>{error ? 'error' : data ? `n=${data.n}` : 'loading'}</p>;
+}
+
+describe('polling', () => {
+  it('stops after the UI’s 401: no more requests; the banner stays after "Stay on this page"', async () => {
+    let n = 0;
+    let ended = false;
+    other = (url) => url.pathname === '/api/poll' ? (ended ? UI_401() : json(200, { n: ++n })) : undefined;
+    const polls = () => fetchMock.mock.calls.filter(([u]) => String(u) === '/api/poll').length;
+    render(
+      <SessionSWRConfig>
+        <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+          <SessionEndedBanner /><Poller /><SessionEndedDialog />
+        </SWRConfig>
+      </SessionSWRConfig>,
+    );
+    await waitFor(() => expect(polls()).toBeGreaterThanOrEqual(3));
+    ended = true;
+    await screen.findByRole('alertdialog');
+    const after = polls();
+    await new Promise(r => setTimeout(r, 300));
+    expect(polls()).toBe(after);
+    // The error that ended it was recorded, not dropped.
+    expect(document.querySelector('[data-poll]')).toHaveTextContent('error');
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    const banner = document.querySelector('[data-session-banner]')!;
+    expect(banner).toHaveTextContent('Your session has ended');
+    expect(within(banner as HTMLElement).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+  });
+
+  it('a table refused by the UI shows "Your session has ended" and Sign in, never the raw code', async () => {
+    other = (url) => url.pathname === '/api/runs' ? UI_401() : undefined;
+    render(<SessionSWRConfig><SWRConfig value={SWR_TEST_CONFIG}><RunsTable /></SWRConfig></SessionSWRConfig>);
+    const box = await waitFor(() => { const b = document.querySelector('[data-error-kind="session"]'); expect(b).not.toBeNull(); return b as HTMLElement; });
+    expect(box).toHaveTextContent('Your session has ended');
+    expect(within(box).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent('UNAUTHENTICATED');
+  });
+});

@@ -20,13 +20,23 @@ export function checkSessionConfig(): void {
   }
 }
 
+/** How long a sign-in lasts. */
+export const SESSION_TTL_SECONDS = 60 * 60 * 8;
+
+/**
+ * `ttl` bounds the sealed value itself: the server rejects a seal older than
+ * 8 hours even if the cookie was copied out of the browser. iron-session
+ * derives the cookie's Max-Age from it (ttl minus 60 s), so cookieOptions must
+ * not set maxAge: setting only maxAge left the seal valid for iron-session's
+ * default of 14 days.
+ */
 export const sessionOptions: SessionOptions = {
   password: process.env.SESSION_PASSWORD ?? DEV_FALLBACK_PASSWORD,
   cookieName: 'pactra_session',
+  ttl: SESSION_TTL_SECONDS,
   cookieOptions: {
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict',
     httpOnly: true,
-    maxAge: 60 * 60 * 8,
   },
 };
