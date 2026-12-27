@@ -1,22 +1,20 @@
 import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
-import { SWRConfig, useSWRConfig } from 'swr';
-import { unstable_serialize } from 'swr/infinite';
+import { SWRConfig } from 'swr';
 import type { ReactNode } from 'react';
-import { RunsTable, queueKey } from '@/components/queue/RunsTable';
+import { RunsTable } from '@/components/queue/RunsTable';
 import { HistoryTable } from '@/components/history/HistoryTable';
 import { ActionDetailPanel } from '@/components/queue/ActionDetailPanel';
 import { ToastProvider } from '@/components/ui/Toast';
 import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
+import { pollTick } from './helpers/poll';
 
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 
-let refreshQueue: () => Promise<unknown> = async () => {};
+// One run of the queue's 5 s poll.
+const refreshQueue = pollTick;
 function Refresher() {
-  const { mutate } = useSWRConfig();
-  // The queue is a useSWRInfinite list; this is its cache key.
-  refreshQueue = () => mutate(unstable_serialize(queueKey));
   return null;
 }
 

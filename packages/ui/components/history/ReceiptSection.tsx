@@ -62,6 +62,7 @@ async function loadKeys(): Promise<ReceiptKey[]> {
 function errorText(err: unknown): string {
   if (err instanceof FetchError && err.sessionEnded) return 'Your session has ended. Sign in again to check the receipt.';
   if (err instanceof FetchError && err.code === 'GATEWAY_AUTH_FAILED') return 'The gateway didn’t accept the UI’s credentials, so the receipt can’t be loaded. Check APPROVER_TOKEN in the UI’s settings.';
+  if (err instanceof FetchError && err.status === 429) return 'The gateway is busy, so the receipt wasn’t loaded. Try again in a moment.';
   if (isGatewayUnreachable(err)) return 'Can’t reach the gateway, so the receipt can’t be loaded.';
   if (err instanceof FetchError) return `Couldn’t load the receipt (${err.code ?? `HTTP ${err.status}`}).`;
   return 'Couldn’t load the receipt.';
@@ -96,6 +97,8 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
   const [s, setS] = useState<Result | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkedAt, setCheckedAt] = useState<number | null>(null);
+  /** The run's state when the shown result was checked: if it has changed since, say so. */
+  const [stateAtCheck, setStateAtCheck] = useState<string | null>(null);
   const guard = useRef(false);
   const sectionRef = useRef<HTMLElement>(null);
   const headingId = `receipt-${run.correlation_id}`;
@@ -123,6 +126,7 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
     }
     setS(next);
     setCheckedAt(Date.now());
+    setStateAtCheck(run.current_state);
     setChecking(false);
     guard.current = false;
   }
@@ -161,6 +165,9 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
             {checking
               ? <>Checking again… The result below is from the check at <time dateTime={new Date(checkedAt).toISOString()}>{formatDateTime(new Date(checkedAt))}</time>.</>
               : <>Last checked at <time dateTime={new Date(checkedAt).toISOString()}>{formatDateTime(new Date(checkedAt))}</time>.</>}
+            {!checking && stateAtCheck !== null && stateAtCheck !== run.current_state && (
+              <span data-receipt-before-change> Checked before the run’s outcome changed: check again to verify against the current record.</span>
+            )}
           </p>
         )}
 

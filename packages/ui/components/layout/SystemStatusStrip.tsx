@@ -2,6 +2,7 @@
 
 import { useId } from 'react';
 import useSWR from 'swr';
+import { usePollWhileFailing } from '@/lib/usePoll';
 import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
 import { BADGE_TONE } from '@/components/ui/Badge';
@@ -74,10 +75,15 @@ interface Props {
   variant: 'sidebar' | 'rail' | 'bar';
 }
 
+/** Circuit breakers are re-read this often (and as often while a read is failing). */
+export const STRIP_REFRESH_MS = 30_000;
+
 export function SystemStatusStrip({ variant }: Props) {
-  const { data, error } = useSWR<CircuitBreakersResponse>('/api/circuit-breakers', fetcher, {
-    refreshInterval: 30000,
+  const { data, error, mutate } = useSWR<CircuitBreakersResponse>('/api/circuit-breakers', fetcher, {
+    refreshInterval: STRIP_REFRESH_MS,
+    shouldRetryOnError: false,
   });
+  usePollWhileFailing(error, () => mutate(), STRIP_REFRESH_MS);
 
   const breakers = data?.circuit_breakers ?? [];
   // A failed request keeps the last chips (SWR keeps data) and says so.

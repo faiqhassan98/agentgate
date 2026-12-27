@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import useSWR from 'swr';
 import { AuditTimeline, AuditTimelineSkeleton, stepTitle } from './AuditTimeline';
 import { SchemaFieldRenderer } from '@/components/detail/SchemaFieldRenderer';
@@ -82,6 +82,16 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
   );
 
   const outcome = <Badge tone={stateTone(run.current_state)}>{stateLabel(run.current_state)}</Badge>;
+
+  // The outcome can change while the panel is open (approved → executed or
+  // failed). Say so in a region that is always present, not just swap the badge.
+  const [outcomeNews, setOutcomeNews] = useState('');
+  const seenState = useRef(run.current_state);
+  useEffect(() => {
+    if (seenState.current === run.current_state) return;
+    seenState.current = run.current_state;
+    setOutcomeNews(`Outcome changed to ${stateLabel(run.current_state)} while this panel was open.`);
+  }, [run.current_state]);
   const decision = events ? readDecision(events) : null;
   const finish = events ? readFinish(events, decision) : null;
   const votes = events?.filter(e => e.event_type === 'quorum_vote').length ?? 0;
@@ -111,7 +121,13 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
       title={<SafeText text={run.tool_name} />}
       subtitle={<SafeText text={run.actor_id} />}
     >
-      <div data-history-panel={run.correlation_id} className="space-y-6 p-6">
+      {/* An empty live region takes no space: the element after it keeps its old spacing. */}
+      <div data-history-panel={run.correlation_id} className="space-y-6 p-6 [&>[data-history-live]:empty+*]:!mt-0">
+        <div role="status" data-history-live>
+          {outcomeNews && (
+            <p data-outcome-changed className="rounded-lg border border-line bg-surface-2 p-3 text-sm text-fg">{outcomeNews}</p>
+          )}
+        </div>
         {error ? (
           <LoadError compact title="Couldn't load this run's audit trail." error={error} onRetry={() => void mutate()}
             focusTarget={() => document.querySelector<HTMLElement>(`[data-history-panel="${run.correlation_id}"] [data-section="timeline"]`)} />

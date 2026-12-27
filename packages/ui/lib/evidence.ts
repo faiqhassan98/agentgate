@@ -53,6 +53,7 @@ const EVIDENCE_ERROR_TEXT: Record<string, string> = {
   GATEWAY_BAD_RESPONSE: 'The gateway’s answer wasn’t a valid evidence bundle. Nothing was saved.',
   GATEWAY_CONNECTION_LOST: 'The connection to the gateway dropped. If the export finished there, it shows in the audit log.',
   GATEWAY_AUTH_FAILED: 'The gateway didn’t accept the UI’s credentials. Nothing was exported. Check APPROVER_TOKEN in the UI’s settings.',
+  RATE_LIMITED: 'The gateway is busy. Nothing was exported; try again in a moment.',
   UNAUTHENTICATED: 'Your session has ended. Sign in again to export.',
 };
 

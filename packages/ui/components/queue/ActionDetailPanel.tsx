@@ -89,7 +89,14 @@ interface Props {
    * approve/reject couldn't be confirmed. Not called for a 202 quorum vote.
    */
   onQueueChanged?: () => void;
+  /**
+   * The latest queue refresh failed, so this run's status (decided elsewhere,
+   * votes) can't be checked right now. Approve and Reject still ask the gateway.
+   */
+  refreshFailed?: boolean;
 }
+
+export const REFRESH_FAILED_TEXT = "Couldn't refresh this run's status, so it may have changed. Approve and Reject still check with the gateway.";
 
 const sectionLabel = 'mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle';
 
@@ -238,7 +245,7 @@ export function sessionEndedRequestText(verb: 'Approve' | 'Reject'): string {
 
 const STOPPING_CODES = new Set(['APPROVAL_EXPIRED', 'PAYLOAD_HASH_MISMATCH', 'CATALOG_CHANGED', 'PAYLOAD_INTEGRITY_FAILED', 'OUTCOME_UNKNOWN']);
 
-export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus, onQueueChanged }: Props) {
+export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus, onQueueChanged, refreshFailed = false }: Props) {
   const toast = useToast();
   const { ended: sessionEnded } = useSessionEnd();
   const [detail, setDetail] = useState<DetailResponse | null>(null);
@@ -345,6 +352,19 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   const destructive = detail?.action_class === 'destructive';
   const quorum = detail?.quorum_threshold ?? run.quorum_threshold ?? 1;
   const votes = Math.max(voteState?.votesSoFar ?? 0, run.votes_so_far ?? 0, detail?.votes_so_far ?? 0);
+
+  // Another approver's vote arriving with a queue refresh changes the count in
+  // the Approvals section; say so in the live region (our own vote has its message).
+  const [voteNews, setVoteNews] = useState('');
+  const seenVotes = useRef<number | null>(null);
+  useEffect(() => {
+    if (detail === null) return;
+    const before = seenVotes.current;
+    seenVotes.current = votes;
+    if (before !== null && votes > before && voteState?.votesSoFar !== votes) {
+      setVoteNews(`Votes now ${votes} of ${quorum}.`);
+    }
+  }, [votes, quorum, detail, voteState]);
   const voted = detail?.has_voted === true || voteState !== null || actionError?.code === 'DUPLICATE_VOTE';
   const confirmed = !destructive || isDestructiveConfirmed(run.tool_name, confirmText);
   const hiddenChars = useMemo(
@@ -583,6 +603,15 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
         {/* Always present, so screen readers announce the messages that appear in it
             (a region added together with its text often isn't read). */}
         <div role="status" data-panel-live className="space-y-6">
+        {refreshFailed && !decidedElsewhere && !done && (
+          <p data-refresh-failed className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-fg">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true" className="mt-0.5 shrink-0 text-warning">
+              <path d="M10 2 2 17h16L10 2Z" /><path d="M10 8v4M10 15h.01" />
+            </svg>
+            {REFRESH_FAILED_TEXT}
+          </p>
+        )}
+        {voteNews && !done && <p data-vote-news className="sr-only">{voteNews}</p>}
         {decidedElsewhere && (
           <div data-decided-elsewhere className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm text-fg">
             <p className="font-medium">No longer pending</p>

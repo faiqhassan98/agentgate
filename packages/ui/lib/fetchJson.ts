@@ -34,3 +34,19 @@ export async function fetchJson<T>(url: string): Promise<T> {
   const res = await assertOk(await fetch(url));
   return res.json() as Promise<T>;
 }
+
+const inFlight = new Map<string, Promise<unknown>>();
+
+/**
+ * fetchJson, but a request for a URL that is already on its way shares that
+ * request instead of sending another. History and Audit poll page 1 on its
+ * own and also hold it in their paged list; SWR doesn't dedupe between the
+ * two, and every request counts against the gateway's per-actor limit.
+ */
+export function fetchJsonShared<T>(url: string): Promise<T> {
+  const pending = inFlight.get(url);
+  if (pending) return pending as Promise<T>;
+  const p = fetchJson<T>(url).finally(() => { inFlight.delete(url); });
+  inFlight.set(url, p);
+  return p;
+}

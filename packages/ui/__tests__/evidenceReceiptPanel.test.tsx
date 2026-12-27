@@ -383,3 +383,47 @@ describe('verify receipt', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// R6: the open panel follows the run's outcome
+// ---------------------------------------------------------------------------
+
+describe('when the run changes while the panel is open', () => {
+  function renderLive(run: HistoryRun) {
+    const ui = (r: HistoryRun) => (
+      <SWRConfig value={SWR_TEST_CONFIG}>
+        <h1 id={PAGE_HEADING_ID} tabIndex={-1}>History</h1>
+        <HistoryDetailPanel run={r} isOpen onClose={() => {}} />
+      </SWRConfig>
+    );
+    const { rerender } = render(ui(run));
+    return { dialog: screen.getByRole('dialog', { name: run.tool_name }), update: (r: HistoryRun) => rerender(ui(r)) };
+  }
+
+  it('announces the new outcome in a live region that was there from the start', async () => {
+    const { dialog, update } = renderLive(hrun({ current_state: 'approved' }));
+    const live = dialog.querySelector('[data-history-live]')!;
+    expect(live).toHaveAttribute('role', 'status');
+    expect(live).toBeEmptyDOMElement();
+    update(hrun({ current_state: 'executed' }));
+    await waitFor(() => expect(live.querySelector('[data-outcome-changed]')).toHaveTextContent(/^Outcome changed to .+ while this panel was open\.$/));
+    expect(screen.getByRole('dialog', { name: 'create_pull_request' })).toBe(dialog);
+  });
+
+  it('a receipt result checked before the change says so, until checked again', async () => {
+    const user = userEvent.setup();
+    const { dialog, update } = renderLive(hrun({ current_state: 'approved' }));
+    await waitFor(() => expect(stepTitles(dialog).length).toBeGreaterThan(0));
+    const sec = section(dialog, 'receipt')!;
+    await user.click(within(sec).getByRole('button', { name: 'Verify receipt' }));
+    await waitFor(() => expect(sec.querySelector('[data-receipt-result]')).toHaveAttribute('data-receipt-result', 'verified'));
+    expect(sec.querySelector('[data-receipt-before-change]')).toBeNull();
+
+    update(hrun({ current_state: 'executed' }));
+    await waitFor(() => expect(sec.querySelector('[data-receipt-before-change]'))
+      .toHaveTextContent('Checked before the run’s outcome changed: check again to verify against the current record.'));
+
+    await user.click(within(sec).getByRole('button', { name: /Verify receipt|Check again/ }));
+    await waitFor(() => expect(sec.querySelector('[data-receipt-before-change]')).toBeNull());
+  });
+});

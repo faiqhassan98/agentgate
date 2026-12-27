@@ -4,7 +4,8 @@ import { useLayoutEffect, useRef } from 'react';
 import { cn } from '@/lib/cn';
 import { focusEl, focusIsLost } from '@/lib/focus';
 import { FetchError } from '@/lib/fetchJson';
-import { GATEWAY_AUTH_TEXT, isGatewayUnreachable } from '@/lib/gatewayErrors';
+import { GATEWAY_AUTH_TEXT, isGatewayBusy, isGatewayUnreachable } from '@/lib/gatewayErrors';
+import { formatDateTime } from '@/lib/datetime';
 import { requestSignIn } from '@/lib/sessionEnd';
 import { Button } from './Button';
 import { SafeText } from './SafeText';
@@ -21,6 +22,8 @@ interface Props {
    * content. Falls back to the enclosing dialog or <main>, never the body.
    */
   focusTarget?: () => HTMLElement | null;
+  /** When the data behind this box last loaded, if it ever did (shown so old data is never taken as current). */
+  lastOkAt?: number | null;
 }
 
 function AlertIcon() {
@@ -56,7 +59,7 @@ function LockIcon({ large }: { large: boolean }) {
  * (GATEWAY_UNREACHABLE / GATEWAY_TIMEOUT) it shows a distinct state, so an
  * outage reads differently from a request the gateway refused.
  */
-export function LoadError({ title, error, onRetry, compact = false, focusTarget }: Props) {
+export function LoadError({ title, error, onRetry, compact = false, focusTarget, lastOkAt = null }: Props) {
   const boxRef = useRef<HTMLDivElement>(null);
   const targetRef = useRef(focusTarget);
   targetRef.current = focusTarget;
@@ -79,8 +82,10 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget 
   const authFailed = error instanceof FetchError && error.code === 'GATEWAY_AUTH_FAILED';
   const detail = !sessionEnded && error instanceof Error ? error.message : null;
   const unreachable = isGatewayUnreachable(error);
-  const kind = sessionEnded ? 'session' : unreachable ? 'unreachable' : 'error';
-  const warningTone = sessionEnded || unreachable;
+  // 429: the gateway is limiting requests. Try again later; not an outage.
+  const busy = !sessionEnded && isGatewayBusy(error);
+  const kind = sessionEnded ? 'session' : unreachable ? 'unreachable' : busy ? 'busy' : 'error';
+  const warningTone = sessionEnded || unreachable || busy;
 
   return (
     <div
@@ -105,6 +110,14 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget 
                 Sign in again to load it. Nothing is sent to the gateway until you do.
               </p>
             </>
+          ) : busy ? (
+            <>
+              <p className="font-medium text-fg">The gateway is busy</p>
+              <p className="mt-1 text-fg-muted">{title}</p>
+              <p className={cn('mt-1 text-xs text-fg-muted', !compact && 'mx-auto max-w-sm')}>
+                It limits how many requests the UI can make at once. This will try again shortly.
+              </p>
+            </>
           ) : unreachable ? (
             <>
               <p className="font-medium text-fg">Can&apos;t reach the Pactra gateway</p>
@@ -120,6 +133,11 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget 
             </>
           )}
           {detail && <p className="mt-1 break-words font-mono text-xs text-fg-muted"><SafeText text={detail} /></p>}
+          {lastOkAt !== null && (
+            <p data-last-ok className="mt-1 text-xs text-fg-muted">
+              Last successful check at <time dateTime={new Date(lastOkAt).toISOString()}>{formatDateTime(new Date(lastOkAt))}</time>.
+            </p>
+          )}
         </div>
       </div>
       <Button size="sm" onClick={sessionEnded ? requestSignIn : onRetry} className={cn('shrink-0', !compact && 'mt-4')}>

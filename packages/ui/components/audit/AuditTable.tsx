@@ -1,12 +1,17 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import useSWR from 'swr';
 import useSWRInfinite from 'swr/infinite';
 import { auditSeverity, type AuditSeverity } from '@/lib/auditSeverity';
 import { formatDateTime } from '@/lib/datetime';
-import { fetchJson } from '@/lib/fetchJson';
+import { fetchJsonShared } from '@/lib/fetchJson';
 import { cn } from '@/lib/cn';
 import { useLoadMore } from '@/lib/useLoadMore';
+import { usePoll, usePollWhileFailing } from '@/lib/usePoll';
+import { useHeldNew, usePointerFocusHold } from '@/lib/useHold';
+import { focusEl } from '@/lib/focus';
+import { NewRowsButton } from '@/components/ui/NewRowsButton';
 import { LoadError } from '@/components/ui/LoadError';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -41,7 +46,10 @@ export interface AuditFilterValues {
   correlation_id?: string;
 }
 
+/** Page 1, where new events land. */
 export const AUDIT_REFRESH_MS = 30_000;
+/** Every loaded page. Events never change once written, so this only re-checks paging. */
+export const AUDIT_FULL_REFRESH_MS = 60_000;
 
 function buildUrl(filters: AuditFilterValues, cursor?: string): string {
   const params = new URLSearchParams();
@@ -146,11 +154,18 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
     return buildUrl(filters, prev.next_cursor);
   };
 
-  const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<AuditResponse>(
+  // New events land on page 1, so only page 1 is polled; every loaded page is
+  // re-read every AUDIT_FULL_REFRESH_MS, and Load more fetches only the new page.
+  const head = useSWR<AuditResponse>(buildUrl(filters), fetchJsonShared<AuditResponse>, { refreshInterval: AUDIT_REFRESH_MS, shouldRetryOnError: false });
+  usePollWhileFailing(head.error, () => head.mutate(), AUDIT_REFRESH_MS);
+  const { data: pages, error: pagesError, isLoading, size, setSize, mutate: mutatePages } = useSWRInfinite<AuditResponse>(
     getKey,
-    fetchJson<AuditResponse>,
-    { refreshInterval: AUDIT_REFRESH_MS },
+    fetchJsonShared<AuditResponse>,
+    { revalidateFirstPage: false, revalidateOnFocus: false, revalidateOnReconnect: false, shouldRetryOnError: false },
   );
+  usePoll(() => { void mutatePages().catch(() => {}); }, AUDIT_FULL_REFRESH_MS);
+  const error = head.error ?? pagesError;
+  const mutate = () => Promise.all([head.mutate(), mutatePages()]);
 
   // Open rows by seq_no: seq numbers never change, so rows stay open across
   // refreshes and Load more.
@@ -163,24 +178,43 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
     });
   }
 
-  const allEvents = pages?.flatMap(p => p.events) ?? [];
+  // Polled page 1 plus the loaded pages, each event once, newest first.
+  const allEvents = useMemo(() => {
+    const bySeq = new Map<number, AuditEvent>();
+    for (const p of [head.data, ...(pages ?? [])]) for (const ev of p?.events ?? []) if (!bySeq.has(ev.seq_no)) bySeq.set(ev.seq_no, ev);
+    return [...bySeq.values()].sort((a, b) => b.seq_no - a.seq_no);
+  }, [head.data, pages]);
   const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
   // A page was asked for (Load more) but isn't there: still loading, or it failed.
   const morePending = size > 0 && pages !== undefined && pages[size - 1] === undefined;
 
   const rootRef = useRef<HTMLDivElement>(null);
+  // While the pointer or focus is on the log, new events wait above it
+  // ("Show N new events") instead of pushing rows down.
+  const holding = usePointerFocusHold(rootRef);
+  const { visible: events, held, reveal } = useHeldNew(allEvents, ev => ev.seq_no, holding, getKey(0, null));
+  const focusFirstRow = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusFirstRow.current) return;
+    focusFirstRow.current = false;
+    focusEl(rootRef.current?.querySelector<HTMLElement>(EVENT_TOGGLE));
+  });
   const loadMore = useLoadMore({
-    containerRef: rootRef, itemSelector: EVENT_TOGGLE, count: allEvents.length,
-    pending: morePending, failed: error !== undefined && morePending, load: () => void setSize(size + 1), noun: EVENT_NOUN,
+    containerRef: rootRef, itemSelector: EVENT_TOGGLE, count: events.length,
+    pending: morePending, failed: pagesError !== undefined && morePending, load: () => void setSize(size + 1), noun: EVENT_NOUN,
   });
   /** After a successful Retry: the first event's toggle (else LoadError falls back to <main>). */
   const afterRetry = () => rootRef.current?.querySelector<HTMLElement>(EVENT_TOGGLE) ?? null;
 
+  // One container for every state, so the pointer/focus hold is attached from the start.
+  return <div ref={rootRef} data-hold-root className="relative space-y-4">{body()}</div>;
+
+  function body() {
   if (error && allEvents.length === 0) {
     return <LoadError title="Couldn't load the audit log" error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />;
   }
 
-  if (isLoading || pages === undefined) {
+  if ((isLoading || pages === undefined) && allEvents.length === 0) {
     return (
       <Table stack aria-busy="true" aria-label="Loading audit log">
         <AuditHead />
@@ -201,14 +235,15 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
   }
 
   return (
-    <div ref={rootRef} className="space-y-4">
+    <>
+      <NewRowsButton count={held} noun={EVENT_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
       {error && (
         <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />
       )}
       <Table stack>
         <AuditHead />
         <TBody>
-          {allEvents.flatMap(ev => {
+          {events.flatMap(ev => {
             const sev = auditSeverity(ev.event_type);
             const open = expanded.has(ev.seq_no);
             const detailId = `audit-event-${ev.seq_no}`;
@@ -261,6 +296,7 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
       )}
       {/* Last so the space-y margins don't move anything. */}
       <p role="status" className="sr-only" data-load-more-status>{loadMore.announcement}</p>
-    </div>
+    </>
   );
+  }
 }

@@ -2,12 +2,13 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig, useSWRConfig } from 'swr';
-import { unstable_serialize } from 'swr/infinite';
 import type { ReactNode } from 'react';
-import { RunsTable, queueKey } from '@/components/queue/RunsTable';
-import { HistoryTable, historyKey } from '@/components/history/HistoryTable';
+import { RunsTable } from '@/components/queue/RunsTable';
+import { HistoryTable } from '@/components/history/HistoryTable';
 import { ToastProvider } from '@/components/ui/Toast';
 import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
+import { historyUrl } from '@/lib/historyRuns';
+import { pollTick, queueFullRefresh, leaveTable } from './helpers/poll';
 
 // "Load more" on Queue and History: pages append, refreshes keep the list
 // whole (no gap, no duplicate), failures keep the rows and offer Retry.
@@ -15,12 +16,11 @@ import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
 
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 
-let refreshQueue: () => Promise<unknown> = async () => {};
-let refreshHistory: () => Promise<unknown> = async () => {};
+// History's page 1 poll (the same request its 5 s refreshInterval makes).
+let pollHistoryHead: () => Promise<unknown> = async () => {};
 function Refreshers() {
   const { mutate } = useSWRConfig();
-  refreshQueue = () => mutate(unstable_serialize(queueKey));
-  refreshHistory = () => mutate(unstable_serialize(historyKey));
+  pollHistoryHead = () => mutate(historyUrl('all'));
   return null;
 }
 
@@ -140,15 +140,25 @@ describe('Queue "Load more"', () => {
   });
 
   it.each([
-    ['page 1', 3],
-    ['page 2', 28],
-  ])('a run decided on %s disappears after refresh, with no gap or duplicate', async (_label, n) => {
+    // Page 1 refreshes every 5 s; page 2 shifts because its cursor moved.
+    ['page 1', 3, pollTick],
+    // Page 2's own key doesn't move: the 30 s full refresh catches it.
+    ['page 2', 28, queueFullRefresh],
+  ])('a run decided on %s disappears after refresh, with no gap or duplicate', async (_label, n, refresh) => {
     const user = userEvent.setup();
     await loadTwoQueuePages(user);
+    const gone = `c-${pad(n)}`;
 
-    pending = pending.filter(r => r.correlation_id !== `c-${pad(n)}`);
-    await refreshQueue();
+    pending = pending.filter(r => r.correlation_id !== gone);
+    await refresh();
 
+    // Focus is still on the table (Load more): the run stays in place, marked.
+    const row = () => document.querySelector(`[data-row-open="${gone}"]`)?.closest('tr');
+    await waitFor(() => expect(row()).toHaveAttribute('data-departed'));
+    expect(row()).toHaveTextContent('No longer pending');
+    expect(shownKeys()).toHaveLength(30);
+
+    await leaveTable();
     await waitFor(() => expect(shownKeys()).toHaveLength(29));
     expect(shownKeys()).toEqual(queueKeys(pending));
     expect(new Set(shownKeys()).size).toBe(29);
@@ -226,7 +236,7 @@ describe('History "Load more"', () => {
     // Run 28 (page 2) is updated: it now has the newest updated_at and a new state.
     decided = decided.map(r => r.actor_id === 'agent-28'
       ? { ...r, current_state: 'failed', updated_at: new Date(T0 + 1000 * 60_000).toISOString() } : r);
-    await refreshHistory();
+    await pollHistoryHead();
 
     const row = () => document.querySelector(`[data-row-open="${decided[27].id}"]`)!.closest('tr')!;
     await waitFor(() => expect(row()).toHaveTextContent(/failed/i));

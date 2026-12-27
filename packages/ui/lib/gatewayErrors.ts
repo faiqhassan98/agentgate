@@ -7,6 +7,14 @@ export function isGatewayUnreachable(error: unknown): boolean {
   return error instanceof FetchError && error.code !== null && UNREACHABLE_CODES.has(error.code);
 }
 
+/**
+ * The gateway (or the UI's own gate in front of it) is limiting requests:
+ * "try again later", never an outage.
+ */
+export function isGatewayBusy(error: unknown): boolean {
+  return error instanceof FetchError && error.status === 429;
+}
+
 /** Approve/reject answers that mean the run isn't pending any more (decided or expired elsewhere). */
 const NO_LONGER_PENDING = new Set(['NOT_FOUND', 'STATE_CONFLICT', 'INVALID_TRANSITION']);
 
@@ -31,6 +39,9 @@ const ACTION_ERROR_TEXT: Record<string, string> = {
   // Only when no connection was made (lib/gateway.ts): then nothing was sent.
   GATEWAY_UNREACHABLE: "Can't reach the gateway. Nothing was sent; try again when it's back.",
   GATEWAY_AUTH_FAILED: GATEWAY_AUTH_TEXT,
+  // The gateway's throttle runs before the decision is read; the UI's own gate never sent it.
+  RATE_LIMITED: "The gateway is busy, so this wasn't sent. Try again in a moment.",
+  AUTH_RATE_LIMITED: "The gateway is busy, so this wasn't sent. Try again in a moment.",
 };
 
 /**
@@ -49,5 +60,6 @@ export function decisionUnconfirmed(status: number, code: string | null): boolea
 /** A plain sentence for a failed approve or reject. */
 export function actionErrorText(verb: 'Approve' | 'Reject', code: string | null, status: number): string {
   if (code && ACTION_ERROR_TEXT[code]) return ACTION_ERROR_TEXT[code];
+  if (status === 429) return ACTION_ERROR_TEXT.RATE_LIMITED!;
   return `${verb} failed (${code ?? `HTTP ${status}`}).`;
 }

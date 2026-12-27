@@ -2,7 +2,7 @@
 
 import useSWR, { useSWRConfig } from 'swr';
 import useSWRInfinite from 'swr/infinite';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { RunRow, type QueueRun } from './RunRow';
 import { QUEUE_URL, fetchRunsPage, type RunsPage } from '@/lib/queuePage';
 
@@ -18,6 +18,8 @@ import { fetchJson } from '@/lib/fetchJson';
 import { findRowOpener, isActionClass, rowOpenerAt, type ActionClass } from '@/lib/runDisplay';
 import { useRowNavigation } from '@/lib/useRowNavigation';
 import { useLoadMore } from '@/lib/useLoadMore';
+import { usePoll } from '@/lib/usePoll';
+import { usePointerFocusHold } from '@/lib/useHold';
 import { retryButtonIn } from '@/lib/focus';
 import { publishLoadedRuns } from '@/lib/loadedRuns';
 import { useOpenRequests } from '@/lib/useOpenRequests';
@@ -74,6 +76,65 @@ interface QueueRow {
   page: RunsPage;
 }
 
+/** A row on screen: `departed` when the run has left the queue but is held in place. */
+interface DisplayRow extends QueueRow { departed: boolean }
+
+/** Page 1 (and the open run's page) refresh this often. */
+export const QUEUE_REFRESH_MS = 5000;
+/** Every loaded page refreshes this often, so a run that leaves a later page is caught. */
+export const QUEUE_FULL_REFRESH_MS = 30_000;
+
+/**
+ * Which pages a 5-second refresh re-fetches: page 1; any page whose key moved
+ * because the page before it changed (it has no cached copy yet); and the page
+ * holding the open run, so its panel stays current wherever it is. Page keys
+ * always come from the freshly read page before, so pages never skip or repeat
+ * runs when an earlier page shrinks.
+ */
+export function pagesToRefresh(openId: string | null) {
+  return (page: RunsPage | undefined, key: unknown): boolean =>
+    page === undefined
+    || key === QUEUE_URL
+    || (openId !== null && page.data.runs.some(r => r.correlation_id === openId));
+}
+
+/** Keyset order of the queue: (created_at, id) ascending. */
+function queueOrderKey(run: Run): string {
+  return `${run.created_at}|${run.id}`;
+}
+
+/**
+ * The rows to show. Normally just the queue. While the pointer is over the
+ * table or focus is in it, a run that has left keeps its place, marked "No
+ * longer pending", so no row moves under the pointer or loses focus. New runs
+ * always append at the end (keyset order), never held back. A run that is
+ * missing only because it now falls past the loaded pages is still pending:
+ * it keeps its place unmarked (Load more shows it again once released).
+ */
+function useDisplayRows(rows: QueueRow[], holding: boolean, hasMore: boolean): DisplayRow[] {
+  const prev = useRef<DisplayRow[]>([]);
+  return useMemo(() => {
+    let out: DisplayRow[];
+    if (!holding) {
+      out = rows.map(r => ({ ...r, departed: false }));
+    } else {
+      const fresh = new Map(rows.map(r => [r.run.id, r]));
+      const last = rows.length > 0 ? queueOrderKey(rows[rows.length - 1]!.run) : null;
+      const pastLoaded = (run: Run) => hasMore && last !== null && queueOrderKey(run) > last;
+      const seen = new Set<string>();
+      out = [];
+      for (const p of prev.current) {
+        const f = fresh.get(p.run.id);
+        out.push(f ? { ...f, departed: false } : { ...p, departed: !pastLoaded(p.run) });
+        seen.add(p.run.id);
+      }
+      for (const r of rows) if (!seen.has(r.run.id)) out.push({ ...r, departed: false });
+    }
+    prev.current = out;
+    return out;
+  }, [rows, holding, hasMore]);
+}
+
 /** Pages in order, each run once (first sighting wins), with the page it came from. */
 function flattenPages(pages: RunsPage[] | undefined): QueueRow[] {
   const seen = new Set<string>();
@@ -125,27 +186,37 @@ export function RunsTable() {
   const openIndexRef = useRef(-1);
   const { mutate: mutateCache } = useSWRConfig();
 
+  // Refreshes are driven below (usePoll), page by page. SWR's own retry,
+  // focus and reconnect refreshes are off: they would re-read only cached
+  // pages and clear a real error without asking the gateway. Load more
+  // fetches only the new page.
   const { data: pages, error: runsError, isLoading, size, setSize, mutate: retryRuns } = useSWRInfinite<RunsPage>(
     queueKey,
     fetchRunsPage,
-    {
-      refreshInterval: 5000,
-      // Runs can be decided or expire on any page, not just the first: refresh
-      // every loaded page so no decided run lingers and no pending run is skipped.
-      revalidateAll: true,
-    },
+    { revalidateFirstPage: false, revalidateOnFocus: false, revalidateOnReconnect: false, shouldRetryOnError: false },
   );
 
-  const rows = flattenPages(pages);
-  const runs = rows.map(r => r.run);
+  const openIdRef = useRef<string | null>(null);
+  openIdRef.current = selectedRun?.correlation_id ?? null;
+  const ticks = useRef(0);
+  usePoll(() => {
+    ticks.current += 1;
+    const full = ticks.current % Math.round(QUEUE_FULL_REFRESH_MS / QUEUE_REFRESH_MS) === 0;
+    void retryRuns(undefined, { revalidate: full ? true : pagesToRefresh(openIdRef.current), populateCache: false }).catch(() => {});
+  }, QUEUE_REFRESH_MS);
+
+  const rows = useMemo(() => flattenPages(pages), [pages]);
+  const runs = useMemo(() => rows.map(r => r.run), [rows]);
   const nextCursor = pages?.[pages.length - 1]?.data.next_cursor ?? null;
   // A page was asked for (Load more) but isn't there: still loading, or it failed.
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = runsError !== undefined && morePending;
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const holding = usePointerFocusHold(rootRef);
+  const display = useDisplayRows(rows, holding, nextCursor !== null);
   const loadMore = useLoadMore({
-    containerRef: rootRef, itemSelector: ROW_OPENER, count: rows.length,
+    containerRef: rootRef, itemSelector: ROW_OPENER, count: display.length, shownCount: rows.length,
     pending: morePending, failed: loadMoreFailed, load: () => void setSize(size + 1), noun: RUN_NOUN,
   });
   /** After a successful Retry: the first row, else another error's Retry (else LoadError falls back to <main>). */
@@ -161,7 +232,7 @@ export function RunsTable() {
 
   function openPanel(run: Run, page: RunsPage) {
     lastTimingRef.current = page;
-    openIndexRef.current = rows.findIndex(r => r.run.correlation_id === run.correlation_id);
+    openIndexRef.current = display.findIndex(r => r.run.correlation_id === run.correlation_id);
     setSelectedRun(run);
     requestAnimationFrame(() => setPanelOpen(true));
   }
@@ -178,6 +249,8 @@ export function RunsTable() {
   function closePanel() {
     setPanelOpen(false);
     setTimeout(() => setSelectedRun(null), 250);
+    // Anything may have changed while the panel was open: re-read every loaded page.
+    void retryRuns();
   }
 
   // For the command palette: what's loaded here, and "open this run" requests.
@@ -192,7 +265,7 @@ export function RunsTable() {
   useOpenRequests('queue', rows, r => r.run.correlation_id, r => openPanel(r.run, r.page));
 
   return (
-    <div ref={rootRef}>
+    <div ref={rootRef} data-hold-root>
       <p role="status" className="sr-only" data-load-more-status>{loadMore.announcement}</p>
       {catalogError !== undefined && (
         <LoadError
@@ -250,19 +323,20 @@ export function RunsTable() {
                 />
               </TD>
             </TR>
-          ) : isLoading && runs.length === 0 ? (
+          ) : isLoading && display.length === 0 ? (
             <SkeletonRows />
-          ) : runs.length === 0 ? (
+          ) : display.length === 0 ? (
             <TR>
               <TD colSpan={6}>
                 <EmptyState icon={QUEUE_EMPTY_ICON} title="Queue is clear" description="No actions are pending approval right now" />
               </TD>
             </TR>
           ) : (
-            rows.map(({ run, page }) => (
+            display.map(({ run, page, departed }) => (
               <RunRow
                 key={run.id}
                 run={run}
+                departed={departed}
                 actionClass={actionClassOf(run.tool_name)}
                 serverDate={page.serverDate}
                 fetchStart={page.fetchStart}
@@ -292,6 +366,8 @@ export function RunsTable() {
           isOpen={panelOpen}
           onClose={closePanel}
           onQueueChanged={refreshQueue}
+          // Not for a failed Load more: the run's own page may still be current.
+          refreshFailed={runsError !== undefined && !loadMoreFailed}
           // Back to the run's own row; if it has left the queue, the row that
           // took its place (else the last row; with none left, the heading).
           returnFocus={() => findRowOpener(selectedRun.correlation_id) ?? rowOpenerAt(openIndexRef.current)}

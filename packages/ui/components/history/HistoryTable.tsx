@@ -1,7 +1,8 @@
 'use client';
 
+import useSWR from 'swr';
 import useSWRInfinite from 'swr/infinite';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HistoryDetailPanel } from './HistoryDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
 import { Badge } from '@/components/ui/Badge';
@@ -15,12 +16,16 @@ import { safeString } from '@/lib/unsafeText';
 import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
 import {
-  HISTORY_REFRESH_MS, OUTCOME_CHIPS, StableHistory, decisionTime, fetchHistoryPage, historyUrl,
+  HISTORY_FULL_REFRESH_MS, HISTORY_REFRESH_MS, OUTCOME_CHIPS, StableHistory, decisionTime, fetchHistoryPage, historyUrl,
   type HistoryResponse, type HistoryRun, type OutcomeChip,
 } from '@/lib/historyRuns';
 import { RISK_SHORT, RISK_TONE, findRowOpener, rowOpenButton, stateTone } from '@/lib/runDisplay';
 import { useRowNavigation } from '@/lib/useRowNavigation';
 import { useLoadMore } from '@/lib/useLoadMore';
+import { usePoll, usePollWhileFailing } from '@/lib/usePoll';
+import { useHeldNew, usePointerFocusHold } from '@/lib/useHold';
+import { focusEl } from '@/lib/focus';
+import { NewRowsButton } from '@/components/ui/NewRowsButton';
 import { publishLoadedRuns } from '@/lib/loadedRuns';
 import { useOpenRequests } from '@/lib/useOpenRequests';
 
@@ -87,24 +92,44 @@ export function HistoryTable() {
   const [panelOpen, setPanelOpen] = useState(false);
   const lastSelected = useRef<HistoryRun | null>(null);
 
-  const { data: pages, error, isLoading, size, setSize, mutate } = useSWRInfinite<HistoryResponse>(
+  // New decisions land on page 1, so only page 1 is polled (HISTORY_REFRESH_MS).
+  // Every loaded page is re-read every HISTORY_FULL_REFRESH_MS; Load more fetches
+  // only the new page. Page 1's own copy in the loaded pages is kept as well,
+  // so a run pushed past it by newer decisions stays until the full refresh.
+  const head = useSWR<HistoryResponse>(historyUrl(chip), fetchHistoryPage, { revalidateOnFocus: false, refreshInterval: HISTORY_REFRESH_MS, shouldRetryOnError: false });
+  usePollWhileFailing(head.error, () => head.mutate(), HISTORY_REFRESH_MS);
+  const { data: pages, error: pagesError, isLoading, size, setSize, mutate: mutatePages } = useSWRInfinite<HistoryResponse>(
     historyKeyFor(chip),
     fetchHistoryPage,
-    // New decisions land on page 1; later pages re-fetch only if page 1's cursor moved.
-    { revalidateOnFocus: false, refreshInterval: HISTORY_REFRESH_MS },
+    { revalidateFirstPage: false, revalidateOnFocus: false, revalidateOnReconnect: false, shouldRetryOnError: false },
   );
+  usePoll(() => { void mutatePages().catch(() => {}); }, HISTORY_FULL_REFRESH_MS);
+  const error = head.error ?? pagesError;
+  const mutate = () => Promise.all([head.mutate(), mutatePages()]);
+  // Page 1 as just polled first: where a run appears twice, its newest copy wins.
+  const merged = useMemo(() => pages && head.data ? [head.data, ...pages] : pages, [pages, head.data]);
 
   // One stable list per chip: rows keep their place across refreshes.
   const stable = useRef<{ chip: OutcomeChip; list: StableHistory } | null>(null);
   if (stable.current?.chip !== chip) stable.current = { chip, list: new StableHistory(chip !== 'all') };
   const list = stable.current.list;
-  const runs = useMemo(() => list.merge(pages), [list, pages]);
+  const allRuns = useMemo(() => list.merge(merged), [list, merged]);
 
   const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
-  const loadMoreFailed = error !== undefined && morePending;
+  const loadMoreFailed = pagesError !== undefined && morePending;
 
   const rootRef = useRef<HTMLDivElement>(null);
+  // While the pointer or focus is on the list, new decisions wait above it
+  // ("Show N new decisions") instead of pushing rows down.
+  const holding = usePointerFocusHold(rootRef);
+  const { visible: runs, held, reveal } = useHeldNew(allRuns, r => r.id, holding, chip);
+  const focusFirstRow = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusFirstRow.current) return;
+    focusFirstRow.current = false;
+    focusEl(rootRef.current?.querySelector<HTMLElement>(ROW_OPENER));
+  });
   const loadMore = useLoadMore({
     containerRef: rootRef, itemSelector: ROW_OPENER, count: runs.length,
     pending: morePending, failed: loadMoreFailed, load: () => void setSize(size + 1), noun: DECISION_NOUN,
@@ -119,16 +144,16 @@ export function HistoryTable() {
   useEffect(() => { if (loadMore.announcement) setAnnouncement(loadMore.announcement); }, [loadMore.announcement]);
   const announcedChip = useRef<OutcomeChip>(chip);
   useEffect(() => {
-    if (announcedChip.current === chip || pages === undefined) return;
+    if (announcedChip.current === chip || merged === undefined) return;
     announcedChip.current = chip;
     const label = OUTCOME_CHIPS.find(o => o.id === chip)?.label ?? chip;
     const n = runs.length;
     setAnnouncement(`${label}: ${n}${nextCursor ? ' or more' : ''} ${n === 1 && !nextCursor ? 'decision' : 'decisions'} shown.`);
-  }, [chip, pages, runs.length, nextCursor]);
+  }, [chip, merged, runs.length, nextCursor]);
 
   // The open panel follows the row's latest copy; if the row leaves the list
   // (another chip, or it changed state), the last copy stays on screen.
-  const liveRun = selectedId ? runs.find(r => r.id === selectedId) : undefined;
+  const liveRun = selectedId ? allRuns.find(r => r.id === selectedId) : undefined;
   if (liveRun) lastSelected.current = liveRun;
   const panelRun = liveRun ?? lastSelected.current;
 
@@ -145,18 +170,20 @@ export function HistoryTable() {
 
   // For the command palette: what's loaded here, and "open this run" requests.
   useEffect(() => {
-    publishLoadedRuns('history', runs.map(r => ({
+    publishLoadedRuns('history', allRuns.map(r => ({
       source: 'history', correlation_id: r.correlation_id, tool_name: r.tool_name,
       actor_id: r.actor_id, target: r.target ?? null, current_state: r.current_state,
     })));
-  }, [runs]);
-  useOpenRequests('history', runs, r => r.correlation_id, openPanel);
+  }, [allRuns]);
+  useOpenRequests('history', allRuns, r => r.correlation_id, openPanel);
 
   const empty = EMPTY_TEXT[chip];
 
   return (
-    <div ref={rootRef} className="space-y-4">
+    <div ref={rootRef} data-hold-root className="relative space-y-4">
       <ChipGroup label="Outcome" options={OUTCOME_CHIPS} value={chip} onChange={setChip} />
+
+      <NewRowsButton count={held} noun={DECISION_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
 
       {error !== undefined && runs.length > 0 && (
         <LoadError

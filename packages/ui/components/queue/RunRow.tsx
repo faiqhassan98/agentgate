@@ -34,6 +34,12 @@ interface Props {
   clientReceiveTime: number;
   isSelected: boolean;
   onClick: () => void;
+  /**
+   * The run has left the queue (decided or expired) but its row is held in
+   * place while the pointer or focus is on the table. Shown as such, never as
+   * pending; it still opens, and the panel says what happened.
+   */
+  departed?: boolean;
 }
 
 // Left accent stripe; the risk is also written out in its own column.
@@ -50,7 +56,7 @@ export function ttlWindowMs(run: { ttl_expires_at: string | null; created_at?: s
   return Number.isFinite(total) && total > 0 ? total : null;
 }
 
-export function RunRow({ run, actionClass = null, serverDate, fetchStart, clientReceiveTime, isSelected, onClick }: Props) {
+export function RunRow({ run, actionClass = null, serverDate, fetchStart, clientReceiveTime, isSelected, onClick, departed = false }: Props) {
   const { ttl_expires_at: ttlExpiresAt } = run;
   const snapshot = useMemo(
     () => ttlExpiresAt
@@ -65,9 +71,10 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
     <TR
       onClick={onClick}
       data-selected={isSelected || undefined}
+      data-departed={departed || undefined}
       className={cn(
         'cursor-pointer border-l-4 max-md:border-l-4',
-        RISK_TIER_BORDER[run.risk_tier],
+        departed ? 'border-l-line max-md:border-l-line' : RISK_TIER_BORDER[run.risk_tier],
         isSelected ? 'bg-brand-violet/10' : 'hover:bg-surface-2 focus-within:bg-surface-2',
       )}
     >
@@ -77,7 +84,7 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
           <button
             type="button"
             data-row-open={run.correlation_id}
-            aria-label={`Open ${safeString(run.tool_name)} requested by ${safeString(run.actor_id)}`}
+            aria-label={`Open ${safeString(run.tool_name)} requested by ${safeString(run.actor_id)}${departed ? ', no longer pending' : ''}`}
             onClick={(e) => { e.stopPropagation(); onClick(); }}
             className={cn(rowOpenButton, 'text-fg [overflow-wrap:anywhere]')}
           >
@@ -96,7 +103,14 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
         <Badge tone={RISK_TONE[run.risk_tier]}>{RISK_SHORT[run.risk_tier]}</Badge>
       </TD>
       <TD label="Time left" className="min-w-[7rem]">
-        {ttlExpiresAt ? <TTLRing remainingMs={remainingMs} totalMs={ttlWindowMs(run)} /> : <span className="text-fg-subtle">—</span>}
+        {departed ? (
+          <span data-departed-label className="inline-flex items-center gap-1.5 text-xs font-medium text-fg">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="7.5" /><path d="M6.5 10h7" />
+            </svg>
+            No longer pending
+          </span>
+        ) : ttlExpiresAt ? <TTLRing remainingMs={remainingMs} totalMs={ttlWindowMs(run)} /> : <span className="text-fg-subtle">—</span>}
       </TD>
       <TD label="Votes" className="text-xs">
         {quorum ? (

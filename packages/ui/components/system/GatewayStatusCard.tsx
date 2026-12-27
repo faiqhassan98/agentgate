@@ -1,16 +1,16 @@
 'use client';
 
-import useSWR from 'swr';
 import { Badge } from '@/components/ui/Badge';
-import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { LoadError } from '@/components/ui/LoadError';
 import { Shimmer } from '@/components/ui/Shimmer';
 import { fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
 import { livenessVerdict, readinessVerdict, type SystemStatus, type Verdict } from '@/lib/system';
+import { SYSTEM_REFRESH_MS, useSystemCard } from './SystemRefresh';
 
-export const SYSTEM_STATUS_REFRESH_MS = 15_000;
+/** Same cycle as every System health card. */
+export const SYSTEM_STATUS_REFRESH_MS = SYSTEM_REFRESH_MS;
 
 interface Checked { status: SystemStatus; receivedAt: number }
 
@@ -31,10 +31,7 @@ function VerdictRow({ name, route, v }: { name: string; route: string; v: Verdic
 
 /** Gateway liveness and readiness. Read-only. */
 export function GatewayStatusCard() {
-  const { data, error, isLoading, mutate } = useSWR<Checked>(['system-status', '/api/system/status'], ([, url]: [string, string]) => fetchStatus(url), {
-    refreshInterval: SYSTEM_STATUS_REFRESH_MS,
-    revalidateOnFocus: false,
-  });
+  const { data, error, isLoading, mutate } = useSystemCard<Checked>('status', ([, url]: readonly [string, string]) => fetchStatus(url));
 
   return (
     <Card aria-labelledby="gateway-status-title" role="region" data-system-card="gateway" tabIndex={-1} className="p-5 focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
@@ -42,10 +39,9 @@ export function GatewayStatusCard() {
         <div>
           <h2 id="gateway-status-title" className="font-display text-base font-semibold text-fg">Gateway</h2>
           <p className="mt-0.5 text-xs text-fg-muted">
-            {data ? <>Checked at <time dateTime={new Date(data.receivedAt).toISOString()}>{formatDateTime(new Date(data.receivedAt))}</time> (this browser’s clock)</> : 'Liveness and readiness probes'}
+            {data ? <>{error ? 'Last successful check at' : 'Checked at'} <time dateTime={new Date(data.receivedAt).toISOString()}>{formatDateTime(new Date(data.receivedAt))}</time> (this browser’s clock)</> : 'Liveness and readiness probes'}
           </p>
         </div>
-        {data && <Button size="sm" onClick={() => void mutate()}>Check again</Button>}
       </div>
 
       {error ? (

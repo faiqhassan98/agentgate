@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import useSWR from 'swr';
+import { usePollWhileFailing } from '@/lib/usePoll';
 import { fetchJson, FetchError } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
 import { isGatewayUnreachable } from '@/lib/gatewayErrors';
@@ -131,7 +132,9 @@ function HeadFacts({ status }: { status: ChainStatus }) {
 export function ChainStatusBanner() {
   const { data, error, mutate } = useSWR<Checked>('/api/audit/chain-status', fetchChain, {
     refreshInterval: CHAIN_REFRESH_MS,
+    shouldRetryOnError: false,
   });
+  usePollWhileFailing(error, () => mutate(), CHAIN_REFRESH_MS);
 
   // "Check again" / "Retry": one check at a time (synchronous guard). The
   // button stays mounted and focused, says "Checking…", and the result on
@@ -207,6 +210,8 @@ export function ChainStatusBanner() {
       title = 'Chain status unavailable';
       body = error instanceof FetchError && error.sessionEnded
         ? <p>Your session has ended, so the chain head can&apos;t be checked. Nothing here counts as a pass. Sign in again to check it.</p>
+        : error instanceof FetchError && error.status === 429
+        ? <p>The gateway is busy, so the head check didn&apos;t run. Nothing here counts as a pass. It will try again shortly.</p>
         : error && isGatewayUnreachable(error)
         ? <p>Can&apos;t reach the Pactra gateway, so the chain head can&apos;t be checked. Nothing here counts as a pass.</p>
         : (

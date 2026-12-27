@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import useSWR from 'swr';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { CopyButton } from '@/components/ui/CopyButton';
@@ -10,6 +9,7 @@ import { Shimmer } from '@/components/ui/Shimmer';
 import { fetchJson } from '@/lib/fetchJson';
 import { keyFingerprint } from '@/lib/keyFingerprint';
 import type { ReceiptKey } from '@/lib/system';
+import { useSystemCard } from './SystemRefresh';
 
 function Fingerprint({ pem }: { pem: string }) {
   const [fp, setFp] = useState<string | null | undefined>(undefined);
@@ -30,9 +30,7 @@ function Fingerprint({ pem }: { pem: string }) {
 
 /** The gateway's receipt signing public keys, with fingerprints to compare out of band. */
 export function ReceiptKeysCard() {
-  const { data, error, isLoading, mutate } = useSWR<{ keys: ReceiptKey[] }>('/api/receipt-keys', (url: string) => fetchJson<{ keys: ReceiptKey[] }>(url), {
-    revalidateOnFocus: false,
-  });
+  const { data, error, isLoading, mutate, lastOkAt } = useSystemCard<{ keys: ReceiptKey[] }>('receiptKeys', (url: string) => fetchJson<{ keys: ReceiptKey[] }>(url));
 
   return (
     <Card role="region" aria-labelledby="receipt-keys-title" data-system-card="receipt-keys" tabIndex={-1} className="p-5 focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
@@ -42,7 +40,7 @@ export function ReceiptKeysCard() {
         so to trust a receipt independently, compare a fingerprint with one you got another way.
       </p>
       {error ? (
-        <div className="mt-3"><LoadError compact title="Couldn’t load the receipt signing keys." error={error} onRetry={() => void mutate()}
+        <div className="mt-3"><LoadError compact title="Couldn’t load the receipt signing keys." error={error} onRetry={() => void mutate()} lastOkAt={lastOkAt}
           focusTarget={() => document.querySelector<HTMLElement>('[data-system-card="receipt-keys"]')} /></div>
       ) : isLoading || !data ? (
         <div className="mt-4 space-y-2" aria-hidden="true"><Shimmer className="h-12 w-full" /></div>

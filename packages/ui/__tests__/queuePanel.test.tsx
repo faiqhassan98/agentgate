@@ -1,8 +1,7 @@
 import { render, screen, waitFor, within, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
-import { SWRConfig, useSWRConfig } from 'swr';
-import { unstable_serialize } from 'swr/infinite';
+import { SWRConfig } from 'swr';
 import type { ReactNode } from 'react';
 
 vi.mock('next/navigation', () => ({
@@ -14,22 +13,22 @@ vi.mock('next/link', () => ({
 }));
 let mockPath = '/';
 
-import { RunsTable, queueKey } from '@/components/queue/RunsTable';
+import { RunsTable } from '@/components/queue/RunsTable';
 import { AUTO_CLOSE_MS } from '@/components/queue/ActionDetailPanel';
 import { RunRow } from '@/components/queue/RunRow';
 import { HistoryTable } from '@/components/history/HistoryTable';
 import { Sidebar, PENDING_COUNT_REFRESH_MS } from '@/components/layout/Sidebar';
 import { ToastProvider } from '@/components/ui/Toast';
 import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
+import { pollTick } from './helpers/poll';
 
 // Step 2: queue rows, reusable states, the sidebar count and the decision panel.
 
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 
-let refreshQueue: () => Promise<unknown> = async () => {};
+// One run of the queue's 5 s poll.
+const refreshQueue = pollTick;
 function Refresher() {
-  const { mutate } = useSWRConfig();
-  refreshQueue = () => mutate(unstable_serialize(queueKey));
   return null;
 }
 
@@ -271,6 +270,62 @@ describe('sidebar pending count', () => {
     queue = [run(1)];
     await act(async () => { await vi.advanceTimersByTimeAsync(PENDING_COUNT_REFRESH_MS + 100); });
     await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 1 pending'));
+  });
+});
+
+describe('sidebar pending count when a refresh fails', () => {
+  const queueLink = () => within(screen.getByRole('complementary', { name: 'Sidebar' })).getByRole('link', { name: /^Queue/ });
+
+  it('keeps the last count, marked "?" and "not up to date", until a refresh succeeds', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+    render(<SWRConfig value={SWR_TEST_CONFIG}><ToastProvider><Sidebar /></ToastProvider></SWRConfig>);
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 3 pending'));
+
+    runsResponse = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(PENDING_COUNT_REFRESH_MS + 100); });
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 3? pending, not up to date'));
+    const badge = queueLink().querySelector('[data-pending-count]')!;
+    expect(badge).toHaveAttribute('data-stale');
+    expect(badge).toHaveAttribute('title', 'Not up to date: the last refresh failed');
+
+    // SWR's own interval pauses while a key is failing; the count keeps polling at its usual pace anyway.
+    runsResponse = null;
+    await pollTick();
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 3 pending'));
+    expect(queueLink().querySelector('[data-pending-count]')).not.toHaveAttribute('data-stale');
+  });
+});
+
+describe('the open panel while the queue refreshes', () => {
+  it('says when its run\'s status can\'t be refreshed; Approve and Reject still work', async () => {
+    const user = userEvent.setup();
+    render(<Page><RunsTable /></Page>);
+    const dialog = await openRun(user, 1);
+    expect(dialog.querySelector('[data-refresh-failed]')).toBeNull();
+
+    runsResponse = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
+    await refreshQueue();
+    const notice = await waitFor(() => { const el = dialog.querySelector('[data-refresh-failed]'); expect(el).not.toBeNull(); return el!; });
+    expect(notice).toHaveTextContent("Couldn't refresh this run's status, so it may have changed. Approve and Reject still check with the gateway.");
+    expect(notice.closest('[data-panel-live]')).not.toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled();
+
+    runsResponse = null;
+    await refreshQueue();
+    await waitFor(() => expect(dialog.querySelector('[data-refresh-failed]')).toBeNull());
+  });
+
+  it('announces a change in votes made by someone else', async () => {
+    queue[2] = run(3, { quorum_threshold: 3, votes_so_far: 1 });
+    const user = userEvent.setup();
+    render(<Page><RunsTable /></Page>);
+    const dialog = await openRun(user, 3);
+    expect(dialog.querySelector('[data-vote-news]')).toBeNull();
+
+    queue[2] = run(3, { quorum_threshold: 3, votes_so_far: 2 });
+    await refreshQueue();
+    await waitFor(() => expect(dialog.querySelector('[data-vote-news]')).toHaveTextContent('Votes now 2 of 3.'));
+    expect(dialog.querySelector('[data-vote-news]')!.closest('[data-panel-live]')).not.toBeNull();
   });
 });
 

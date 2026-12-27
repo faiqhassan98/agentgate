@@ -10,6 +10,8 @@ interface Options {
   itemSelector: string;
   /** Rows currently shown. */
   count: number;
+  /** What the announcement calls "shown", if not `count` (the Queue leaves out runs held in place after they left). */
+  shownCount?: number;
   /** A requested page hasn't arrived yet. */
   pending: boolean;
   /** The last request failed (an error box with Retry is showing). */
@@ -29,7 +31,7 @@ interface Options {
  *  - If the request fails the button goes away, so focus moves to Retry.
  *  - `announcement` is for an always-present polite live region.
  */
-export function useLoadMore({ containerRef, itemSelector, count, pending, failed, load, noun }: Options) {
+export function useLoadMore({ containerRef, itemSelector, count, shownCount, pending, failed, load, noun }: Options) {
   const guard = useRef(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   /** Set by a press: the last row's element and the count before it. */
@@ -69,10 +71,11 @@ export function useLoadMore({ containerRef, itemSelector, count, pending, failed
     if (added > 0 && firstNew && focusWasOurs) focusEl(firstNew);
     else if (focusIsLost()) focusEl(buttonRef.current ?? root);
     const [one, many] = noun;
+    const shown = shownCount ?? count;
     setAnnouncement(added > 0
-      ? `${added} more ${added === 1 ? one : many} loaded, ${count} shown.`
-      : `No more ${many} loaded, ${count} shown.`);
-  }, [pending, failed, count, containerRef, itemSelector, noun]);
+      ? `${added} more ${added === 1 ? one : many} loaded, ${shown} shown.`
+      : `No more ${many} loaded, ${shown} shown.`);
+  }, [pending, failed, count, shownCount, containerRef, itemSelector, noun]);
 
   return { onLoadMore, buttonRef, announcement, busy: pending && !failed };
 }

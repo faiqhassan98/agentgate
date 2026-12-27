@@ -16,6 +16,7 @@ import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { Spinner } from '@/components/ui/Spinner';
 import { SystemStatusStrip } from './SystemStatusStrip';
 import useSWR from 'swr';
+import { usePollWhileFailing } from '@/lib/usePoll';
 import { QUEUE_PAGE_SIZE, QUEUE_URL, fetchRunsPage, type RunsPage } from '@/lib/queuePage';
 
 /** How often the sidebar's pending count refreshes, on every page. */
@@ -23,16 +24,20 @@ export const PENDING_COUNT_REFRESH_MS = 15_000;
 
 /**
  * Pending approvals for the sidebar: exact when the queue fits on its first
- * page, "25+" when there is a next page, nothing while loading or on error.
+ * page, "25+" when there is a next page, nothing while loading or when it
+ * never loaded. If a refresh fails, the last count stays, marked "?" and
+ * spoken as not up to date, rather than vanishing (which reads as none pending).
  * Uses the Queue table's page-1 key, so on the Queue page it shares its cache.
  */
-function usePendingCount(): { text: string; spoken: string } | null {
-  const { data, error } = useSWR<RunsPage>(QUEUE_URL, fetchRunsPage, { refreshInterval: PENDING_COUNT_REFRESH_MS });
-  if (error || !data || !Array.isArray(data.data?.runs)) return null;
+function usePendingCount(): { text: string; spoken: string; stale: boolean } | null {
+  const { data, error, mutate } = useSWR<RunsPage>(QUEUE_URL, fetchRunsPage, { refreshInterval: PENDING_COUNT_REFRESH_MS, shouldRetryOnError: false });
+  usePollWhileFailing(error, () => mutate(), PENDING_COUNT_REFRESH_MS);
+  if (!data || !Array.isArray(data.data?.runs)) return null;
+  const stale = error !== undefined;
   const n = data.data.runs.length;
-  if (data.data.next_cursor) return { text: `${QUEUE_PAGE_SIZE}+`, spoken: `more than ${QUEUE_PAGE_SIZE} pending` };
-  if (n === 0) return null;
-  return { text: String(n), spoken: `${n} pending` };
+  if (data.data.next_cursor) return { text: `${QUEUE_PAGE_SIZE}+`, spoken: `more than ${QUEUE_PAGE_SIZE} pending`, stale };
+  if (n === 0) return stale ? { text: '0', spoken: 'none pending', stale } : null;
+  return { text: String(n), spoken: `${n} pending`, stale };
 }
 
 const COLLAPSED_KEY = 'pactra.sidebar.collapsed';
@@ -107,7 +112,7 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
                 // Collapsed, the only visible text is the count badge, so the name
                 // spells it out. Expanded, the name comes from the visible text
                 // ("Queue 3") plus a hidden " pending" (WCAG 2.5.3, label in name).
-                aria-label={collapsed && href === '/' && pending ? `${label}, ${pending.spoken}` : undefined}
+                aria-label={collapsed && href === '/' && pending ? `${label}, ${pending.spoken}${pending.stale ? ', not up to date' : ''}` : undefined}
                 title={collapsed ? label : undefined}
                 onClick={(e) => {
                   if (isPlainNavClick(e, href, pathname)) show();
@@ -123,8 +128,8 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
                 <span className={cn('relative', active ? 'text-brand-magenta' : 'text-fg-subtle')}>
                   {icon}
                   {href === '/' && pending && collapsed && (
-                    <span aria-hidden="true" data-pending-count className="absolute -right-2.5 -top-2 rounded-full bg-brand-violet px-1 text-[10px] font-semibold leading-4 text-white">
-                      {pending.text}
+                    <span aria-hidden="true" data-pending-count data-stale={pending.stale || undefined} className="absolute -right-2.5 -top-2 rounded-full bg-brand-violet px-1 text-[10px] font-semibold leading-4 text-white">
+                      {pending.text}{pending.stale && '?'}
                     </span>
                   )}
                 </span>
@@ -132,8 +137,10 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
                 {href === '/' && pending && !collapsed && (
                   <>
                     {' '}
-                    <span data-pending-count className="ml-auto rounded-full bg-brand-violet/15 px-1.5 text-[11px] font-semibold tabular-nums leading-5 text-brand-violet">
-                      {pending.text}<span className="sr-only"> pending</span>
+                    <span data-pending-count data-stale={pending.stale || undefined} title={pending.stale ? 'Not up to date: the last refresh failed' : undefined}
+                      className="ml-auto rounded-full bg-brand-violet/15 px-1.5 text-[11px] font-semibold tabular-nums leading-5 text-brand-violet">
+                      {/* Out of date: a question mark, not colour alone. */}
+                      {pending.text}{pending.stale && '?'}<span className="sr-only">{pending.stale ? ' pending, not up to date' : ' pending'}</span>
                     </span>
                   </>
                 )}

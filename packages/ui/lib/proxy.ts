@@ -45,7 +45,9 @@ export async function passThroughJson(res: Response): Promise<NextResponse> {
   const { status, body } = await readGatewayJson(res);
   if (body === null) return jsonNoStore(502, { error: 'GATEWAY_BAD_RESPONSE' });
   if (status === 401) return jsonNoStore(502, { error: 'GATEWAY_AUTH_FAILED' });
-  return jsonNoStore(status, body);
+  // "Try again later": keep the gateway's (or the UI gate's) hint.
+  const retryAfter = status === 429 ? res.headers.get('retry-after') : null;
+  return jsonNoStore(status, body, retryAfter ? { 'Retry-After': retryAfter } : undefined);
 }
 
 /** Request body of a state-changing route; null when it isn't valid JSON. */

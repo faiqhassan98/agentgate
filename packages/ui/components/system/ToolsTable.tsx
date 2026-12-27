@@ -1,6 +1,5 @@
 'use client';
 
-import useSWR from 'swr';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { LoadError } from '@/components/ui/LoadError';
@@ -11,11 +10,10 @@ import { fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
 import { ACTION_CLASS_TONE, RISK_SHORT, RISK_TONE, isActionClass } from '@/lib/runDisplay';
 import { breakerVerdict, type CatalogResponse, type CircuitBreaker } from '@/lib/system';
+import { SYSTEM_REFRESH_MS, useSystemCard } from './SystemRefresh';
 
-export const BREAKERS_REFRESH_MS = 30_000;
-
-/** Own SWR key: the sidebar strip reads the same route with a fetcher that doesn't throw. */
-const BREAKERS_KEY = ['system-breakers', '/api/circuit-breakers'] as const;
+/** Same cycle as every System health card (the catalog too, so an outage shows at once). */
+export const BREAKERS_REFRESH_MS = SYSTEM_REFRESH_MS;
 
 interface Row { name: string; inCatalog: boolean; actionClass?: string; riskTier?: number; breaker?: CircuitBreaker }
 
@@ -46,11 +44,11 @@ function BreakerCell({ b }: { b?: CircuitBreaker }) {
 
 /** Catalog tools with their circuit-breaker state. Read-only; no allowlists (the approver catalog has none). */
 export function ToolsTable() {
-  const catalog = useSWR<CatalogResponse>('/api/catalog', (url: string) => fetchJson<CatalogResponse>(url), { revalidateOnFocus: false });
-  const breakers = useSWR<{ circuit_breakers: CircuitBreaker[] }>(BREAKERS_KEY, ([, url]: readonly [string, string]) => fetchJson<{ circuit_breakers: CircuitBreaker[] }>(url), {
-    refreshInterval: BREAKERS_REFRESH_MS,
-    revalidateOnFocus: false,
-  });
+  const catalog = useSystemCard<CatalogResponse>('catalog', (url: string) => fetchJson<CatalogResponse>(url));
+  // Own SWR key: the sidebar strip reads the same route with a fetcher that doesn't throw.
+  const breakers = useSystemCard<{ circuit_breakers: CircuitBreaker[] }>('breakers', ([, url]: readonly [string, string]) => fetchJson<{ circuit_breakers: CircuitBreaker[] }>(url));
+  // Old breaker states are never shown as current: an error replaces the table, and says when it last loaded.
+  const lastOkAt = catalog.lastOkAt !== null && breakers.lastOkAt !== null ? Math.min(catalog.lastOkAt, breakers.lastOkAt) : null;
 
   const error = catalog.error ?? breakers.error;
   const retry = () => { void catalog.mutate(); void breakers.mutate(); };
@@ -62,7 +60,8 @@ export function ToolsTable() {
     <section aria-labelledby="tools-title" data-system-card="tools" tabIndex={-1} className="space-y-3 rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 id="tools-title" className="font-display text-base font-semibold text-fg">Tools and circuit breakers</h2>
-        {catalog.data && (
+        {/* Hidden while a refresh fails: "0 blocking" from before an outage must not read as current. */}
+        {catalog.data && !error && (
           <p className="min-w-0 max-w-full text-xs text-fg-muted">
             {/* A version can be a 64-character hash with no break points: let it break anywhere. */}
             Catalog version <code data-catalog-version className="font-mono text-fg [overflow-wrap:anywhere]">{catalog.data.catalog_version ?? 'not set'}</code>
@@ -73,7 +72,7 @@ export function ToolsTable() {
       </div>
 
       {error ? (
-        <Card><LoadError title="Couldn’t load the tools and circuit breakers." error={error} onRetry={retry}
+        <Card><LoadError title="Couldn’t load the tools and circuit breakers." error={error} onRetry={retry} lastOkAt={lastOkAt}
           focusTarget={() => document.querySelector<HTMLElement>('[data-system-card="tools"]')} /></Card>
       ) : loading ? (
         <Card className="space-y-3 p-5" aria-hidden="true">

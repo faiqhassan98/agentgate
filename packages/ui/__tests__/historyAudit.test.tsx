@@ -2,7 +2,6 @@ import { render, screen, waitFor, within, act, fireEvent } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig, useSWRConfig } from 'swr';
-import { unstable_serialize } from 'swr/infinite';
 import type { ReactNode } from 'react';
 
 let mockSearch = '';
@@ -16,27 +15,29 @@ vi.mock('next/link', () => ({
   default: ({ href, children, ...rest }: { href: string; children: ReactNode }) => <a href={href} {...rest}>{children}</a>,
 }));
 
-import { HistoryTable, historyKeyFor } from '@/components/history/HistoryTable';
+import { HistoryTable } from '@/components/history/HistoryTable';
 import { HistoryDetailPanel } from '@/components/history/HistoryDetailPanel';
 import { ChainStatusBanner, CHAIN_FRESH_MS } from '@/components/audit/ChainStatusBanner';
 import { AuditTable } from '@/components/audit/AuditTable';
 import { AuditFilters } from '@/components/audit/AuditFilters';
-import { StableHistory, type HistoryRun, type HistoryResponse } from '@/lib/historyRuns';
+import { StableHistory, historyUrl, type HistoryRun, type HistoryResponse } from '@/lib/historyRuns';
 import { stateTone } from '@/lib/runDisplay';
 import { formatDateTime } from '@/lib/datetime';
 import { reasonText } from '@/lib/escalation';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
+import { pollTick } from './helpers/poll';
 
 // Step 3: History and Audit log.
 
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 
-let refreshAll: () => Promise<unknown> = async () => {};
+// History's page 1 poll (5 s).
+let pollHead: () => Promise<unknown> = async () => {};
 function Refresher() {
   const { mutate } = useSWRConfig();
-  refreshAll = () => mutate(unstable_serialize(historyKeyFor('all')));
+  pollHead = () => mutate(historyUrl('all'));
   return null;
 }
 function Page({ children }: { children: ReactNode }) {
@@ -176,13 +177,18 @@ describe('History list', () => {
 
     await user.click(screen.getByRole('button', { name: `Open create_issue decision for agent-${pad(5)}` }));
     const dialog = await screen.findByRole('dialog', { name: 'create_issue' });
+    // The pointer is over the panel now, not the list (the list would hold new rows).
+    await user.hover(dialog);
 
     // 30 new decisions: more than a page. The two loaded pages now hold only
     // new runs and five old ones; the other 25 old rows are past them.
     decided = decided.concat(Array.from({ length: 30 }, (_, i) => hrun(100 + i)));
-    await act(async () => { await refreshAll(); });
-
     const newOnes = newestFirst(Array.from({ length: 30 }, (_, i) => 100 + i));
+    // The 5 s poll reads page 1 only: the 25 newest go on top.
+    await act(async () => { await pollHead(); });
+    await waitFor(() => expect(shown()).toEqual([...newOnes.slice(0, 25), ...before]));
+    // The full refresh (60 s) brings the other 5, which go with them, above the older rows.
+    await pollTick();
     await waitFor(() => expect(shown()).toEqual([...newOnes, ...before]));
     expect(screen.getByRole('dialog', { name: 'create_issue' })).toBe(dialog);
   });
@@ -536,20 +542,27 @@ describe('Audit table', () => {
     // Open event 5 too (by click).
     await user.click(screen.getByRole('button', { name: 'Event 5 details' }));
 
-    // A new event + the 30s refresh: page 1 is now [6, 5]; 5 is still open.
+    // A new event + the 30s refresh of page 1 ([6, 5]). Focus and pointer are
+    // on the log, so 6 waits above it; nothing moves and 4 and 5 stay open.
     log.push(6);
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    const showNew = await screen.findByRole('button', { name: 'Show 1 new event' });
+    expect(screen.queryByText('tool-6')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Event 4 details' })).toHaveAttribute('aria-expanded', 'true');
+    await user.click(showNew);
     await screen.findByText('tool-6');
+    expect(screen.getByRole('button', { name: 'Event 6 details' })).toHaveFocus();
     expect(screen.getByRole('button', { name: 'Event 5 details' })).toHaveAttribute('aria-expanded', 'true');
     expect(document.querySelector('[data-detail-for="5"]')).not.toBeNull();
-    expect(screen.queryByRole('button', { name: 'Event 4 details' })).toBeNull(); // moved to page 2
+    // Page 1's earlier copy is kept until the full refresh, so 4 stays, still open.
+    expect(screen.getByRole('button', { name: 'Event 4 details' })).toHaveAttribute('aria-expanded', 'true');
 
-    // Load more brings 4 back, still open; another row opens with Space.
+    // Load more brings the next page; 4 and 5 still open, each shown once; another row opens with Space.
     await user.click(screen.getByRole('button', { name: 'Load more' }));
-    const t4 = await screen.findByRole('button', { name: 'Event 4 details' });
-    expect(t4).toHaveAttribute('aria-expanded', 'true');
+    const t3 = await screen.findByRole('button', { name: 'Event 3 details' });
+    expect(screen.getAllByRole('button', { name: 'Event 4 details' })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Event 4 details' })).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByRole('button', { name: 'Event 5 details' })).toHaveAttribute('aria-expanded', 'true');
-    const t3 = screen.getByRole('button', { name: 'Event 3 details' });
     t3.focus();
     await user.keyboard(' ');
     expect(t3).toHaveAttribute('aria-expanded', 'true');

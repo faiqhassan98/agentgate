@@ -2,7 +2,6 @@ import { render, screen, waitFor, within, act, fireEvent } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig, useSWRConfig } from 'swr';
-import { unstable_serialize } from 'swr/infinite';
 import { ThemeProvider } from 'next-themes';
 import type { ReactNode } from 'react';
 
@@ -17,24 +16,26 @@ vi.mock('next/link', () => ({
   default: ({ href, children, ...rest }: { href: string; children: ReactNode }) => <a href={href} {...rest}>{children}</a>,
 }));
 
-import { RunsTable, queueKey } from '@/components/queue/RunsTable';
-import { HistoryTable, historyKeyFor } from '@/components/history/HistoryTable';
+import { RunsTable } from '@/components/queue/RunsTable';
+import { HistoryTable } from '@/components/history/HistoryTable';
 import { AppChrome } from '@/components/layout/AppChrome';
 import { BrandLoaderProvider } from '@/components/brand/BrandLoaderProvider';
 import { ToastProvider } from '@/components/ui/Toast';
 import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
 import { resetLoadedRuns } from '@/lib/loadedRuns';
+import { historyUrl } from '@/lib/historyRuns';
+import { pollTick, leaveTable } from './helpers/poll';
 
 // Round 1: keyboard triage (j/k, Enter, ?) and the command palette.
 
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 
-let refreshQueue: () => Promise<unknown> = async () => {};
+// One run of the queue's 5 s poll; History's page 1 poll.
+const refreshQueue = pollTick;
 let refreshHistory: () => Promise<unknown> = async () => {};
 function Refresher() {
   const { mutate } = useSWRConfig();
-  refreshQueue = () => mutate(unstable_serialize(queueKey));
-  refreshHistory = () => mutate(unstable_serialize(historyKeyFor('all')));
+  refreshHistory = () => mutate(historyUrl('all'));
   return null;
 }
 
@@ -226,7 +227,7 @@ describe('keyboard triage', () => {
     expect(posts()).toEqual([]);
   });
 
-  it('Queue: a live refresh that adds rows above keeps the same row selected', async () => {
+  it('Queue: a live refresh that adds and removes rows keeps the same row selected', async () => {
     const user = userEvent.setup();
     await renderQueue();
     await user.keyboard('jj');
@@ -235,10 +236,15 @@ describe('keyboard triage', () => {
     queue = [run(9, { created_at: iso(-120_000) }), run(2), run(3)];
     audit[uuid(9)] = escalated(uuid(9));
     await act(async () => { await refreshQueue(); });
-    await waitFor(() => expect(rowIds()).toEqual([uuid(9), uuid(2), uuid(3)]));
+    // Focus is on the table: run 1 keeps its place, marked; the new run is added at the end.
+    await waitFor(() => expect(rowIds()).toEqual([uuid(1), uuid(2), uuid(3), uuid(9)]));
+    expect(document.querySelector(`[data-row-open="${uuid(1)}"]`)!.closest('tr')).toHaveAttribute('data-departed');
     expect(focusedRow()).toBe(uuid(2));
     await user.keyboard('j');
     expect(focusedRow()).toBe(uuid(3));
+    // Once focus and pointer leave, the list takes the server's order.
+    await leaveTable();
+    await waitFor(() => expect(rowIds()).toEqual([uuid(9), uuid(2), uuid(3)]));
   });
 
   it('History: new decisions on top keep the selected row selected', async () => {
@@ -251,8 +257,15 @@ describe('keyboard triage', () => {
     const selected = focusedRow();
     history = [run(7, { current_state: 'rejected', updated_at: iso(0) }), run(8, { current_state: 'executed', updated_at: iso(-1) }), ...history];
     await act(async () => { await refreshHistory(); });
-    await waitFor(() => expect(rowIds()).toHaveLength(5));
+    // Focus is on the list: the new decisions wait above it; nothing moves.
+    expect(await screen.findByRole('button', { name: 'Show 2 new decisions' })).toBeInTheDocument();
+    expect(rowIds()).toHaveLength(3);
     expect(focusedRow()).toBe(selected);
+    await user.keyboard('j');
+    expect(focusedRow()).toBe(rowIds()[2]);
+    // Once focus and pointer leave, they go on top.
+    await leaveTable();
+    await waitFor(() => expect(rowIds()).toEqual(history.map(r => r.id)));
   });
 
   it('? shows the shortcuts (none approves or rejects); Esc closes it and focus goes back', async () => {

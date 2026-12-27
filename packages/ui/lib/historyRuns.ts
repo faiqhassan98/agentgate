@@ -1,4 +1,4 @@
-import { fetchJson } from './fetchJson';
+import { fetchJsonShared } from './fetchJson';
 
 export interface HistoryRun {
   id: string;
@@ -43,7 +43,10 @@ export const OUTCOME_CHIPS = [
 export type OutcomeChip = typeof OUTCOME_CHIPS[number]['id'];
 
 export const HISTORY_PAGE_SIZE = 25;
+/** Page 1, where new decisions land. */
 export const HISTORY_REFRESH_MS = 10_000;
+/** Every loaded page (a run that changed state further down). */
+export const HISTORY_FULL_REFRESH_MS = 60_000;
 
 export function historyUrl(chip: OutcomeChip, cursor?: string): string {
   const def = OUTCOME_CHIPS.find(c => c.id === chip) ?? OUTCOME_CHIPS[0];
@@ -51,7 +54,7 @@ export function historyUrl(chip: OutcomeChip, cursor?: string): string {
   return cursor ? `${url}&cursor=${encodeURIComponent(cursor)}` : url;
 }
 
-export const fetchHistoryPage = (url: string) => fetchJson<HistoryResponse>(url);
+export const fetchHistoryPage = (url: string) => fetchJsonShared<HistoryResponse>(url);
 
 /** When the run's decision was made; runs with no approve/reject decision show updated_at. */
 export function decisionTime(run: HistoryRun): string {
@@ -71,8 +74,10 @@ function after(a: HistoryRun, b: HistoryRun): boolean {
 /**
  * Keeps the History list steady while it refreshes:
  * - a row keeps the place where it first appeared;
- * - runs newer than anything seen so far go on top (new decisions), runs
- *   older than that go at the bottom (Load more);
+ * - a run not seen before goes just above the first row on screen that is
+ *   older than it: new decisions on top, Load more at the bottom, and newer
+ *   decisions that arrive in two parts (page 1 polled first, later pages at
+ *   the full refresh) still end up together, in order, above the older rows;
  * - a row already shown takes the latest data the server sent for it;
  * - a row the server no longer returns stays (with its last data) when newer
  *   decisions pushed it past the loaded pages. It only leaves a single-state
@@ -81,11 +86,9 @@ function after(a: HistoryRun, b: HistoryRun): boolean {
  * One instance per chip; a chip change starts a fresh list.
  */
 export class StableHistory {
-  private rank = new Map<string, number>();
+  /** Ids in display order. */
+  private order: string[] = [];
   private known = new Map<string, HistoryRun>();
-  private top = 0;
-  private bottom = 0;
-  private newest: HistoryRun | null = null;
 
   constructor(private readonly singleState: boolean) {}
 
@@ -100,13 +103,14 @@ export class StableHistory {
       }
     }
 
-    const fresh = fetched.filter(r => !this.rank.has(r.id));
-    const newer = this.newest ? fresh.filter(r => after(r, this.newest!)) : [];
-    const older = fresh.filter(r => !newer.includes(r));
-    // Newest decision ends up on top: assign upward from the oldest of the batch.
-    for (const r of [...newer].reverse()) this.rank.set(r.id, --this.top);
-    for (const r of older) this.rank.set(r.id, this.bottom++);
-    for (const r of fresh) if (!this.newest || after(r, this.newest)) this.newest = r;
+    // Newest first, so each new run lands below the new ones placed before it.
+    const fresh = fetched.filter(r => !this.known.has(r.id)).sort((a, b) => (after(a, b) ? -1 : after(b, a) ? 1 : 0));
+    for (const r of fresh) {
+      const at = this.order.findIndex(id => after(r, this.known.get(id)!));
+      if (at === -1) this.order.push(r.id);
+      else this.order.splice(at, 0, r.id);
+      this.known.set(r.id, r);
+    }
     for (const r of fetched) this.known.set(r.id, r);
 
     if (this.singleState && pages && pages.length > 0) {
@@ -117,13 +121,11 @@ export class StableHistory {
         // Inside the covered range (or everything was loaded) but missing: its
         // state is no longer this chip's state.
         const covered = !hasMore || (last !== undefined && after(run, last));
-        if (covered) {
-          this.known.delete(id);
-          this.rank.delete(id);
-        }
+        if (covered) this.known.delete(id);
       }
+      this.order = this.order.filter(id => this.known.has(id));
     }
 
-    return [...this.known.values()].sort((a, b) => this.rank.get(a.id)! - this.rank.get(b.id)!);
+    return this.order.map(id => this.known.get(id)!);
   }
 }

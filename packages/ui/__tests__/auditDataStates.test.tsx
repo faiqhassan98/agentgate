@@ -7,6 +7,7 @@ import type { HistoryRun } from '@/components/history/HistoryTable';
 import { ChainStatusBanner } from '@/components/audit/ChainStatusBanner';
 import { AuditTable } from '@/components/audit/AuditTable';
 import { AuditFilters, TEXT_FILTER_DEBOUNCE_MS } from '@/components/audit/AuditFilters';
+import { pollTick, leaveTable } from './helpers/poll';
 
 // AuditFilters reads ?correlation_id= from the URL.
 let mockSearch = '';
@@ -248,13 +249,21 @@ describe('AuditTable', () => {
       await screen.findByText('tool-3');
       expect(shownSeqs()).toEqual([5, 4, 3, 2]);
 
-      // Two new events arrive; the 30 s refresh runs.
+      // Two new events arrive; the 30 s page 1 refresh brings them. The pages
+      // already loaded stay as they were.
       log.push(6, 7);
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      // Load more moved focus to the first new row, so the new events wait above the log.
+      expect(await screen.findByRole('button', { name: 'Show 2 new events' })).toBeInTheDocument();
+      expect(shownSeqs()).toEqual([5, 4, 3, 2]);
+      await leaveTable();
       await screen.findByText('tool-7');
-      await waitFor(() => expect(shownSeqs()).toEqual([7, 6, 5, 4]));
+      await waitFor(() => expect(shownSeqs()).toEqual([7, 6, 5, 4, 3, 2]));
 
-      // Paging on from there continues exactly where the list ends.
+      // The full refresh re-reads the two loaded pages from the top ([7,6] [5,4]);
+      // Load more then continues exactly where the list ends.
+      await pollTick();
+      await waitFor(() => expect(shownSeqs()).toEqual([7, 6, 5, 4]));
       fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
       await waitFor(() => expect(shownSeqs()).toEqual([7, 6, 5, 4, 3, 2]));
       fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
