@@ -64,7 +64,9 @@ export function EvidenceSection({ correlationId, state, onExported, sectionLabel
                 ) : (
                   <p className="flex flex-wrap items-center gap-2" data-evidence-unsigned>
                     <Badge tone="warning">Unsigned</Badge>
-                    <span className="text-fg-muted">This gateway has no receipt signing key, so the bundle has no signature and nothing in it can be checked against one.</span>
+                    <span className="text-fg-muted">This gateway has no receipt signing key, so the bundle has no signature and nothing in it can be checked against one.
+                      The gateway’s verify-evidence command rejects it unless you pass <code className="font-mono">--allow-unsigned</code>,
+                      which only checks that the file agrees with itself: anyone who can edit it can make that pass.</span>
                   </p>
                 )}
               </div>

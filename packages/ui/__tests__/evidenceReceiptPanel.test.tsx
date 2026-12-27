@@ -156,6 +156,8 @@ describe('evidence bundle', () => {
     expect(downloads[0]!.name).toBe(`pactra-evidence-${APPROVED.receipt.correlation_id}-unsigned.json`);
     const status = section(dialog, 'evidence')!.querySelector('[data-evidence-status]')!;
     expect(status.querySelector('[data-evidence-unsigned]')).toHaveTextContent(/Unsigned.*no signature/);
+    // verify-evidence refuses unsigned bundles (BUNDLE_UNSIGNED) unless told otherwise.
+    expect(status.querySelector('[data-evidence-unsigned]')).toHaveTextContent(/verify-evidence command rejects it unless you pass --allow-unsigned/);
     expect(status).not.toHaveTextContent(/\bSigned\b/);
   });
 

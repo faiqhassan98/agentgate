@@ -284,6 +284,9 @@ async function createApprovedRun(): Promise<{ correlationId: string }> {
 // ---------------------------------------------------------------------------
 
 describe('runVerifyEvidence — tamper matrix', () => {
+  // makeValidBundle builds unsigned bundles so the per-run checks (chain links,
+  // receipts) are reached on their own; those tests pass allowUnsigned. An
+  // unsigned bundle without it fails with BUNDLE_UNSIGNED (see below).
   let keyFile: string;
 
   beforeAll(() => {
@@ -292,7 +295,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
 
   it('1. valid single-run bundle with key file → exit 0', () => {
     const bundle = makeValidBundle({});
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(0);
     const out = JSON.parse(result.output) as { ok: boolean; runs: number };
     expect(out.ok).toBe(true);
@@ -312,7 +315,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
       audit_events: events2,
       run_seq_nos: events2.map(e => e.seq_no),
     });
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(0);
     const out = JSON.parse(result.output) as { ok: boolean; runs: number };
     expect(out.ok).toBe(true);
@@ -322,7 +325,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
   it('3. receipt signature tampered → exit 1, SIG_INVALID', () => {
     const bundle = makeValidBundle({});
     bundle.runs[0]!.receipt!.signature = 'Z'.repeat(88);
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('SIG_INVALID');
@@ -331,7 +334,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
   it('4. receipt key_id changed to unknown → exit 1, SIG_KEY_NOT_FOUND', () => {
     const bundle = makeValidBundle({});
     bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, key_id: 'unknown-key' };
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('SIG_KEY_NOT_FOUND');
@@ -339,7 +342,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
 
   it('5. no --key-file, no --trust-embedded-keys → exit 1, NO_TRUSTED_KEY', () => {
     const bundle = makeValidBundle({});
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('NO_TRUSTED_KEY');
@@ -348,7 +351,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
   it('6. receipt.correlation_id changed → exit 1, RECEIPT_MISMATCH_CORRELATION_ID', () => {
     const bundle = makeValidBundle({});
     bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, correlation_id: 'wrong-id' };
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('RECEIPT_MISMATCH_CORRELATION_ID');
@@ -357,7 +360,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
   it('7. receipt.tool_name changed → exit 1, RECEIPT_MISMATCH_TOOL_NAME', () => {
     const bundle = makeValidBundle({});
     bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, tool_name: 'other_tool' };
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('RECEIPT_MISMATCH_TOOL_NAME');
@@ -366,7 +369,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
   it('8. receipt.catalog_version changed → exit 1, RECEIPT_MISMATCH_CATALOG_VERSION', () => {
     const bundle = makeValidBundle({});
     bundle.runs[0]!.receipt!.receipt = { ...bundle.runs[0]!.receipt!.receipt, catalog_version: 'v2' };
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('RECEIPT_MISMATCH_CATALOG_VERSION');
@@ -375,7 +378,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
   it('9. audit event_hash overwritten → exit 1, CHAIN_BREAK', () => {
     const bundle = makeValidBundle({});
     bundle.runs[0]!.audit_events[0]!.event_hash = 'e'.repeat(64);
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('CHAIN_BREAK');
@@ -384,7 +387,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
   it('10. audit seq_no gap → exit 1, CHAIN_GAP', () => {
     const bundle = makeValidBundle({ auditEventCount: 3 });
     bundle.runs[0]!.audit_events[1]!.seq_no = 99;
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('CHAIN_GAP');
@@ -392,14 +395,14 @@ describe('runVerifyEvidence — tamper matrix', () => {
 
   it('11. bundle with receipt null, clean chain → exit 0', () => {
     const bundle = makeValidBundle({ withReceipt: false });
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(0);
   });
 
   it('12. bundle with receipt null, chain break → exit 1, CHAIN_BREAK', () => {
     const bundle = makeValidBundle({ withReceipt: false });
     bundle.runs[0]!.audit_events[0]!.event_hash = 'f'.repeat(64);
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('CHAIN_BREAK');
@@ -407,7 +410,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
 
   it('13. bundle.v: 2 → exit 1, BUNDLE_VERSION', () => {
     const bundle = { ...makeValidBundle({}), v: 2 };
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('BUNDLE_VERSION');
@@ -423,7 +426,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
 
   it('15. --trust-embedded-keys with embedded key → exit 0, warning on stderr', () => {
     const bundle = makeValidBundle({});
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true, allowUnsigned: true });
     expect(result.exitCode).toBe(0);
     expect(result.warnings.some(w => w.includes('WARNING'))).toBe(true);
   });
@@ -436,7 +439,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
     // Write a key file with the right key_id but a different key
     const wrongKeyFile = join(tmpDir, `wrong-key-${randomUUID()}.pem`);
     writeFileSync(wrongKeyFile, `# key_id: rk1\n${wrongPem}`);
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: wrongKeyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: wrongKeyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('SIG_INVALID');
@@ -444,7 +447,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
 
   it('17. no receipt + --trust-embedded-keys → exit 0 (no sig check)', () => {
     const bundle = makeValidBundle({ withReceipt: false });
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile: null, trustEmbedded: true, allowUnsigned: true });
     expect(result.exitCode).toBe(0);
   });
 
@@ -548,7 +551,7 @@ describe('runVerifyEvidence — tamper matrix', () => {
     // The receipt remains validly signed, so SIG_INVALID is not reached; the cross-check fires first.
     const bundle = makeValidBundle({});
     bundle.runs[0]!.payload_hash = 'z'.repeat(64);
-    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(result.exitCode).toBe(1);
     const out = JSON.parse(result.output) as { ok: boolean; reason: string };
     expect(out.reason).toBe('RECEIPT_MISMATCH_PAYLOAD_HASH');
@@ -728,6 +731,64 @@ describe('runVerifyEvidence — concurrent interleaved runs', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Unsigned bundles: fail unless --allow-unsigned
+// ---------------------------------------------------------------------------
+
+describe('runVerifyEvidence — unsigned bundles', () => {
+  let keyFile: string;
+  beforeAll(() => { keyFile = writePubKeyFile(pubPem); });
+
+  /** A signed bundle with "signature" deleted (or nulled): nothing in it can be trusted. */
+  function stripped(how: 'delete' | 'null'): EvidenceBundle {
+    const bundle = makeSignedBundle({}) as Partial<EvidenceBundle>;
+    if (how === 'delete') delete bundle.signature; else bundle.signature = null;
+    return bundle as EvidenceBundle;
+  }
+
+  it.each(['delete', 'null'] as const)('signature removed (%s), even with --key-file → exit 1, BUNDLE_UNSIGNED', (how) => {
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(stripped(how)), keyFile, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.output)).toMatchObject({ ok: false, reason: 'BUNDLE_UNSIGNED' });
+  });
+
+  it('signature removed, with --trust-embedded-keys or no key at all → BUNDLE_UNSIGNED', () => {
+    for (const opts of [{ keyFile: null, trustEmbedded: true }, { keyFile: null, trustEmbedded: false }]) {
+      const result = runVerifyEvidence({ bundleFile: writeBundleFile(stripped('delete')), ...opts });
+      expect(result.exitCode).toBe(1);
+      expect(JSON.parse(result.output)).toMatchObject({ ok: false, reason: 'BUNDLE_UNSIGNED' });
+    }
+  });
+
+  it('a bundle exported unsigned (key_id null) → BUNDLE_UNSIGNED', () => {
+    const result = runVerifyEvidence({ bundleFile: writeBundleFile(makeValidBundle({ withReceipt: false })), keyFile: null, trustEmbedded: false });
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.output)).toMatchObject({ ok: false, reason: 'BUNDLE_UNSIGNED' });
+  });
+
+  it('--allow-unsigned → exit 0 with "signed": false and a warning; the other checks still run', () => {
+    const ok = runVerifyEvidence({ bundleFile: writeBundleFile(stripped('delete')), keyFile, trustEmbedded: false, allowUnsigned: true });
+    expect(ok.exitCode).toBe(0);
+    expect(JSON.parse(ok.output)).toEqual({ ok: true, signed: false, runs: 1, bundle_kind: 'single_run' });
+    expect(ok.warnings.join('\n')).toMatch(/WARNING: --allow-unsigned.*no signature/s);
+
+    const broken = makeValidBundle({});
+    broken.runs[0]!.audit_events[1]!.prev_event_hash = 'f'.repeat(64);
+    const bad = runVerifyEvidence({ bundleFile: writeBundleFile(broken), keyFile, trustEmbedded: false, allowUnsigned: true });
+    expect(bad.exitCode).toBe(1);
+    expect(JSON.parse(bad.output)).toMatchObject({ reason: 'CHAIN_BREAK' });
+  });
+
+  it('a signed bundle reports "signed": true, and --allow-unsigned changes nothing for it', () => {
+    for (const allowUnsigned of [false, true]) {
+      const result = runVerifyEvidence({ bundleFile: writeBundleFile(makeSignedBundle({})), keyFile, trustEmbedded: false, allowUnsigned });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.output)).toEqual({ ok: true, signed: true, runs: 1, bundle_kind: 'single_run' });
+      expect(result.warnings).toEqual([]);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Compiled CLI binary e2e (spawnSync)
 // ---------------------------------------------------------------------------
 
@@ -741,7 +802,7 @@ describe('verify-evidence compiled CLI e2e', () => {
   it('spawns CLI and exits 0 on a valid bundle with --key-file', () => {
     const bundle = makeValidBundle({ withReceipt: false }); // no receipt = no key needed for chain check
     const bundleFile = writeBundleFile(bundle);
-    const result = spawnSync('node', [DIST_CLI, bundleFile], {
+    const result = spawnSync('node', [DIST_CLI, bundleFile, '--allow-unsigned'], {
       encoding: 'utf8',
       timeout: 10_000,
     });
@@ -753,7 +814,7 @@ describe('verify-evidence compiled CLI e2e', () => {
   it('spawns CLI with receipt and --key-file → exits 0', () => {
     const bundle = makeValidBundle({});
     const bundleFile = writeBundleFile(bundle);
-    const result = spawnSync('node', [DIST_CLI, bundleFile, '--key-file', keyFile], {
+    const result = spawnSync('node', [DIST_CLI, bundleFile, '--allow-unsigned', '--key-file', keyFile], {
       encoding: 'utf8',
       timeout: 10_000,
     });
@@ -766,13 +827,31 @@ describe('verify-evidence compiled CLI e2e', () => {
     const bundle = makeValidBundle({});
     bundle.runs[0]!.receipt!.signature = 'B'.repeat(88);
     const bundleFile = writeBundleFile(bundle);
-    const result = spawnSync('node', [DIST_CLI, bundleFile, '--key-file', keyFile], {
+    const result = spawnSync('node', [DIST_CLI, bundleFile, '--allow-unsigned', '--key-file', keyFile], {
       encoding: 'utf8',
       timeout: 10_000,
     });
     expect(result.status).toBe(1);
     const out = JSON.parse(result.stdout) as { ok: boolean; reason: string };
     expect(out.reason).toBe('SIG_INVALID');
+  });
+
+  it('spawns CLI on an unsigned bundle → exits 1, BUNDLE_UNSIGNED; with --allow-unsigned → exits 0 with a warning', () => {
+    const bundleFile = writeBundleFile(makeValidBundle({ withReceipt: false }));
+    const refused = spawnSync('node', [DIST_CLI, bundleFile, '--key-file', keyFile], { encoding: 'utf8', timeout: 10_000 });
+    expect(refused.status).toBe(1);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ ok: false, reason: 'BUNDLE_UNSIGNED' });
+
+    const allowed = spawnSync('node', [DIST_CLI, bundleFile, '--allow-unsigned'], { encoding: 'utf8', timeout: 10_000 });
+    expect(allowed.status).toBe(0);
+    expect(JSON.parse(allowed.stdout)).toMatchObject({ ok: true, signed: false });
+    expect(allowed.stderr).toContain('WARNING: --allow-unsigned');
+  });
+
+  it('usage text names --allow-unsigned and BUNDLE_UNSIGNED', () => {
+    const result = spawnSync('node', [DIST_CLI], { encoding: 'utf8', timeout: 5_000 });
+    expect(result.stderr).toContain('--allow-unsigned');
+    expect(result.stderr).toContain('BUNDLE_UNSIGNED');
   });
 
   it('spawns CLI with no args → exits 2', () => {
@@ -787,7 +866,7 @@ describe('verify-evidence compiled CLI e2e', () => {
   it('spawns CLI with --trust-embedded-keys → exits 0, warning on stderr', () => {
     const bundle = makeValidBundle({ withReceipt: false });
     const bundleFile = writeBundleFile(bundle);
-    const result = spawnSync('node', [DIST_CLI, bundleFile, '--trust-embedded-keys'], {
+    const result = spawnSync('node', [DIST_CLI, bundleFile, '--allow-unsigned', '--trust-embedded-keys'], {
       encoding: 'utf8',
       timeout: 10_000,
     });

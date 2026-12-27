@@ -81,8 +81,9 @@ interface Props {
   /** Where focus goes when the panel closes (see useDialogFocus). */
   returnFocus?: () => HTMLElement | null;
   /**
-   * The run has left the queue: our own final approve/reject succeeded, or the
-   * gateway answered that it isn't pending. Not called for a 202 quorum vote.
+   * Refresh the queue: the run has left it (our own final approve/reject
+   * succeeded, or the gateway answered that it isn't pending), or an
+   * approve/reject couldn't be confirmed. Not called for a 202 quorum vote.
    */
   onQueueChanged?: () => void;
 }
@@ -209,6 +210,8 @@ function SuccessState({ kind }: { kind: 'approved' | 'rejected' }) {
   );
 }
 
+export const UNCONFIRMED_TEXT = "Couldn't confirm the request. Check the queue before trying again.";
+
 const STOPPING_CODES = new Set(['APPROVAL_EXPIRED', 'PAYLOAD_HASH_MISMATCH', 'CATALOG_CHANGED', 'PAYLOAD_INTEGRITY_FAILED', 'OUTCOME_UNKNOWN']);
 
 export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus, onQueueChanged }: Props) {
@@ -324,6 +327,16 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
     else if (code !== null && STOPPING_CODES.has(code)) setStopped(true);
   }
 
+  /**
+   * The request failed before we could read the gateway's answer (network
+   * error, a proxy page instead of JSON): it may or may not have been applied.
+   * Say so, and refresh the queue so the row shows what really happened.
+   */
+  function handleUnconfirmed() {
+    setActionError({ text: UNCONFIRMED_TEXT, code: null });
+    onQueueChanged?.();
+  }
+
   async function handleApprove(bindingHash: string) {
     setActionError(null);
     setPendingAction('approve');
@@ -343,6 +356,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       } else {
         handleFailure('Approve', await readErrorCode(res), res.status);
       }
+    } catch {
+      handleUnconfirmed();
     } finally {
       setPendingAction(null);
     }
@@ -364,6 +379,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       } else {
         handleFailure('Reject', await readErrorCode(res), res.status);
       }
+    } catch {
+      handleUnconfirmed();
     } finally {
       setPendingAction(null);
     }

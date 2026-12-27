@@ -422,6 +422,67 @@ test('purgeTerminalRuns purges past-retention terminal runs but never outcome_un
 });
 
 // ---------------------------------------------------------------------------
+// 7b. purgeTerminalRuns: a receipt or quorum votes don't block the purge
+// ---------------------------------------------------------------------------
+
+async function insertPastRetention(state: string): Promise<{ id: string; correlationId: string }> {
+  const { rows } = await admin.query<{ id: string; correlation_id: string }>(
+    `INSERT INTO action_runs
+       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+        payload_hash, current_state, risk_tier, retention_delete_at)
+     VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'test', 'write', 'purge-actor',
+             repeat('a',64), $1, 3, clock_timestamp() - interval '1 day')
+     RETURNING id, correlation_id`,
+    [state],
+  );
+  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id };
+}
+
+test('purgeTerminalRuns purges runs that have a receipt or quorum votes; the receipt outlives the run', async () => {
+  const withReceipt = await insertPastRetention('rejected');
+  await admin.query(
+    `INSERT INTO approval_receipts (correlation_id, decision, receipt_json, signature, key_id)
+     VALUES ($1, 'rejected', '{"v":1}'::jsonb, 'sig', 'k1')`,
+    [withReceipt.correlationId],
+  );
+  const withVotes = await insertPastRetention('executed');
+  await admin.query(
+    `INSERT INTO quorum_votes (action_run_id, approver_id, via, payload_hash)
+     VALUES ($1, 'approver-a', 'ui', repeat('a',64)), ($1, 'approver-b', 'slack', repeat('a',64))`,
+    [withVotes.id],
+  );
+  const plain = await insertPastRetention('expired');
+  const unknown = await insertPastRetention('outcome_unknown');
+
+  // Before the fix this threw 23503 (foreign_key_violation) and purged nothing.
+  await purgeTerminalRuns(gw, 30, 100);
+
+  const left = await admin.query<{ id: string }>(
+    `SELECT id FROM action_runs WHERE id = ANY($1::uuid[])`,
+    [[withReceipt.id, withVotes.id, plain.id, unknown.id]],
+  );
+  expect(left.rows.map(r => r.id)).toEqual([unknown.id]);
+
+  // The receipt stays (immutable, like the audit log); the votes go with their run.
+  const receipt = await admin.query(`SELECT 1 FROM approval_receipts WHERE correlation_id = $1`, [withReceipt.correlationId]);
+  expect(receipt.rows.length).toBe(1);
+  const votes = await admin.query(`SELECT 1 FROM quorum_votes WHERE action_run_id = $1`, [withVotes.id]);
+  expect(votes.rows.length).toBe(0);
+});
+
+test('every foreign key that references action_runs lets a run be purged', async () => {
+  // Any new table pointing at action_runs must cascade (or not reference it),
+  // or one row of it would make purgeTerminalRuns fail its whole batch.
+  const { rows } = await admin.query<{ table: string; confdeltype: string }>(
+    `SELECT conrelid::regclass::text AS table, confdeltype
+       FROM pg_constraint
+      WHERE contype = 'f' AND confrelid = 'action_runs'::regclass
+      ORDER BY 1`,
+  );
+  expect(rows).toEqual([{ table: 'quorum_votes', confdeltype: 'c' }]);
+});
+
+// ---------------------------------------------------------------------------
 // 8. API: GET /approval/:id returns 200 with status outcome_unknown
 // ---------------------------------------------------------------------------
 

@@ -6,13 +6,20 @@ import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
 import { BADGE_TONE } from '@/components/ui/Badge';
 import { SafeText } from '@/components/ui/SafeText';
+import { fetchJson } from '@/lib/fetchJson';
 import { breakerSummary, breakerVerdict, type CircuitBreaker } from '@/lib/system';
 
 interface CircuitBreakersResponse {
   circuit_breakers: CircuitBreaker[];
 }
 
-const fetcher = (url: string) => fetch(url).then(r => r.json()) as Promise<CircuitBreakersResponse>;
+// fetchJson throws on a non-2xx answer, so SWR keeps the last good data and
+// reports the error, instead of treating an error body as "no breakers".
+const fetcher = (url: string) => fetchJson<CircuitBreakersResponse>(url);
+
+function StaleNote({ text, className }: { text: string; className?: string }) {
+  return <p data-breaker-stale="" className={cn('text-xs text-fg-muted', className)}>{text}</p>;
+}
 
 function formatDate(iso: string | null): string {
   if (!iso) return '—';
@@ -68,19 +75,25 @@ interface Props {
 }
 
 export function SystemStatusStrip({ variant }: Props) {
-  const { data } = useSWR<CircuitBreakersResponse>('/api/circuit-breakers', fetcher, {
+  const { data, error } = useSWR<CircuitBreakersResponse>('/api/circuit-breakers', fetcher, {
     refreshInterval: 30000,
   });
 
   const breakers = data?.circuit_breakers ?? [];
-  if (breakers.length === 0) return null;
+  // A failed request keeps the last chips (SWR keeps data) and says so.
+  const stale = error === undefined ? null
+    : data ? "Couldn't refresh circuit-breaker status."
+    : "Couldn't load circuit-breaker status.";
+  if (breakers.length === 0 && stale === null) return null;
 
   if (variant === 'rail') {
     const sum = breakerSummary(breakers);
+    const label = stale ? `${sum.label}. ${stale}` : sum.label;
     return (
       <div
-        title={sum.label}
+        title={label}
         data-breaker-rail={sum.tone}
+        data-breaker-stale={stale ? '' : undefined}
         className={cn(
           'mx-auto flex flex-col items-center rounded px-1 py-1 text-[10px] font-semibold leading-tight ring-1 ring-inset',
           BADGE_TONE[sum.tone].chip,
@@ -88,7 +101,9 @@ export function SystemStatusStrip({ variant }: Props) {
       >
         <span aria-hidden="true">{sum.short[0]}</span>
         <span aria-hidden="true">{sum.short[1]}</span>
-        <span className="sr-only">{sum.label}</span>
+        {/* Out of date: a question mark, not colour alone. */}
+        {stale && <span aria-hidden="true">?</span>}
+        <span className="sr-only">{label}</span>
       </div>
     );
   }
@@ -99,6 +114,7 @@ export function SystemStatusStrip({ variant }: Props) {
         <div className="flex flex-wrap items-center gap-2">
           <span className="mr-1 text-xs font-medium text-fg-muted">Circuit breakers:</span>
           {breakers.map(b => <BreakerChip key={b.tool_name} b={b} />)}
+          {stale && <StaleNote text={stale} />}
         </div>
       </div>
     );
@@ -109,6 +125,7 @@ export function SystemStatusStrip({ variant }: Props) {
       <div className="mb-2 px-2 text-[11px] font-medium uppercase tracking-[0.08em] text-fg-subtle">Circuit breakers</div>
       <div className="flex flex-col items-start gap-1.5 rounded-lg border border-line bg-surface p-2.5">
         {breakers.map(b => <BreakerChip key={b.tool_name} b={b} />)}
+        {stale && <StaleNote text={stale} />}
       </div>
     </div>
   );

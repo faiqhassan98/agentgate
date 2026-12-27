@@ -88,6 +88,8 @@ npm run dev       # listens on http://localhost:3001
 
 Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOKEN`.
 
+> **Login rate limit:** 10 wrong tokens within 5 minutes lock sign-in for 5 minutes. By default (`UI_TRUST_PROXY_HOPS=0`) the UI ignores `X-Forwarded-For`, which any client can set, so all attempts share one bucket. The trade-off: someone guessing tokens also locks the real approver out for those 5 minutes. If the UI runs behind reverse proxies you trust, set `UI_TRUST_PROXY_HOPS` to how many of them append to `X-Forwarded-For`; the address that many places from the right is used, giving each client its own bucket. Set it only when every request passes through those proxies, or clients can choose their own bucket.
+
 > **Warning:** `npm run test:integration` drops and recreates the `public` schema. Do not point your local dev `DATABASE_URL` at the same database used for integration tests (`agentgate_test`). Keep them separate.
 
 **Seed a pending run for smoke testing**
@@ -346,10 +348,10 @@ npm run verify-evidence -- bundle.json --key-file /path/to/pubkeys.pem
 
 Verification runs in two layers:
 
-1. **Bundle-level Ed25519 signature** (checked first, when `bundle.signature` is present) — covers every field in every run including `action_class`, `actor_id`, `risk_tier`, `current_state`, `execution_result`, `approved_by`, the run-level `payload_hash`, and the full `audit_events` array. Any field rewritten after export is caught here with reason `BUNDLE_SIG_INVALID`.
+1. **Bundle-level Ed25519 signature** (checked first) — a bundle with no signature fails with `BUNDLE_UNSIGNED`, whatever keys are given, unless `--allow-unsigned` is set. The signature covers every field in every run including `action_class`, `actor_id`, `risk_tier`, `current_state`, `execution_result`, `approved_by`, the run-level `payload_hash`, and the full `audit_events` array. Any field rewritten after export is caught here with reason `BUNDLE_SIG_INVALID`.
 2. **Per-run checks** — audit-chain link consistency (`CHAIN_GAP`, `CHAIN_BREAK`) and, when a receipt is present, its Ed25519 signature and field cross-checks (`SIG_INVALID`, `RECEIPT_MISMATCH_*`).
 
-**Reason codes**: `BUNDLE_SIG_INVALID`, `BUNDLE_VERSION`, `BUNDLE_SCHEMA`, `NO_TRUSTED_KEY`, `SIG_KEY_NOT_FOUND`, `CHAIN_GAP`, `CHAIN_BREAK`, `SIG_INVALID`, `RECEIPT_MISMATCH_CORRELATION_ID`, `RECEIPT_MISMATCH_TOOL_NAME`, `RECEIPT_MISMATCH_CATALOG_VERSION`, `RECEIPT_MISMATCH_PAYLOAD_HASH`.
+**Reason codes**: `BUNDLE_UNSIGNED`, `BUNDLE_SIG_INVALID`, `BUNDLE_VERSION`, `BUNDLE_SCHEMA`, `NO_TRUSTED_KEY`, `SIG_KEY_NOT_FOUND`, `CHAIN_GAP`, `CHAIN_BREAK`, `SIG_INVALID`, `RECEIPT_MISMATCH_CORRELATION_ID`, `RECEIPT_MISMATCH_TOOL_NAME`, `RECEIPT_MISMATCH_CATALOG_VERSION`, `RECEIPT_MISMATCH_PAYLOAD_HASH`.
 
 ### Key flags
 
@@ -357,10 +359,13 @@ Verification runs in two layers:
 |------|-----------|
 | `--key-file <path>` | PEM file of independently obtained trusted public keys. Each key may be preceded by `# key_id: <id>`. Takes precedence over embedded keys. |
 | `--trust-embedded-keys` | Use `bundle.embedded_keys` from the bundle itself. Prints a mandatory warning. Use only for quick local inspection, never as compliance or dispute proof. |
+| `--allow-unsigned` | Check a bundle that has no signature (exported by a gateway with no receipt signing key). Prints a mandatory warning and reports `"signed": false` in the result. Has no effect on signed bundles. |
+
+A passing result reports whether the bundle was signed: `{"ok":true,"signed":true,"runs":1,"bundle_kind":"single_run"}`.
 
 Without either flag, any signed bundle fails with `NO_TRUSTED_KEY` — including `blocked` runs that carry no per-run receipt.
 
-> **Important — unsigned deployments have no tamper protection.** When `RECEIPT_SIGNING_KEYS` is not configured, `bundle.key_id` and `bundle.signature` are `null` on every exported bundle and the bundle-level signature check is skipped entirely. Only the internal chain-link self-consistency check runs, which an attacker who controls the exported file can trivially satisfy without the HMAC key. Treat unsigned bundles as informational only, never as compliance or dispute evidence.
+> **Important — unsigned deployments have no tamper protection.** When `RECEIPT_SIGNING_KEYS` is not configured, `bundle.key_id` and `bundle.signature` are `null` on every exported bundle. `verify-evidence` rejects such a bundle with `BUNDLE_UNSIGNED` — also when a key file is given, so deleting `signature` from a signed bundle doesn't turn it into a passing one. With `--allow-unsigned` only the internal chain-link self-consistency check runs (plus receipt checks when a key is given), which an attacker who controls the exported file can trivially satisfy without the HMAC key. Treat unsigned bundles as informational only, never as compliance or dispute evidence.
 
 > **Confidentiality:** Evidence bundles contain the full `execution_result` and audit event `meta` for every run, with no redaction. These fields can include raw API responses, tool outputs, and policy metadata. Treat exported bundles as confidential internal records and restrict access accordingly.
 

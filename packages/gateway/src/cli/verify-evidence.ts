@@ -14,6 +14,13 @@
  *   <bundle.json>              Path to the evidence bundle file (required)
  *   --key-file <path>          PEM file of trusted public keys (one or more)
  *   --trust-embedded-keys      Use keys from bundle.embedded_keys (see warning)
+ *   --allow-unsigned           Accept a bundle with no signature (see below)
+ *
+ * An unsigned bundle (no "signature", or null) fails with BUNDLE_UNSIGNED, even
+ * with --key-file: without a signature nothing ties its contents to a key, and
+ * anyone who can edit the file can make the chain links agree. A gateway with no
+ * receipt signing key exports only unsigned bundles; --allow-unsigned checks
+ * those anyway, prints a warning and reports "signed": false.
  *
  * WARNING: --trust-embedded-keys means the bundle's claim about its own signing
  * key is trusted without independent verification. Use only for local
@@ -35,6 +42,7 @@ interface ParsedArgs {
   bundleFile: string;
   keyFile: string | null;
   trustEmbedded: boolean;
+  allowUnsigned: boolean;
 }
 
 function parseArgs(argv: string[]): ParsedArgs | null {
@@ -42,6 +50,7 @@ function parseArgs(argv: string[]): ParsedArgs | null {
   let bundleFile: string | null = null;
   let keyFile: string | null = null;
   let trustEmbedded = false;
+  let allowUnsigned = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
@@ -49,6 +58,8 @@ function parseArgs(argv: string[]): ParsedArgs | null {
       keyFile = args[++i] ?? null;
     } else if (arg === '--trust-embedded-keys') {
       trustEmbedded = true;
+    } else if (arg === '--allow-unsigned') {
+      allowUnsigned = true;
     } else if (!arg.startsWith('-')) {
       if (bundleFile !== null) return null;
       bundleFile = arg;
@@ -58,7 +69,7 @@ function parseArgs(argv: string[]): ParsedArgs | null {
   }
 
   if (!bundleFile) return null;
-  return { bundleFile, keyFile, trustEmbedded };
+  return { bundleFile, keyFile, trustEmbedded, allowUnsigned };
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +197,8 @@ export interface RunVerifyEvidenceOpts {
   bundleFile: string;
   keyFile: string | null;
   trustEmbedded: boolean;
+  /** Accept a bundle with no signature (from a gateway without a receipt signing key). */
+  allowUnsigned?: boolean;
 }
 
 export interface RunVerifyEvidenceResult {
@@ -356,7 +369,7 @@ function verifyRun(
 }
 
 export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenceResult {
-  const { bundleFile, keyFile, trustEmbedded } = opts;
+  const { bundleFile, keyFile, trustEmbedded, allowUnsigned = false } = opts;
   const warnings: string[] = [];
 
   if (!existsSync(bundleFile)) {
@@ -384,6 +397,29 @@ export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenc
     return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'BUNDLE_SCHEMA', detail: 'bundle fails schema validation' }), warnings };
   }
   const bundle = parsed;
+
+  // BUNDLE_UNSIGNED: an unsigned bundle proves nothing about its contents, so it
+  // fails whatever keys were given, unless the caller opts in.
+  const signed = bundle.signature != null;
+  if (!signed) {
+    if (!allowUnsigned) {
+      return {
+        exitCode: 1,
+        output: JSON.stringify({
+          ok: false,
+          reason: 'BUNDLE_UNSIGNED',
+          detail: 'bundle has no signature, so its contents cannot be checked against any key; ' +
+            'if it came from a gateway with no receipt signing key, pass --allow-unsigned to check it anyway',
+        }),
+        warnings,
+      };
+    }
+    warnings.push(
+      'WARNING: --allow-unsigned is set and this bundle has no signature. Only its internal consistency ' +
+      'is checked (chain links, and receipts when a key is given); anyone who can edit the file can make ' +
+      'it pass. Treat it as informational only, never as proof for compliance or dispute resolution.',
+    );
+  }
 
   // Resolve public keys
   let resolvedKeys: Map<string, Buffer> | null = null;
@@ -459,7 +495,7 @@ export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenc
 
   return {
     exitCode: 0,
-    output: JSON.stringify({ ok: true, runs: bundle.runs.length, bundle_kind: bundle.bundle_kind }),
+    output: JSON.stringify({ ok: true, signed, runs: bundle.runs.length, bundle_kind: bundle.bundle_kind }),
     warnings,
   };
 }
@@ -472,10 +508,11 @@ function main(): void {
   const opts = parseArgs(process.argv);
   if (!opts) {
     process.stderr.write(
-      'Usage: verify-evidence <bundle.json> [--key-file <path>] [--trust-embedded-keys]\n\n' +
+      'Usage: verify-evidence <bundle.json> [--key-file <path>] [--trust-embedded-keys] [--allow-unsigned]\n\n' +
       'Verification layers (in order):\n' +
-      '  1. Bundle-level Ed25519 signature (when bundle.signature is present) — checked\n' +
-      '     unconditionally before any per-run logic. Covers every field: action_class,\n' +
+      '  1. Bundle-level Ed25519 signature — checked before any per-run logic. A bundle\n' +
+      '     with no signature fails with BUNDLE_UNSIGNED unless --allow-unsigned is set.\n' +
+      '     Covers every field: action_class,\n' +
       '     actor_id, risk_tier, current_state, execution_result, approved_by,\n' +
       '     payload_hash, audit_events, and receipt fields. Reason: BUNDLE_SIG_INVALID.\n' +
       '  2. Per-run audit-chain link consistency — seq_no contiguity and\n' +
@@ -488,6 +525,11 @@ function main(): void {
       '                           Each key may be preceded by "# key_id: <id>".\n' +
       '  --trust-embedded-keys    Use keys from bundle.embedded_keys.\n' +
       '                           Without a flag: signed bundles fail with NO_TRUSTED_KEY.\n\n' +
+      'Unsigned bundles (from a gateway with no receipt signing key):\n' +
+      '  --allow-unsigned         Check a bundle that has no signature anyway: prints a\n' +
+      '                           warning and reports "signed": false. Only the chain\n' +
+      '                           links (and receipts, with a key) are checked; anyone\n' +
+      '                           who can edit the file can make it pass.\n\n' +
       'Exit codes: 0 = all checks pass, 1 = verification failed, 2 = usage/parse error.\n\n' +
       "WARNING: --trust-embedded-keys trusts the bundle's own claim about its signing key\n" +
       'without independent verification. Use only for local inspection, never as proof\n' +
