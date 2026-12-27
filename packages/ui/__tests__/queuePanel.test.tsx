@@ -243,7 +243,7 @@ describe('sidebar pending count', () => {
 
   it('exact when the queue fits on one page', async () => {
     renderSidebar();
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 3 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 3 pending'));
     expect(queueLink().querySelector('[data-pending-count]')).toHaveTextContent('3');
   });
 
@@ -251,7 +251,7 @@ describe('sidebar pending count', () => {
     queue = Array.from({ length: 25 }, (_, i) => run(i + 10));
     nextCursor = 'more';
     renderSidebar();
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, more than 25 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 25+ pending'));
     expect(queueLink().querySelector('[data-pending-count]')).toHaveTextContent('25+');
   });
 
@@ -267,10 +267,10 @@ describe('sidebar pending count', () => {
     mockPath = '/history';
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
     renderSidebar();
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 3 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 3 pending'));
     queue = [run(1)];
     await act(async () => { await vi.advanceTimersByTimeAsync(PENDING_COUNT_REFRESH_MS + 100); });
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 1 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 1 pending'));
   });
 });
 
@@ -492,7 +492,7 @@ describe('the list updates straight after a decision made in the panel', () => {
     removeOnDecide(200, k => ({ status: k === 'approve' ? 'approved' : 'rejected' }));
     const user = setup();
     await waitFor(() => expect(rowOrder()).toEqual(['c-1', 'c-2', 'c-3']));
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 3 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 3 pending'));
     const dialog = await openRun(user, 2);
     const before = runsCalls();
 
@@ -500,7 +500,7 @@ describe('the list updates straight after a decision made in the panel', () => {
     await within(dialog).findByText(kind === 'approve' ? 'Approved' : 'Rejected');
 
     await waitFor(() => expect(rowOrder()).toEqual(['c-1', 'c-3']));
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 2 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 2 pending'));
     expect(runsCalls()).toBeGreaterThan(before);
     // Both polls were scheduled and none ran: the refresh did this.
     expect(held).toContain(QUEUE_POLL_MS);
@@ -516,7 +516,7 @@ describe('the list updates straight after a decision made in the panel', () => {
     decide = async () => json(202, { status: 'pending', votes_so_far: 1, quorum_threshold: 2 });
     const user = setup();
     const dialog = await openRun(user, 1);
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 1 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 1 pending'));
     const before = runsCalls();
     await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
     await within(dialog).findByText(/Your vote recorded/);
@@ -531,7 +531,7 @@ describe('the list updates straight after a decision made in the panel', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
     await within(dialog).findByRole('alert');
     await waitFor(() => expect(rowOrder()).toEqual(['c-2', 'c-3']));
-    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue, 2 pending'));
+    await waitFor(() => expect(queueLink()).toHaveAccessibleName('Queue 2 pending'));
     // Here it really was decided elsewhere, so the panel says so and stays open.
     expect(dialog.querySelector('[data-decided-elsewhere]')).not.toBeNull();
   });

@@ -59,7 +59,7 @@ export function ToolsTable() {
   const tripped = rows.filter(r => r.breaker?.tripped && (!r.breaker.reset_at || Date.parse(r.breaker.reset_at) > Date.now())).length;
 
   return (
-    <section aria-labelledby="tools-title" data-system-card="tools" className="space-y-3">
+    <section aria-labelledby="tools-title" data-system-card="tools" tabIndex={-1} className="space-y-3 rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 id="tools-title" className="font-display text-base font-semibold text-fg">Tools and circuit breakers</h2>
         {catalog.data && (
@@ -73,7 +73,8 @@ export function ToolsTable() {
       </div>
 
       {error ? (
-        <Card><LoadError title="Couldn’t load the tools and circuit breakers." error={error} onRetry={retry} /></Card>
+        <Card><LoadError title="Couldn’t load the tools and circuit breakers." error={error} onRetry={retry}
+          focusTarget={() => document.querySelector<HTMLElement>('[data-system-card="tools"]')} /></Card>
       ) : loading ? (
         <Card className="space-y-3 p-5" aria-hidden="true">
           {[0, 1, 2, 3].map(i => <Shimmer key={i} className="h-8 w-full" />)}

@@ -36,7 +36,7 @@ export function DestructiveConfirm({ toolName, value, onChange, disabled = false
         aria-label="Type the tool name to confirm"
         autoComplete="off"
         spellCheck={false}
-        className="w-full rounded-md border border-line-strong bg-surface px-3 py-1.5 font-mono text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-60"
+        className="w-full rounded-md border border-field bg-surface px-3 py-1.5 font-mono text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-60"
       />
     </div>
   );
@@ -51,11 +51,11 @@ export function WarningIcon() {
 }
 
 /** Solid danger Approve with a warning icon, so the difference isn't colour alone. */
-export function DangerApproveButton({ onClick, disabled, loading, children }: {
-  onClick: () => void; disabled: boolean; loading?: boolean; children: ReactNode;
+export function DangerApproveButton({ onClick, disabled, busy, loading, children }: {
+  onClick: () => void; disabled: boolean; busy?: boolean; loading?: boolean; children: ReactNode;
 }) {
   return (
-    <Button variant="danger" onClick={onClick} disabled={disabled} loading={loading}>
+    <Button variant="danger" onClick={onClick} disabled={disabled} busy={busy} loading={loading}>
       {!loading && <WarningIcon />}
       {children}
     </Button>

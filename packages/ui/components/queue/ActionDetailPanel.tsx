@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { forwardRef, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import useSWR from 'swr';
 import { SchemaFieldRenderer } from '@/components/detail/SchemaFieldRenderer';
 import { DangerApproveButton, DestructiveConfirm, WarningIcon, isDestructiveConfirmed } from '@/components/detail/DestructiveConfirm';
@@ -24,6 +24,7 @@ import { escalationText, readEscalation, readOutcome, type RunOutcome } from '@/
 import { fetchRunAudit } from '@/lib/runAudit';
 import { useTTL } from '@/lib/useTTL';
 import { hiddenCount, hiddenCountInValue } from '@/lib/unsafeText';
+import { focusEl, focusIsLost } from '@/lib/focus';
 import { cn } from '@/lib/cn';
 import { ACTION_CLASS_TONE, RISK_LABEL, RISK_TONE, isActionClass } from '@/lib/runDisplay';
 
@@ -92,7 +93,7 @@ const sectionLabel = 'mb-2 text-[11px] font-medium uppercase tracking-[0.06em] t
 
 function Section({ label, children, id }: { label: string; children: ReactNode; id: string }) {
   return (
-    <section data-section={id} aria-label={label}>
+    <section data-section={id} aria-label={label} tabIndex={-1} className="rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
       <h3 className={sectionLabel}>{label}</h3>
       {children}
     </section>
@@ -196,10 +197,11 @@ function PanelSkeleton() {
   );
 }
 
-function SuccessState({ kind }: { kind: 'approved' | 'rejected' }) {
+/** Focus lands here after a decision (the buttons are gone), until the panel closes itself. */
+const SuccessState = forwardRef<HTMLDivElement, { kind: 'approved' | 'rejected' }>(function SuccessState({ kind }, ref) {
   const approved = kind === 'approved';
   return (
-    <div role="status" data-success={kind} className="fade-in flex flex-col items-center gap-3 py-12 text-center">
+    <div ref={ref} tabIndex={-1} role="status" data-success={kind} className="fade-in flex flex-col items-center gap-3 py-12 text-center focus:outline-none">
       <span className={cn('flex h-12 w-12 items-center justify-center rounded-full', approved ? 'bg-success/15 text-success' : 'bg-surface-2 text-fg')}>
         <svg data-icon={kind} width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           {approved ? <path d="M5 12.5l4.5 4.5L19 7.5" /> : <path d="M7 7l10 10M17 7L7 17" />}
@@ -208,7 +210,7 @@ function SuccessState({ kind }: { kind: 'approved' | 'rejected' }) {
       <p className="text-lg font-semibold text-fg">{approved ? 'Approved' : 'Rejected'}</p>
     </div>
   );
-}
+});
 
 export const UNCONFIRMED_TEXT = "Couldn't confirm the request. Check the queue before trying again.";
 
@@ -231,6 +233,17 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   /** Our own request was refused in a way that ends acting on this run here. */
   const [stopped, setStopped] = useState(false);
   const [rejectionNote, setRejectionNote] = useState('');
+  /**
+   * Synchronous guard: one approve or reject at a time. State alone can't stop
+   * a double click or a repeated Enter that lands before the next render.
+   */
+  const decisionRef = useRef(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const successRef = useRef<HTMLDivElement>(null);
+  const voteRef = useRef<HTMLDivElement>(null);
+  const errorRef = useRef<HTMLParagraphElement>(null);
+  /** Retry on a failed detail load: focus the content once it arrives. */
+  const focusAfterReload = useRef(false);
   const [confirmText, setConfirmText] = useState('');
 
   // After our own final approve or reject: show the success state, then close.
@@ -338,6 +351,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   }
 
   async function handleApprove(bindingHash: string) {
+    if (decisionRef.current) return;
+    decisionRef.current = true;
     setActionError(null);
     setPendingAction('approve');
     try {
@@ -359,11 +374,14 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
     } catch {
       handleUnconfirmed();
     } finally {
+      decisionRef.current = false;
       setPendingAction(null);
     }
   }
 
   async function handleReject(note: string) {
+    if (decisionRef.current) return;
+    decisionRef.current = true;
     setActionError(null);
     setPendingAction('reject');
     try {
@@ -382,9 +400,36 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
     } catch {
       handleUnconfirmed();
     } finally {
+      decisionRef.current = false;
       setPendingAction(null);
     }
   }
+
+  // Where focus goes when a request ends. The in-flight button kept focus
+  // (aria-disabled); now it may be gone (success) or natively disabled.
+  const prevPending = useRef(pendingAction);
+  useLayoutEffect(() => {
+    const was = prevPending.current;
+    prevPending.current = pendingAction;
+    if (was === null || pendingAction !== null) return;
+    if (done !== null) { focusEl(successRef.current); return; }
+    if (was === 'approve' && voteState !== null && !actionError) { focusEl(voteRef.current); return; }
+    if (focusIsLost()) {
+      if (!focusEl(errorRef.current)) focusEl(bodyRef.current?.closest<HTMLElement>('[role="dialog"]'));
+    }
+  }, [pendingAction, done, voteState, actionError]);
+
+  // Retry after a failed detail load: once the detail arrives, focus its
+  // content; if it failed again, the new Retry. Only if focus is idle (on the
+  // dialog itself, where LoadError left it, or lost).
+  useLayoutEffect(() => {
+    if (!focusAfterReload.current || loading) return;
+    focusAfterReload.current = false;
+    const dialog = bodyRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+    if (!focusIsLost() && document.activeElement !== dialog) return;
+    focusEl(bodyRef.current?.querySelector<HTMLElement>('[data-panel-content]'))
+      || focusEl(bodyRef.current?.querySelector<HTMLElement>('[data-error-kind] button'));
+  }, [loading, detail, loadError]);
 
   // Why the buttons can't be used right now, in words.
   const blockedReason =
@@ -392,13 +437,23 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
     : timeUp ? `Time ran out at ${formatDateTime(run.ttl_expires_at!)}. This run can't be approved or rejected now.`
     : stopped ? 'This run can no longer be approved or rejected here.'
     : null;
-  const actionsOff = inFlight || done !== null || blockedReason !== null || detail === null;
+  // Unavailable: native disabled. In flight: `busy` (aria-disabled, keeps focus, ignores presses).
+  const actionsOff = done !== null || blockedReason !== null || detail === null;
+
+  // The buttons can also become unavailable with no request of ours (decided
+  // elsewhere, time ran out). If one had focus, keep focus in the panel, on
+  // the reason.
+  useLayoutEffect(() => {
+    if (blockedReason === null || !focusIsLost()) return;
+    const dialog = bodyRef.current?.closest<HTMLElement>('[role="dialog"]');
+    focusEl(dialog?.querySelector<HTMLElement>('[data-blocked-reason]')) || focusEl(dialog);
+  }, [blockedReason]);
 
   // Shown from the first frame; the buttons stay disabled until the payload is on screen.
   const footer = done === null && (loading || detail !== null || decidedElsewhere) ? (
     <div className="space-y-3">
       {blockedReason ? (
-        <p data-blocked-reason className="flex items-start gap-2 text-sm text-fg">
+        <p data-blocked-reason tabIndex={-1} className="flex items-start gap-2 text-sm text-fg focus:outline-none">
           <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true" className="mt-0.5 shrink-0 text-warning">
             <circle cx="10" cy="10" r="7.5" /><path d="M10 6v4.5l2.5 1.5" />
           </svg>
@@ -411,6 +466,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
         <Button
           onClick={() => void handleReject(rejectionNote.trim())}
           disabled={actionsOff}
+          busy={inFlight}
           loading={pendingAction === 'reject'}
         >
           {pendingAction === 'reject' ? 'Rejecting…' : 'Reject'}
@@ -419,6 +475,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
           <DangerApproveButton
             onClick={() => void handleApprove(detail!.binding_hash)}
             disabled={actionsOff || voted || !confirmed}
+            busy={inFlight}
             loading={pendingAction === 'approve'}
           >
             {pendingAction === 'approve' ? 'Approving…' : voted ? 'Vote recorded' : 'Approve'}
@@ -428,6 +485,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
             variant="primary"
             onClick={() => detail && void handleApprove(detail.binding_hash)}
             disabled={actionsOff || voted}
+            busy={inFlight}
             loading={pendingAction === 'approve'}
           >
             {pendingAction === 'approve' ? 'Approving…' : voted ? 'Vote recorded' : 'Approve'}
@@ -467,13 +525,18 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
       subtitle={<SafeText text={run.actor_id} />}
       footer={footer}
     >
-      <div className="space-y-6 p-6">
+      {/* An empty live region takes no space: the element after it keeps its old spacing. */}
+      <div ref={bodyRef} className="space-y-6 p-6 [&>[data-panel-live]:empty+*]:!mt-0">
+
         {loading && <PanelSkeleton />}
 
-        {done && <SuccessState kind={done} />}
+        {done && <SuccessState ref={successRef} kind={done} />}
 
+        {/* Always present, so screen readers announce the messages that appear in it
+            (a region added together with its text often isn't read). */}
+        <div role="status" data-panel-live className="space-y-6">
         {decidedElsewhere && (
-          <div role="status" data-decided-elsewhere className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm text-fg">
+          <div data-decided-elsewhere className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm text-fg">
             <p className="font-medium">No longer pending</p>
             <p className="mt-1">
               {outcome ? <SafeText text={outcomeText(outcome)} />
@@ -484,28 +547,29 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
         )}
 
         {voteState && !done && (
-          <div role="status" className="rounded-lg border border-brand-violet/25 bg-brand-violet/10 p-4 text-sm font-medium text-fg">
+          <div ref={voteRef} tabIndex={-1} data-vote-recorded className="rounded-lg border border-brand-violet/25 bg-brand-violet/10 p-4 text-sm font-medium text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
             Your vote recorded ({voteState.votesSoFar}/{voteState.quorumThreshold}) — waiting on {voteState.quorumThreshold - voteState.votesSoFar} more approver{voteState.quorumThreshold - voteState.votesSoFar === 1 ? '' : 's'}.
           </div>
         )}
+        </div>
 
         {!loading && !done && loadError !== null && (
           <LoadError
             title="Could not load this action."
             error={loadError}
-            onRetry={() => setReloadKey(k => k + 1)}
+            onRetry={() => { focusAfterReload.current = true; setReloadKey(k => k + 1); }}
           />
         )}
 
         {!done && actionError && (
-          <p role="alert" className="text-sm text-danger">
+          <p ref={errorRef} tabIndex={-1} role="alert" className="text-sm text-danger focus:outline-none">
             <SafeText text={actionError.text} />
             {actionError.code && <span className="ml-2 font-mono text-xs text-fg-muted"><SafeText text={actionError.code} /></span>}
           </p>
         )}
 
         {detail && !done && (
-          <div data-panel-content className="fade-in space-y-6">
+          <div data-panel-content tabIndex={-1} className="fade-in space-y-6 focus:outline-none">
             {hiddenChars.total > 0 && <HiddenCharsWarning found={hiddenChars} />}
 
             {/* 1. What approving will do */}
@@ -516,7 +580,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
             {/* 2. Why it was escalated, then the per-rule verdicts (collapsed) */}
             <Section label="Why it was escalated" id="why">
               {auditError ? (
-                <LoadError compact title="Couldn't load the escalation reason." error={auditError} onRetry={() => void refetchAudit()} />
+                <LoadError compact title="Couldn't load the escalation reason." error={auditError} onRetry={() => void refetchAudit()}
+                  focusTarget={() => bodyRef.current?.querySelector<HTMLElement>('[data-section="why"]') ?? null} />
               ) : escalation === undefined ? (
                 <Skeleton className="h-4 w-3/4" />
               ) : escalation === null || escalation.reason === null ? (
@@ -579,7 +644,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
                 maxLength={500}
                 rows={2}
                 aria-describedby="rejection-note-hint"
-                className="w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                className="w-full rounded-md border border-field bg-surface px-3 py-2 text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus"
               />
               <p id="rejection-note-hint" className="mt-1 text-xs text-fg-muted">
                 Saved permanently in the audit log. Don&apos;t include personal data.

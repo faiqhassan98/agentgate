@@ -104,7 +104,10 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
               <Link
                 href={href}
                 aria-current={active ? 'page' : undefined}
-                aria-label={href === '/' && pending ? `${label}, ${pending.spoken}` : undefined}
+                // Collapsed, the only visible text is the count badge, so the name
+                // spells it out. Expanded, the name comes from the visible text
+                // ("Queue 3") plus a hidden " pending" (WCAG 2.5.3, label in name).
+                aria-label={collapsed && href === '/' && pending ? `${label}, ${pending.spoken}` : undefined}
                 title={collapsed ? label : undefined}
                 onClick={(e) => {
                   if (isPlainNavClick(e, href, pathname)) show();
@@ -127,9 +130,12 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
                 </span>
                 <span className={collapsed ? 'sr-only' : undefined}>{label}</span>
                 {href === '/' && pending && !collapsed && (
-                  <span aria-hidden="true" data-pending-count className="ml-auto rounded-full bg-brand-violet/15 px-1.5 text-[11px] font-semibold tabular-nums leading-5 text-brand-violet">
-                    {pending.text}
-                  </span>
+                  <>
+                    {' '}
+                    <span data-pending-count className="ml-auto rounded-full bg-brand-violet/15 px-1.5 text-[11px] font-semibold tabular-nums leading-5 text-brand-violet">
+                      {pending.text}<span className="sr-only"> pending</span>
+                    </span>
+                  </>
                 )}
               </Link>
             </li>

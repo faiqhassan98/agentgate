@@ -29,6 +29,7 @@
     --danger: 185 28 28;          /* #b91c1c   6.5:1 */
     --on-danger: 255 255 255;     /* white on danger 6.5:1 */
     --focus: 109 40 217;          /* #6d28d9 */
+    --field-border: 128 128 138;  /* #80808a  text-field outline, >= 3.3:1 on canvas, surface, surface-2 and the danger/violet tints (WCAG 1.4.11) */
   }
 
   .dark {
@@ -52,6 +53,7 @@
     --danger: 248 113 113;        /* #f87171   6.8:1 */
     --on-danger: 26 5 5;          /* #1a0505 on danger 7.1:1 */
     --focus: 167 139 250;         /* #a78bfa */
+    --field-border: 110 110 120;  /* #6e6e78  text-field outline, >= 3.3:1 on canvas, surface, surface-2, line and the danger tint (WCAG 1.4.11) */
   }
 
   html {

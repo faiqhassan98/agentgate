@@ -1,6 +1,8 @@
 'use client';
 
+import { useLayoutEffect, useRef } from 'react';
 import { cn } from '@/lib/cn';
+import { focusEl, focusIsLost } from '@/lib/focus';
 import { isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { Button } from './Button';
 import { SafeText } from './SafeText';
@@ -11,6 +13,12 @@ interface Props {
   error: unknown;
   onRetry: () => void;
   compact?: boolean;
+  /**
+   * Where keyboard focus goes if it was in this box (on Retry) when the box
+   * goes away, e.g. after a successful retry: something in the reloaded
+   * content. Falls back to the enclosing dialog or <main>, never the body.
+   */
+  focusTarget?: () => HTMLElement | null;
 }
 
 function AlertIcon() {
@@ -36,12 +44,31 @@ function UnplugIcon({ large }: { large: boolean }) {
  * (GATEWAY_UNREACHABLE / GATEWAY_TIMEOUT) it shows a distinct state, so an
  * outage reads differently from a request the gateway refused.
  */
-export function LoadError({ title, error, onRetry, compact = false }: Props) {
+export function LoadError({ title, error, onRetry, compact = false, focusTarget }: Props) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const targetRef = useRef(focusTarget);
+  targetRef.current = focusTarget;
+  // A layout cleanup runs before React removes the box's DOM, so whether focus
+  // was inside it can still be read. The move waits for the commit to finish,
+  // so the reloaded content exists, and happens only if nothing else took focus.
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const fallback = box?.parentElement?.closest<HTMLElement>('[role="dialog"], main') ?? null;
+    return () => {
+      if (!box || !box.contains(document.activeElement)) return;
+      queueMicrotask(() => {
+        if (!focusIsLost()) return;
+        if (!focusEl(targetRef.current?.() ?? null)) focusEl(fallback);
+      });
+    };
+  }, []);
+
   const detail = error instanceof Error ? error.message : null;
   const unreachable = isGatewayUnreachable(error);
 
   return (
     <div
+      ref={boxRef}
       role="alert"
       data-error-kind={unreachable ? 'unreachable' : 'error'}
       className={cn(

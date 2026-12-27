@@ -22,7 +22,7 @@ export const TEXT_FILTER_DEBOUNCE_MS = 300;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const fieldClass =
-  'w-full rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus sm:w-auto';
+  'w-full rounded-md border border-field bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-focus sm:w-auto';
 
 export function AuditFilters() {
   const [toolName, setToolName] = useState('');

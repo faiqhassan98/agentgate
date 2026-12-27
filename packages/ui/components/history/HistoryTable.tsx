@@ -20,6 +20,7 @@ import {
 } from '@/lib/historyRuns';
 import { RISK_SHORT, RISK_TONE, findRowOpener, rowOpenButton, stateTone } from '@/lib/runDisplay';
 import { useRowNavigation } from '@/lib/useRowNavigation';
+import { useLoadMore } from '@/lib/useLoadMore';
 import { publishLoadedRuns } from '@/lib/loadedRuns';
 import { useOpenRequests } from '@/lib/useOpenRequests';
 
@@ -70,6 +71,9 @@ function SkeletonRows() {
   );
 }
 
+const ROW_OPENER = '[data-row-open]';
+const DECISION_NOUN = ['decision', 'decisions'] as const;
+
 const HISTORY_EMPTY_ICON = (
   <svg className="h-10 w-10" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
     <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -100,6 +104,28 @@ export function HistoryTable() {
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = error !== undefined && morePending;
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  const loadMore = useLoadMore({
+    containerRef: rootRef, itemSelector: ROW_OPENER, count: runs.length,
+    pending: morePending, failed: loadMoreFailed, load: () => void setSize(size + 1), noun: DECISION_NOUN,
+  });
+  /** After a successful Retry: the first row, else the outcome filter (else LoadError falls back to <main>). */
+  const afterRetry = () => rootRef.current?.querySelector<HTMLElement>(ROW_OPENER)
+    ?? rootRef.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ?? null;
+
+  // A changed outcome filter is announced once its first page arrives (not on
+  // background refreshes).
+  const [announcement, setAnnouncement] = useState('');
+  useEffect(() => { if (loadMore.announcement) setAnnouncement(loadMore.announcement); }, [loadMore.announcement]);
+  const announcedChip = useRef<OutcomeChip>(chip);
+  useEffect(() => {
+    if (announcedChip.current === chip || pages === undefined) return;
+    announcedChip.current = chip;
+    const label = OUTCOME_CHIPS.find(o => o.id === chip)?.label ?? chip;
+    const n = runs.length;
+    setAnnouncement(`${label}: ${n}${nextCursor ? ' or more' : ''} ${n === 1 && !nextCursor ? 'decision' : 'decisions'} shown.`);
+  }, [chip, pages, runs.length, nextCursor]);
+
   // The open panel follows the row's latest copy; if the row leaves the list
   // (another chip, or it changed state), the last copy stays on screen.
   const liveRun = selectedId ? runs.find(r => r.id === selectedId) : undefined;
@@ -129,7 +155,7 @@ export function HistoryTable() {
   const empty = EMPTY_TEXT[chip];
 
   return (
-    <div className="space-y-4">
+    <div ref={rootRef} className="space-y-4">
       <ChipGroup label="Outcome" options={OUTCOME_CHIPS} value={chip} onChange={setChip} />
 
       {error !== undefined && runs.length > 0 && (
@@ -140,6 +166,7 @@ export function HistoryTable() {
             : 'Could not refresh history. Showing the last loaded results.'}
           error={error}
           onRetry={() => { void mutate(); }}
+          focusTarget={afterRetry}
         />
       )}
 
@@ -160,7 +187,7 @@ export function HistoryTable() {
           {error !== undefined && runs.length === 0 ? (
             <TR>
               <TD colSpan={COLS}>
-                <LoadError title="Could not load history." error={error} onRetry={() => { void mutate(); }} />
+                <LoadError title="Could not load history." error={error} onRetry={() => { void mutate(); }} focusTarget={afterRetry} />
               </TD>
             </TR>
           ) : (isLoading || pages === undefined) && runs.length === 0 ? (
@@ -228,11 +255,14 @@ export function HistoryTable() {
 
       {nextCursor && error === undefined && (
         <div className="flex justify-center">
-          <Button onClick={() => void setSize(size + 1)} disabled={morePending}>
-            {morePending ? 'Loading…' : 'Load more'}
+          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} data-load-more>
+            {loadMore.busy ? 'Loading…' : 'Load more'}
           </Button>
         </div>
       )}
+
+      {/* Last in the list so the space-y margins don't move anything. */}
+      <p role="status" className="sr-only" data-load-more-status>{announcement}</p>
 
       {panelRun && selectedId && (
         <HistoryDetailPanel

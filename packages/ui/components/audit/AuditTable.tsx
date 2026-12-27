@@ -1,11 +1,12 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import useSWRInfinite from 'swr/infinite';
 import { auditSeverity, type AuditSeverity } from '@/lib/auditSeverity';
 import { formatDateTime } from '@/lib/datetime';
 import { fetchJson } from '@/lib/fetchJson';
 import { cn } from '@/lib/cn';
+import { useLoadMore } from '@/lib/useLoadMore';
 import { LoadError } from '@/components/ui/LoadError';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -133,6 +134,9 @@ function SkeletonRows() {
   );
 }
 
+const EVENT_TOGGLE = 'tr[data-seq] button[aria-expanded]';
+const EVENT_NOUN = ['event', 'events'] as const;
+
 export function AuditTable({ filters }: { filters: AuditFilterValues }) {
   // Page keys are built from the filters, so a filter change gives a new first
   // key and useSWRInfinite starts again at page 1; no cursor state to reset.
@@ -161,10 +165,19 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
 
   const allEvents = pages?.flatMap(p => p.events) ?? [];
   const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
-  const isLoadingMore = !error && size > 0 && pages !== undefined && pages[size - 1] === undefined;
+  // A page was asked for (Load more) but isn't there: still loading, or it failed.
+  const morePending = size > 0 && pages !== undefined && pages[size - 1] === undefined;
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const loadMore = useLoadMore({
+    containerRef: rootRef, itemSelector: EVENT_TOGGLE, count: allEvents.length,
+    pending: morePending, failed: error !== undefined && morePending, load: () => void setSize(size + 1), noun: EVENT_NOUN,
+  });
+  /** After a successful Retry: the first event's toggle (else LoadError falls back to <main>). */
+  const afterRetry = () => rootRef.current?.querySelector<HTMLElement>(EVENT_TOGGLE) ?? null;
 
   if (error && allEvents.length === 0) {
-    return <LoadError title="Couldn't load the audit log" error={error} onRetry={() => void mutate()} />;
+    return <LoadError title="Couldn't load the audit log" error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />;
   }
 
   if (isLoading || pages === undefined) {
@@ -188,9 +201,9 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
   }
 
   return (
-    <div className="space-y-4">
+    <div ref={rootRef} className="space-y-4">
       {error && (
-        <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} />
+        <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />
       )}
       <Table stack>
         <AuditHead />
@@ -241,11 +254,13 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
       </Table>
       {nextCursor && !error && (
         <div className="flex justify-center">
-          <Button onClick={() => void setSize(size + 1)} disabled={isLoadingMore}>
-            {isLoadingMore ? 'Loading…' : 'Load more'}
+          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} data-load-more>
+            {loadMore.busy ? 'Loading…' : 'Load more'}
           </Button>
         </div>
       )}
+      {/* Last so the space-y margins don't move anything. */}
+      <p role="status" className="sr-only" data-load-more-status>{loadMore.announcement}</p>
     </div>
   );
 }

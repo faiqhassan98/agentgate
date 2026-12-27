@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import useSWR from 'swr';
 import { fetchJson, FetchError } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
@@ -133,6 +133,27 @@ export function ChainStatusBanner() {
     refreshInterval: CHAIN_REFRESH_MS,
   });
 
+  // "Check again" / "Retry": one check at a time (synchronous guard). The
+  // button stays mounted and focused, says "Checking…", and the result on
+  // screen is marked as the previous one until the answer arrives.
+  const guard = useRef(false);
+  const [manual, setManual] = useState(false);
+  const [manualDoneAt, setManualDoneAt] = useState<number | null>(null);
+  async function checkNow() {
+    if (guard.current) return;
+    guard.current = true;
+    setManual(true);
+    try {
+      await mutate();
+    } catch {
+      // The error is in `error` already; the banner shows it.
+    } finally {
+      guard.current = false;
+      setManual(false);
+      setManualDoneAt(Date.now());
+    }
+  }
+
   // Re-render when a passed check goes stale even if no new answer arrives,
   // and when a background tab becomes visible (its timers may not have run).
   const [, setTick] = useState(0);
@@ -209,6 +230,8 @@ export function ChainStatusBanner() {
       break;
   }
 
+  const showButton = state !== 'checking' || manual;
+
   return (
     <section
       aria-label="Audit chain status"
@@ -216,15 +239,36 @@ export function ChainStatusBanner() {
       data-chain-status={state === 'passed' ? 'ok' : state}
       className={cn('rounded-xl border p-5 sm:p-6', TONE[state])}
     >
-      <div role={state === 'failed' ? 'alert' : 'status'} className="flex flex-wrap items-start gap-4">
-        <span className={cn('shrink-0', state === 'checking' && 'motion-safe:animate-spin')}>{ICON[state]}</span>
-        <div className="min-w-0 flex-1 basis-56">
-          <h2 data-chain-title className="font-display text-base font-semibold sm:text-lg">{title}</h2>
-          <div className="mt-1 text-sm text-fg">{body}</div>
+      <div className="flex flex-wrap items-start gap-4">
+        {/* The text's live region. Normally one persistent role="status" (read
+            whole on change). A failure mounts a new role="alert" in its place
+            (a fresh alert with its text is read at once, unlike a role changed
+            on an existing element). The button stays outside, so it keeps focus. */}
+        <div
+          key={state === 'failed' ? 'alert' : 'status'}
+          role={state === 'failed' ? 'alert' : 'status'}
+          aria-atomic="true"
+          data-chain-live
+          className="flex min-w-0 flex-1 basis-64 items-start gap-4"
+        >
+          <span className={cn('shrink-0', state === 'checking' && 'motion-safe:animate-spin')}>{ICON[state]}</span>
+          <div className="min-w-0 flex-1">
+            <h2 data-chain-title className="font-display text-base font-semibold sm:text-lg">{title}</h2>
+            <div className="mt-1 text-sm text-fg">{body}</div>
+            {manual && state !== 'checking' ? (
+              <p data-chain-rechecking className="mt-2 text-xs text-fg-muted">
+                Checking again… What&apos;s shown is from the previous check.
+              </p>
+            ) : manualDoneAt !== null && state !== 'checking' ? (
+              <p data-chain-checked-at className="mt-2 text-xs text-fg-muted">
+                Checked again at <time dateTime={new Date(manualDoneAt).toISOString()}>{formatDateTime(new Date(manualDoneAt))}</time>.
+              </p>
+            ) : null}
+          </div>
         </div>
-        {state !== 'checking' && (
-          <Button size="sm" className="shrink-0" onClick={() => void mutate()}>
-            {state === 'unavailable' ? 'Retry' : 'Check again'}
+        {showButton && (
+          <Button size="sm" className="shrink-0" onClick={() => void checkNow()} loading={manual} data-chain-check>
+            {manual ? 'Checking…' : state === 'unavailable' ? 'Retry' : 'Check again'}
           </Button>
         )}
       </div>

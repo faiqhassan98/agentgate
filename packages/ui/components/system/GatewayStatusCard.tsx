@@ -37,7 +37,7 @@ export function GatewayStatusCard() {
   });
 
   return (
-    <Card aria-labelledby="gateway-status-title" role="region" data-system-card="gateway" className="p-5">
+    <Card aria-labelledby="gateway-status-title" role="region" data-system-card="gateway" tabIndex={-1} className="p-5 focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 id="gateway-status-title" className="font-display text-base font-semibold text-fg">Gateway</h2>
@@ -49,7 +49,8 @@ export function GatewayStatusCard() {
       </div>
 
       {error ? (
-        <div className="mt-3"><LoadError compact title="Couldn’t check the gateway." error={error} onRetry={() => void mutate()} /></div>
+        <div className="mt-3"><LoadError compact title="Couldn’t check the gateway." error={error} onRetry={() => void mutate()}
+          focusTarget={() => document.querySelector<HTMLElement>('[data-system-card="gateway"]')} /></div>
       ) : isLoading || !data ? (
         <div className="mt-4 space-y-3" aria-hidden="true">
           <Shimmer className="h-10 w-full" /><Shimmer className="h-10 w-full" />

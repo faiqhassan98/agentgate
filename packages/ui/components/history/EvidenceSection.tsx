@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { canExportEvidence, downloadEvidence, evidenceErrorText, type EvidenceDownload } from '@/lib/evidence';
@@ -20,7 +20,12 @@ interface Props {
 export function EvidenceSection({ correlationId, state, onExported, sectionLabel }: Props) {
   const [s, setS] = useState<State>({ kind: 'idle' });
 
+  /** Synchronous guard: one export (one audited download) per press, however fast the presses. */
+  const guard = useRef(false);
+
   async function exportNow() {
+    if (guard.current) return;
+    guard.current = true;
     setS({ kind: 'busy' });
     try {
       const result = await downloadEvidence(correlationId);
@@ -28,6 +33,8 @@ export function EvidenceSection({ correlationId, state, onExported, sectionLabel
       onExported();
     } catch (err) {
       setS({ kind: 'error', text: evidenceErrorText(err) });
+    } finally {
+      guard.current = false;
     }
   }
 
@@ -46,7 +53,7 @@ export function EvidenceSection({ correlationId, state, onExported, sectionLabel
             run’s events (their type, actor, tool, metadata and payload hash, but not the payload). The gateway signs it when a receipt key is
             configured. Every download is recorded in the audit log.
           </p>
-          <Button size="sm" onClick={() => void exportNow()} loading={s.kind === 'busy'} disabled={s.kind === 'busy'} data-evidence-download>
+          <Button size="sm" onClick={() => void exportNow()} loading={s.kind === 'busy'} data-evidence-download>
             {s.kind === 'busy' ? 'Preparing…' : 'Download evidence bundle'}
           </Button>
           <div role="status" aria-live="polite" data-evidence-status>

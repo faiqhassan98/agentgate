@@ -111,9 +111,10 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
       title={<SafeText text={run.tool_name} />}
       subtitle={<SafeText text={run.actor_id} />}
     >
-      <div className="space-y-6 p-6">
+      <div data-history-panel={run.correlation_id} className="space-y-6 p-6">
         {error ? (
-          <LoadError compact title="Couldn't load this run's audit trail." error={error} onRetry={() => void mutate()} />
+          <LoadError compact title="Couldn't load this run's audit trail." error={error} onRetry={() => void mutate()}
+            focusTarget={() => document.querySelector<HTMLElement>(`[data-history-panel="${run.correlation_id}"] [data-section="timeline"]`)} />
         ) : null}
 
         <section data-section="summary" aria-label="Summary">
@@ -177,7 +178,7 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
           )}
         </section>
 
-        <section data-section="timeline" aria-label="Lifecycle">
+        <section data-section="timeline" aria-label="Lifecycle" tabIndex={-1} className="rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
           <h3 className={sectionLabel}>Lifecycle</h3>
           {events ? <AuditTimeline events={events} /> : loading ? <AuditTimelineSkeleton /> : null}
         </section>

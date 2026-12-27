@@ -1,4 +1,5 @@
 import type { Config } from 'tailwindcss';
+import plugin from 'tailwindcss/plugin';
 
 // Every colour comes from a CSS variable in app/globals.css, so both themes
 // share one set of class names (no dark: colour pairs).
@@ -39,6 +40,8 @@ const config: Config = {
         danger: token('danger'),
         'on-danger': token('on-danger'),
         focus: token('focus'),
+        // Outline of text inputs, selects and textareas: 3:1 against what's behind them.
+        field: token('field-border'),
       },
       borderColor: {
         DEFAULT: token('line'),
@@ -55,7 +58,11 @@ const config: Config = {
       },
     },
   },
-  plugins: [],
+  plugins: [
+    // `live:` = usable right now: not disabled and not aria-disabled (a button
+    // whose request is in flight stays focusable but mustn't look active).
+    plugin(({ addVariant }) => { addVariant('live', '&:enabled:not([aria-disabled="true"])'); }),
+  ],
 };
 
 export default config;

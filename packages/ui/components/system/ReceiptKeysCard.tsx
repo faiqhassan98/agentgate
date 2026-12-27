@@ -35,14 +35,15 @@ export function ReceiptKeysCard() {
   });
 
   return (
-    <Card role="region" aria-labelledby="receipt-keys-title" data-system-card="receipt-keys" className="p-5">
+    <Card role="region" aria-labelledby="receipt-keys-title" data-system-card="receipt-keys" tabIndex={-1} className="p-5 focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
       <h2 id="receipt-keys-title" className="font-display text-base font-semibold text-fg">Receipt signing keys</h2>
       <p className="mt-0.5 text-xs text-fg-muted">
         Public keys this gateway publishes for approval receipts and evidence bundles. They come from the same gateway,
         so to trust a receipt independently, compare a fingerprint with one you got another way.
       </p>
       {error ? (
-        <div className="mt-3"><LoadError compact title="Couldn’t load the receipt signing keys." error={error} onRetry={() => void mutate()} /></div>
+        <div className="mt-3"><LoadError compact title="Couldn’t load the receipt signing keys." error={error} onRetry={() => void mutate()}
+          focusTarget={() => document.querySelector<HTMLElement>('[data-system-card="receipt-keys"]')} /></div>
       ) : isLoading || !data ? (
         <div className="mt-4 space-y-2" aria-hidden="true"><Shimmer className="h-12 w-full" /></div>
       ) : data.keys.length === 0 ? (

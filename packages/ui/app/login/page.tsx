@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, FormEvent } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
@@ -119,6 +119,11 @@ export default function LoginPage() {
   const [token, setToken] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  /** Synchronous guard: one sign-in request at a time (Enter held down, double clicks). */
+  const submitting = useRef(false);
+  const tokenRef = useRef<HTMLInputElement>(null);
+  /** Bumped on a wrong token, so focus goes back to the field each time. */
+  const [rejectedAt, setRejectedAt] = useState(0);
   const { show, hide } = useBrandLoader();
   const [isDesktop, setIsDesktop] = useState(false);
 
@@ -133,8 +138,18 @@ export default function LoginPage() {
     return () => mq.removeEventListener('change', handler);
   }, []);
 
+  // After a wrong token: back to the field, its text selected to retype.
+  useLayoutEffect(() => {
+    if (rejectedAt === 0) return;
+    tokenRef.current?.focus();
+    tokenRef.current?.select();
+  }, [rejectedAt]);
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (submitting.current) return;
+    submitting.current = true;
+    let signedIn = false;
     setError(null);
     setLoading(true);
     try {
@@ -144,17 +159,24 @@ export default function LoginPage() {
         body: JSON.stringify({ token }),
       });
       if (res.ok) {
+        signedIn = true;
         show();
         setTimeout(() => {
           router.push('/');
         }, 1000);
       } else {
         setError('Invalid token. Please try again.');
+        setRejectedAt(Date.now());
       }
     } catch {
+      // The button keeps focus (it stayed focusable while busy).
       setError('Network error. Please try again.');
     } finally {
-      setLoading(false);
+      // Signed in: stay busy until the page changes, so it can't be sent twice.
+      if (!signedIn) {
+        submitting.current = false;
+        setLoading(false);
+      }
     }
   }
 
@@ -243,14 +265,16 @@ export default function LoginPage() {
                   Approver token
                 </label>
                 <input
+                  ref={tokenRef}
                   id="token"
                   type="password"
                   autoComplete="current-password"
                   value={token}
                   onChange={e => setToken(e.target.value)}
                   required
-                  aria-describedby="token-hint"
-                  className="w-full rounded-md border border-line-strong bg-surface-2 px-3 py-2.5 font-mono text-sm text-fg focus:outline-none focus-visible:border-focus focus-visible:ring-2 focus-visible:ring-focus motion-safe:transition-shadow motion-safe:duration-150"
+                  aria-describedby={error ? 'token-hint token-error' : 'token-hint'}
+                  aria-invalid={error === 'Invalid token. Please try again.' || undefined}
+                  className="w-full rounded-md border border-field bg-surface-2 px-3 py-2.5 font-mono text-sm text-fg focus:outline-none focus-visible:border-focus focus-visible:ring-2 focus-visible:ring-focus motion-safe:transition-shadow motion-safe:duration-150"
                 />
                 <p id="token-hint" className="mt-1.5 text-xs text-fg-muted">
                   Enter the token from your .env file
@@ -258,10 +282,10 @@ export default function LoginPage() {
               </div>
 
               {error && (
-                <p role="alert" className="text-sm text-danger">{error}</p>
+                <p id="token-error" role="alert" className="text-sm text-danger">{error}</p>
               )}
 
-              <Button type="submit" variant="primary" size="lg" disabled={loading} loading={loading} className="w-full">
+              <Button type="submit" variant="primary" size="lg" loading={loading} className="w-full">
                 {loading ? 'Signing in…' : 'Sign in'}
               </Button>
             </form>

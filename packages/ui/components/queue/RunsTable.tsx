@@ -17,6 +17,8 @@ import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/Table';
 import { fetchJson } from '@/lib/fetchJson';
 import { findRowOpener, isActionClass, rowOpenerAt, type ActionClass } from '@/lib/runDisplay';
 import { useRowNavigation } from '@/lib/useRowNavigation';
+import { useLoadMore } from '@/lib/useLoadMore';
+import { retryButtonIn } from '@/lib/focus';
 import { publishLoadedRuns } from '@/lib/loadedRuns';
 import { useOpenRequests } from '@/lib/useOpenRequests';
 
@@ -104,6 +106,9 @@ function SkeletonRows() {
   );
 }
 
+const ROW_OPENER = '[data-row-open]';
+const RUN_NOUN = ['run', 'runs'] as const;
+
 const QUEUE_EMPTY_ICON = (
   <svg className="h-10 w-10" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
     <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
@@ -137,6 +142,14 @@ export function RunsTable() {
   // A page was asked for (Load more) but isn't there: still loading, or it failed.
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = runsError !== undefined && morePending;
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const loadMore = useLoadMore({
+    containerRef: rootRef, itemSelector: ROW_OPENER, count: rows.length,
+    pending: morePending, failed: loadMoreFailed, load: () => void setSize(size + 1), noun: RUN_NOUN,
+  });
+  /** After a successful Retry: the first row, else another error's Retry (else LoadError falls back to <main>). */
+  const afterRetry = () => rootRef.current?.querySelector<HTMLElement>(ROW_OPENER) ?? retryButtonIn(rootRef.current);
 
   // The open panel follows the latest copy of its run (votes, TTL timing). If a
   // successful refresh no longer lists it, it was decided or expired elsewhere:
@@ -179,13 +192,15 @@ export function RunsTable() {
   useOpenRequests('queue', rows, r => r.run.correlation_id, r => openPanel(r.run, r.page));
 
   return (
-    <div>
+    <div ref={rootRef}>
+      <p role="status" className="sr-only" data-load-more-status>{loadMore.announcement}</p>
       {catalogError !== undefined && (
         <LoadError
           compact
           title="Could not load the tool catalog."
           error={catalogError}
           onRetry={retryCatalog}
+          focusTarget={afterRetry}
         />
       )}
 
@@ -197,6 +212,7 @@ export function RunsTable() {
             : 'Could not refresh the queue. Showing the last loaded results.'}
           error={runsError}
           onRetry={() => { void retryRuns(); }}
+          focusTarget={afterRetry}
         />
       )}
 
@@ -230,6 +246,7 @@ export function RunsTable() {
                   title="Could not load the approval queue."
                   error={runsError}
                   onRetry={() => { void retryRuns(); }}
+                  focusTarget={afterRetry}
                 />
               </TD>
             </TR>
@@ -260,8 +277,8 @@ export function RunsTable() {
 
       {nextCursor && runsError === undefined && (
         <div className="mt-4 flex justify-center">
-          <Button onClick={() => void setSize(size + 1)} disabled={morePending}>
-            {morePending ? 'Loading…' : 'Load more'}
+          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} data-load-more>
+            {loadMore.busy ? 'Loading…' : 'Load more'}
           </Button>
         </div>
       )}
