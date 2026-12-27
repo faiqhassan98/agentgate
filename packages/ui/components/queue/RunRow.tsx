@@ -103,14 +103,21 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
         <Badge tone={RISK_TONE[run.risk_tier]}>{RISK_SHORT[run.risk_tier]}</Badge>
       </TD>
       <TD label="Time left" className="min-w-[7rem]">
-        {departed ? (
-          <span data-departed-label className="inline-flex items-center gap-1.5 text-xs font-medium text-fg">
-            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-              <circle cx="10" cy="10" r="7.5" /><path d="M6.5 10h7" />
-            </svg>
-            No longer pending
-          </span>
-        ) : ttlExpiresAt ? <TTLRing remainingMs={remainingMs} totalMs={ttlWindowMs(run)} /> : <span className="text-fg-subtle">—</span>}
+        {/* One fixed-height box for every state. Left to the text line, the ring's
+            monospace text and the label sit differently (23px vs 21px), so a
+            departed row was 2px shorter and the rows below moved. 23px keeps every
+            row at its usual 48px. (Narrow screens lay cells out with flex, where
+            heights already match.) */}
+        <span data-time-left className="inline-flex items-center md:flex md:h-[23px]">
+          {departed ? (
+            <span data-departed-label className="inline-flex h-[18px] items-center gap-1.5 whitespace-nowrap text-xs font-medium text-fg">
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                <circle cx="10" cy="10" r="7.5" /><path d="M6.5 10h7" />
+              </svg>
+              No longer pending
+            </span>
+          ) : ttlExpiresAt ? <TTLRing remainingMs={remainingMs} totalMs={ttlWindowMs(run)} /> : <span className="text-fg-subtle">—</span>}
+        </span>
       </TD>
       <TD label="Votes" className="text-xs">
         {quorum ? (

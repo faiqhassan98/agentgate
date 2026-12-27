@@ -207,7 +207,7 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
   const afterRetry = () => rootRef.current?.querySelector<HTMLElement>(EVENT_TOGGLE) ?? null;
 
   // One container for every state, so the pointer/focus hold is attached from the start.
-  return <div ref={rootRef} data-hold-root className="relative space-y-4">{body()}</div>;
+  return <div ref={rootRef} data-hold-root className="space-y-4">{body()}</div>;
 
   function body() {
   if (error && allEvents.length === 0) {
@@ -236,7 +236,9 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
 
   return (
     <>
-      <NewRowsButton count={held} noun={EVENT_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
+      <div className="flex justify-end">
+        <NewRowsButton count={held} noun={EVENT_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
+      </div>
       {error && (
         <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />
       )}

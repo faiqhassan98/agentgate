@@ -180,10 +180,12 @@ export function HistoryTable() {
   const empty = EMPTY_TEXT[chip];
 
   return (
-    <div ref={rootRef} data-hold-root className="relative space-y-4">
-      <ChipGroup label="Outcome" options={OUTCOME_CHIPS} value={chip} onChange={setChip} />
-
-      <NewRowsButton count={held} noun={DECISION_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
+    <div ref={rootRef} data-hold-root className="space-y-4">
+      {/* The slot is fixed-size: where the chips leave no room for it, it always takes its own line. */}
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <ChipGroup label="Outcome" options={OUTCOME_CHIPS} value={chip} onChange={setChip} />
+        <NewRowsButton count={held} noun={DECISION_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
+      </div>
 
       {error !== undefined && runs.length > 0 && (
         <LoadError
