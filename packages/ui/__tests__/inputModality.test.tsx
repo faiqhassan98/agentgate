@@ -1,7 +1,7 @@
 import { fireEvent, render } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { installInputModality, modalityForKey, MODALITY_ATTR } from '@/lib/inputModality';
+import { installInputModality, markKeyboardModality, modalityForKey, MODALITY_ATTR } from '@/lib/inputModality';
 import { InputModality } from '@/components/layout/InputModality';
 
 // Pointer use hides focus-visible rings (tailwind.config.ts); only navigation keys bring them back.
@@ -88,6 +88,23 @@ describe('input modality: switching', () => {
       key({ key: ' ' }, el);
       expect(mode()).toBe('keyboard');
     }
+  });
+
+  it('markKeyboardModality switches to keyboard mode (used when j / k move focus) and moves no focus', () => {
+    const button = document.createElement('button');
+    document.body.append(button);
+    button.focus();
+    root.setAttribute(MODALITY_ATTR, 'pointer');
+    markKeyboardModality();
+    expect(mode()).toBe('keyboard');
+    expect(button).toHaveFocus();
+  });
+
+  it('j and k alone never switch the mode (only a focus move does, in useRowNavigation)', () => {
+    root.setAttribute(MODALITY_ATTR, 'pointer');
+    key({ key: 'j' });
+    key({ key: 'k' });
+    expect(mode()).toBe('pointer');
   });
 
   it('cleanup removes both listeners', () => {

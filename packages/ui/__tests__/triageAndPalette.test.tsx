@@ -25,6 +25,7 @@ import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
 import { resetLoadedRuns } from '@/lib/loadedRuns';
 import { historyUrl } from '@/lib/historyRuns';
 import { pollTick, leaveTable } from './helpers/poll';
+import { installInputModality, MODALITY_ATTR } from '@/lib/inputModality';
 
 // Round 1: keyboard triage (j/k, Enter, ?) and the command palette.
 
@@ -212,6 +213,84 @@ describe('keyboard triage', () => {
     await user.keyboard('jjk');
     expect(focusedRow()).toBeNull();
     expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  describe('focus ring mode (lib/inputModality.ts)', () => {
+    let uninstall: () => void = () => {};
+    beforeEach(() => { uninstall = installInputModality(); });
+    afterEach(() => { uninstall(); document.documentElement.removeAttribute(MODALITY_ATTR); });
+    const mode = () => document.documentElement.getAttribute(MODALITY_ATTR);
+
+    it('after a mouse click, j / k moving focus to a row switch to keyboard mode, so the row shows its ring', async () => {
+      const user = userEvent.setup();
+      await renderQueue();
+      await user.click(document.body);
+      expect(mode()).toBe('pointer');
+      await user.keyboard('j');
+      expect(focusedRow()).toBe(uuid(1));
+      expect(mode()).toBe('keyboard');
+      await user.click(document.body);
+      expect(mode()).toBe('pointer');
+      await user.keyboard('j');
+      expect(focusedRow()).toBe(uuid(1)); // the click left focus where it was; j starts again at the first row
+      // k from a focused row moves too
+      await user.keyboard('j');
+      fireEvent.pointerDown(document.body, { pointerType: 'mouse' });
+      expect(mode()).toBe('pointer');
+      await user.keyboard('k');
+      expect(focusedRow()).toBe(uuid(1));
+      expect(mode()).toBe('keyboard');
+    });
+
+    it("j / k that don't move focus (at either end) leave pointer mode as it is", async () => {
+      const user = userEvent.setup();
+      await renderQueue();
+      await user.keyboard('jjj');
+      expect(focusedRow()).toBe(uuid(3));
+      fireEvent.pointerDown(document.body, { pointerType: 'mouse' });
+      await user.keyboard('j');
+      expect(focusedRow()).toBe(uuid(3));
+      expect(mode()).toBe('pointer');
+      await user.keyboard('kk');
+      expect(focusedRow()).toBe(uuid(1));
+      fireEvent.pointerDown(document.body, { pointerType: 'mouse' });
+      await user.keyboard('k');
+      expect(focusedRow()).toBe(uuid(1));
+      expect(mode()).toBe('pointer');
+    });
+
+    it("j / k typed in a text field don't switch the mode", async () => {
+      const user = userEvent.setup();
+      await renderQueue();
+      await user.click(screen.getByTestId('filter'));
+      await user.keyboard('jkjk');
+      expect(screen.getByTestId('filter')).toHaveValue('jkjk');
+      expect(focusedRow()).toBeNull();
+      expect(mode()).toBe('pointer');
+    });
+
+    it("j / k inside an open dialog don't switch the mode", async () => {
+      const user = userEvent.setup();
+      await renderQueue();
+      await user.keyboard('j{Enter}');
+      const dialog = await screen.findByRole('dialog', { name: 'create_pull_request' });
+      await within(dialog).findByText(/Approving lets/);
+      await user.click(dialog);
+      expect(mode()).toBe('pointer');
+      await user.keyboard('jjk');
+      expect(focusedRow()).toBeNull();
+      expect(mode()).toBe('pointer');
+    });
+
+    it("Ctrl, Cmd or Alt + j don't switch the mode", async () => {
+      await renderQueue();
+      fireEvent.pointerDown(document.body, { pointerType: 'mouse' });
+      for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true, ...mod }));
+        expect(focusedRow()).toBeNull();
+        expect(mode()).toBe('pointer');
+      }
+    });
   });
 
   it('no key approves or rejects: every letter, on a row and in the open panel, sends nothing', async () => {

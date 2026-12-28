@@ -38,6 +38,16 @@ function setModality(mode: InputModality) {
 }
 
 /**
+ * Switch to keyboard mode from a keyboard shortcut that moved focus itself
+ * (j/k in lib/useRowNavigation.ts), so the newly focused element shows its ring.
+ * Letters don't switch the mode on their own (modalityForKey); the caller
+ * decides, and only after focus actually moved.
+ */
+export function markKeyboardModality(): void {
+  setModality('keyboard');
+}
+
+/**
  * Listen on the whole document, in the capture phase so a component that stops
  * an event can't hide it. Until the first pointer press the attribute is unset,
  * which styles exactly like keyboard mode. Returns a cleanup function.
