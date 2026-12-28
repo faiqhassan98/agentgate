@@ -294,7 +294,8 @@ export function RunsTable() {
         />
       )}
 
-      {blockedTools.length > 0 && (
+      {/* Hidden while the catalog request fails: the cached list may be out of date. */}
+      {blockedTools.length > 0 && catalogError === undefined && (
         <div data-blocked-tools className="mb-4 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
           {blockedBannerText(blockedTools.length).lead}{' '}
           <span className="break-all font-mono font-medium">{blockedTools.map((t, i) => <span key={t}>{i > 0 && ', '}<SafeText text={t} /></span>)}</span>.{' '}

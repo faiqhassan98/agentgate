@@ -1,4 +1,5 @@
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig } from 'swr';
 import type { ReactNode } from 'react';
@@ -12,6 +13,7 @@ import { RunsTable } from '@/components/queue/RunsTable';
 import SystemPage from '@/app/system/page';
 import { ToastProvider } from '@/components/ui/Toast';
 import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
+import { queueFullRefresh } from './helpers/poll';
 import { BLOCKED_TOOL_LABEL, BLOCKED_TOOL_NOTE, blockedBannerText, blockedToolNames, isBlockedTool } from '@/lib/blockedTools';
 
 // The blocked-tools flag: the gateway's approver catalog sends blocked_no_allowlist per tool
@@ -43,10 +45,15 @@ const RUN = {
   created_at: new Date(Date.now() - 60_000).toISOString(), target: 'acme/widgets',
 };
 
+// Gateway down: these answer 502 like the UI's proxy does when it can't reach the gateway.
+let catalogDown = false;
+let runsDown = false;
+const UNREACHABLE = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
+
 const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
   const path = new URL(String(input), 'http://localhost').pathname;
-  if (path === '/api/catalog') return json(200, { catalog_version: 'v1', tools });
-  if (path === '/api/runs') return json(200, { runs: [RUN], next_cursor: null });
+  if (path === '/api/catalog') return catalogDown ? UNREACHABLE() : json(200, { catalog_version: 'v1', tools });
+  if (path === '/api/runs') return runsDown ? UNREACHABLE() : json(200, { runs: [RUN], next_cursor: null });
   if (path === '/api/audit') return json(200, { events: [], next_cursor: null });
   if (path === '/api/system/status') return json(200, { health: { status: 200, body: { ok: true } }, ready: { status: 200, body: { ok: true } } });
   if (path === '/api/circuit-breakers') return json(200, { circuit_breakers: [] });
@@ -54,7 +61,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
   throw new Error(`unexpected ${path}`);
 });
 
-beforeEach(() => { fetchMock.mockClear(); vi.stubGlobal('fetch', fetchMock); });
+beforeEach(() => { catalogDown = false; runsDown = false; fetchMock.mockClear(); vi.stubGlobal('fetch', fetchMock); });
 afterEach(() => { vi.unstubAllGlobals(); });
 
 function renderQueue() {
@@ -175,5 +182,65 @@ describe('System page Tools table', () => {
     tools = OLDER;
     await loaded();
     expect(blockedRows()).toEqual([]);
+  });
+});
+
+describe('Queue banner while the catalog request fails', () => {
+  // One SWR cache across renders, as in the app: leaving the Queue and coming back
+  // shows cached data while it revalidates, so a failed refresh leaves old data behind.
+  function sharedQueue() {
+    const cache = new Map();
+    const config = { ...SWR_TEST_CONFIG, provider: () => cache };
+    return () => render(
+      <SWRConfig value={config}>
+        <ToastProvider>
+          <h1 id={PAGE_HEADING_ID} tabIndex={-1}>Pending approvals</h1>
+          <RunsTable />
+        </ToastProvider>
+      </SWRConfig>,
+    );
+  }
+
+  it('catalog fails, queue loads: banner hidden next to the catalog error; shown again after a successful Retry', async () => {
+    tools = SEVERAL;
+    const renderShared = sharedQueue();
+    const first = renderShared();
+    await waitFor(() => expect(banner()).not.toBeNull());
+    first.unmount();
+
+    catalogDown = true;
+    renderShared();
+    await screen.findByText('Couldn’t load the tool catalog.');
+    expect(banner()).toBeNull();
+    expect(await queueLoaded()).toBeInTheDocument();
+
+    catalogDown = false;
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(banner()).not.toBeNull());
+    expect(banner()!.textContent).toBe(`${blockedBannerText(2).lead} list_issues, create_pull_request. ${blockedBannerText(2).tail}`);
+    expect(screen.queryByText('Couldn’t load the tool catalog.')).toBeNull();
+  });
+
+  it('gateway down (queue and catalog both fail): banner hidden next to "didn’t load either"; back after Retry', async () => {
+    tools = ONE;
+    const renderShared = sharedQueue();
+    const first = renderShared();
+    await waitFor(() => expect(banner()).not.toBeNull());
+    await queueLoaded();
+    first.unmount();
+
+    catalogDown = true; runsDown = true;
+    renderShared();
+    await screen.findByText('Couldn’t load the tool catalog.');
+    await queueFullRefresh(); // the queue's next poll fails too
+    await screen.findByText(/The tool catalog didn’t load either\./);
+    expect(banner()).toBeNull();
+
+    catalogDown = false; runsDown = false;
+    expect(screen.queryByText('Couldn’t load the tool catalog.')).toBeNull(); // one box per outage
+    expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(banner()).not.toBeNull());
+    expect(screen.queryByText(/didn’t load either/)).toBeNull();
   });
 });

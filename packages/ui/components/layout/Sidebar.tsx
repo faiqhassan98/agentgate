@@ -6,7 +6,7 @@ import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/cn';
 import { useDialogFocus } from '@/lib/useDialogFocus';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
-import { isPlainNavClick } from '@/lib/navClick';
+import { isPlainNavClick, mouseClickBlur } from '@/lib/navClick';
 import { paletteShortcutLabel } from '@/lib/keyboard';
 import { openCommandPalette } from '@/components/palette/GlobalShortcuts';
 import { useToast } from '@/components/ui/Toast';
@@ -98,6 +98,8 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
   const pathname = usePathname();
   const { show } = useBrandLoader();
   const pending = usePendingCount();
+  // A plain mouse click doesn't leave focus (and a later focus ring) on the link.
+  const [blur] = useState(mouseClickBlur);
 
   return (
     <nav aria-label="Main">
@@ -114,7 +116,10 @@ function NavLinks({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: 
                 // ("Queue 3") plus a hidden " pending" (WCAG 2.5.3, label in name).
                 aria-label={collapsed && href === '/' && pending ? `${label}, ${pending.spoken}${pending.stale ? ', not up to date' : ''}` : undefined}
                 title={collapsed ? label : undefined}
+                onPointerDown={blur.onPointerDown}
                 onClick={(e) => {
+                  // Blur first: closing the drawer then returns focus to its opener as before.
+                  blur.afterClick(e);
                   if (isPlainNavClick(e, href, pathname)) show();
                   if (!e.metaKey && !e.ctrlKey && !e.shiftKey) onNavigate?.();
                 }}
