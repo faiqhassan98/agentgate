@@ -333,7 +333,7 @@ describe('approve/reject: "nothing was sent" only when that is proven', () => {
     const { onQueueChanged } = renderPanel();
     const dialog = await panelReady();
     await userEvent.click(within(dialog).getByRole('button', { name: button }));
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent("Can't reach the gateway. Nothing was sent");
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent("Can’t reach the gateway. Nothing was sent");
     expect(onQueueChanged).not.toHaveBeenCalled();
   });
 });
@@ -436,6 +436,36 @@ describe('polling', () => {
   });
 });
 
+// ── M10: one Sign in on screen, not one per box ──────────────────────────────
+
+describe('M10: with the banner up, error boxes outside a panel say it in one line', () => {
+  it('a table: one line and no Sign in of its own, because the banner’s stays visible after the dialog is dismissed', async () => {
+    other = (url) => url.pathname === '/api/runs' ? UI_401() : undefined;
+    render(<SessionSWRConfig><SWRConfig value={SWR_TEST_CONFIG}><SessionEndedBanner /><RunsTable /><SessionEndedDialog /></SWRConfig></SessionSWRConfig>);
+    await screen.findByRole('alertdialog');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    const banner = document.querySelector('[data-session-banner]') as HTMLElement;
+    expect(within(banner).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    const box = await waitFor(() => { const b = document.querySelector('[data-error-kind="session"]'); expect(b).not.toBeNull(); return b as HTMLElement; });
+    expect(box).toHaveAttribute('data-error-brief');
+    expect(box).toHaveTextContent(/^Your session has ended, so this isn’t loaded or refreshed until you sign in again\.$/);
+    expect(within(box).queryByRole('button')).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Sign in' })).toHaveLength(1);
+    expect(document.body).not.toHaveTextContent('UNAUTHENTICATED');
+  });
+
+  it('inside a panel (which covers the banner) the box keeps its own Sign in', async () => {
+    detailRes = UI_401;
+    renderPanel(<SessionEndedBanner />);
+    const dialog = await screen.findByRole('dialog');
+    await waitFor(() => expect(document.querySelector('[data-session-banner]')).not.toBeNull());
+    const box = await waitFor(() => { const b = dialog.querySelector('[data-error-kind="session"]'); expect(b).not.toBeNull(); return b as HTMLElement; });
+    expect(box).not.toHaveAttribute('data-error-brief');
+    expect(within(box).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+  });
+});
+
 // ── Login: each failure says what actually went wrong ────────────────────────
 
 describe('loginErrorText', () => {
@@ -530,8 +560,8 @@ describe('session-ended text after an earlier unconfirmed approve or reject', ()
 
     const reason = dialog.querySelector('[data-blocked-reason]')!;
     expect(reason).toHaveTextContent(sessionEndedAfterUnconfirmedText(button));
-    expect(reason).toHaveTextContent(`Your earlier ${word} from this panel couldn't be confirmed`);
-    expect(reason).toHaveTextContent('Sign in again and check this run.');
+    expect(reason).toHaveTextContent(`Your earlier ${word} from this panel couldn’t be confirmed`);
+    expect(reason).toHaveTextContent('Sign in again and check this action.');
     expect(dialog).not.toHaveTextContent(/nothing was sent from here/i);
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
   });

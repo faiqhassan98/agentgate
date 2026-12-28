@@ -211,36 +211,51 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
 
   function body() {
   if (error && allEvents.length === 0) {
-    return <LoadError title="Couldn't load the audit log" error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />;
+    return <LoadError title="Couldn’t load the audit log." error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />;
   }
+
+  // The "Show N new" slot is in every state that shows the table or the empty
+  // card, so the table doesn't move up and back down while a filter loads.
+  const slot = (
+    <div className="flex justify-end">
+      <NewRowsButton count={held} noun={EVENT_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
+    </div>
+  );
 
   if ((isLoading || pages === undefined) && allEvents.length === 0) {
     return (
-      <Table stack aria-busy="true" aria-label="Loading audit log">
-        <AuditHead />
-        <TBody><SkeletonRows /></TBody>
-      </Table>
+      <>
+        {slot}
+        <Table stack aria-busy="true" aria-label="Loading audit log">
+          <AuditHead />
+          <TBody><SkeletonRows /></TBody>
+        </Table>
+      </>
     );
   }
 
   if (allEvents.length === 0) {
     return (
+      <>
+      {slot}
       <Card>
         <EmptyState
-          title="No audit events."
-          description={filters.correlation_id ? 'This run has no events in the log, or it was removed by retention.' : 'Nothing matches these filters yet.'}
+          {...(filters.correlation_id
+            ? { title: 'No audit events', description: 'This run has no events in the log, or it was removed by retention.' }
+            : filters.tool_name || filters.actor_id || filters.event_type
+            ? { title: 'No events match these filters', description: 'Clear a filter to see more.' }
+            : { title: 'No audit events', description: 'The audit log has no events.' })}
         />
       </Card>
+      </>
     );
   }
 
   return (
     <>
-      <div className="flex justify-end">
-        <NewRowsButton count={held} noun={EVENT_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
-      </div>
+      {slot}
       {error && (
-        <LoadError compact title="Couldn't refresh the audit log" error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />
+        <LoadError compact title="Couldn’t refresh the audit log. Showing the last loaded events." error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />
       )}
       <Table stack>
         <AuditHead />
@@ -291,7 +306,7 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
       </Table>
       {nextCursor && !error && (
         <div className="flex justify-center">
-          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} data-load-more>
+          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} className="min-w-28" data-load-more>
             {loadMore.busy ? 'Loading…' : 'Load more'}
           </Button>
         </div>

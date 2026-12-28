@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig } from 'swr';
 import type { ReactNode } from 'react';
@@ -132,7 +132,7 @@ describe('HistoryDetailPanel audit trail', () => {
 
     render(<HistoryDetailPanel run={run(RUN_A_ID)} isOpen onClose={() => {}} />, { wrapper: Wrapper });
 
-    await screen.findByText("Couldn't load this run's audit trail.");
+    await screen.findByText("Couldn’t load this run’s audit trail.");
     expect(screen.getByText(/GATEWAY_UNREACHABLE \(HTTP 502\)/)).toBeInTheDocument();
     expect(screen.queryByText('No audit events found.')).not.toBeInTheDocument();
     expect(screen.queryByText(/Loading from audit log/)).not.toBeInTheDocument();
@@ -140,7 +140,7 @@ describe('HistoryDetailPanel audit trail', () => {
     fail = false;
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await screen.findByText(/after-retry/);
-    expect(screen.queryByText("Couldn't load this run's audit trail.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Couldn’t load this run’s audit trail.")).not.toBeInTheDocument();
   });
 });
 
@@ -208,6 +208,62 @@ describe('ChainStatusBanner', () => {
     const banner = document.querySelector('[data-chain-status="ok"]')!;
     expect(banner.className).toMatch(/\bbg-success\/10\b/);
     expect(banner.className).toMatch(/\bborder-success\/40\b/);
+  });
+});
+
+describe('M13: below md a passed check folds its details behind "Details"', () => {
+  const hiddenBelowMd = (el: Element | null) => !!el && /(^|\s)max-md:hidden(\s|$)/.test(el.className);
+
+  it('passed: result, checked time, Check again and the short line stay; explanation, seq and hash fold; Details opens them', async () => {
+    handler = () => json(200, CHAIN_OK);
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText(/Head check passed at seq #42/);
+    const banner = document.querySelector('[data-chain-state="passed"]') as HTMLElement;
+    const details = within(banner).getByRole('button', { name: 'Details' });
+    expect(details).toHaveAttribute('aria-expanded', 'false');
+    expect(details.className).toMatch(/\bmd:hidden\b/);
+    const short = banner.querySelector('[data-chain-short]')!;
+    expect(short).toHaveTextContent('Head check only, not the whole chain.');
+    expect(short.className).toMatch(/\bmd:hidden\b/);
+    const explain = banner.querySelector('[data-chain-explain]')!;
+    expect(hiddenBelowMd(explain)).toBe(true);
+    const fact = (label: string) => within(banner).getByText(label).parentElement!;
+    expect(hiddenBelowMd(fact('Head seq'))).toBe(true);
+    expect(hiddenBelowMd(fact('Head hash'))).toBe(true);
+    expect(hiddenBelowMd(fact('Checked at'))).toBe(false);
+    expect(hiddenBelowMd(within(banner).getByRole('button', { name: 'Check again' }))).toBe(false);
+    for (const id of details.getAttribute('aria-controls')!.split(' ')) expect(document.getElementById(id)).not.toBeNull();
+
+    fireEvent.click(details);
+    expect(details).toHaveAttribute('aria-expanded', 'true');
+    expect(hiddenBelowMd(banner.querySelector('[data-chain-explain]'))).toBe(false);
+    expect(hiddenBelowMd(fact('Head seq'))).toBe(false);
+    expect(hiddenBelowMd(fact('Head hash'))).toBe(false);
+    expect(banner.querySelector('[data-chain-short]')).toBeNull();
+  });
+
+  it('M7: the first check, still running, shows the same facts as placeholders and keeps Details’ place', async () => {
+    handler = () => new Promise<Response>(() => {});
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText('Checking the chain head…');
+    const banner = document.querySelector('[data-chain-state="checking"]') as HTMLElement;
+    const dl = banner.querySelector('dl')!;
+    expect(dl).toHaveAttribute('aria-hidden', 'true');
+    expect([...dl.querySelectorAll('dt')].map(d => d.textContent)).toEqual(['Head seq', 'Checked at', 'Head hash']);
+    expect(banner.querySelector('[data-chain-details-space]')!.className).toMatch(/\bmd:hidden\b/);
+  });
+
+  it.each([
+    ['failed', () => json(200, { ...CHAIN_OK, head_matches_events_table: false }), /Chain head check FAILED at seq #42/],
+    ['failed (head missing)', () => json(503, { error: 'CHAIN_HEAD_MISSING' }), /chain head is missing/],
+    ['unavailable', () => json(502, { error: 'GATEWAY_UNREACHABLE' }), /Chain status unavailable/],
+  ])('%s: never folded, no Details', async (_name, answer, title) => {
+    handler = answer;
+    render(<ChainStatusBanner />, { wrapper: Wrapper });
+    await screen.findByText(title);
+    const banner = document.querySelector('[data-chain-state]') as HTMLElement;
+    expect(within(banner).queryByRole('button', { name: 'Details' })).toBeNull();
+    expect(banner.querySelector('.max-md\\:hidden')).toBeNull();
   });
 });
 
@@ -283,11 +339,11 @@ describe('AuditTable', () => {
     const { container } = render(<AuditTable filters={{}} />, { wrapper: Wrapper });
     const seen = watchText(container);
 
-    await screen.findByText("Couldn't load the audit log");
+    await screen.findByText("Couldn’t load the audit log.");
     fail = false;
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await screen.findByText('tool_ok');
-    expect(seen.some(t => t.includes('No audit events'))).toBe(false);
+    expect(seen.some(t => /No audit events|No events match/.test(t))).toBe(false);
   });
 
   it('a filter change starts at page 1 (no cursor carried over)', async () => {
@@ -339,7 +395,7 @@ describe('AuditTable', () => {
     await act(async () => { releaseB(); await Promise.resolve(); });
     await waitFor(() => expect(screen.getByText('a-row')).toBeInTheDocument());
     expect(screen.queryByText('b-row')).not.toBeInTheDocument();
-    expect(seen.some(t => t.includes('No audit events'))).toBe(false);
+    expect(seen.some(t => /No audit events|No events match/.test(t))).toBe(false);
   });
 });
 

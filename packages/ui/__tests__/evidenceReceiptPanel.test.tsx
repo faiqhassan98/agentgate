@@ -241,6 +241,17 @@ describe('verify receipt', () => {
     expect(within(sec).getByRole('link', { name: 'System health' })).toHaveAttribute('href', '/system');
   });
 
+  it('M2: signed with a key the gateway doesn’t publish: says it can’t be checked, never that the gateway publishes it', async () => {
+    keysRes = () => json(200, { keys: [{ id: 'some-other-key', public_key_pem: VECTORS.key.public_key_pem, active: true }] });
+    const { sec } = await verify();
+    await waitFor(() => expect(result(sec)).not.toBeNull());
+    expect(checkStatus(sec)['signature']).toBe('unavailable');
+    const scope = sec.querySelector('[data-receipt-scope]');
+    expect(scope).toHaveAttribute('data-receipt-scope', 'no-key');
+    expect(scope).toHaveTextContent(/^The gateway doesn’t publish a key with this ID, so this receipt can’t be checked here\.$/);
+    expect(sec).not.toHaveTextContent(/publishes as|used to|retired|no longer/);
+  });
+
   it('a tampered receipt: verification failed on the signature', async () => {
     const t = V('tampered_binding_hash');
     receiptRes = () => json(200, { receipt: t.receipt, signature: t.signature });

@@ -96,7 +96,7 @@ describe('light theme status text contrast (WCAG AA 4.5:1)', () => {
 
     const table = readFileSync(join(__dirname, '../components/history/HistoryTable.tsx'), 'utf8');
     expect(table).not.toMatch(/text-fg-subtle/);
-    expect(table).toMatch(/className="hidden tabular-nums text-fg-muted md:max-xl:block"/);
+    expect(table).toMatch(/className="hidden whitespace-nowrap tabular-nums text-fg-muted md:max-xl:block"/);
     expect(table.match(/className="text-fg-muted">—</g)).toHaveLength(2);
   });
 

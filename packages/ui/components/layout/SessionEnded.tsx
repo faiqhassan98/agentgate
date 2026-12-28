@@ -5,7 +5,7 @@ import { usePathname } from 'next/navigation';
 import { SWRConfig } from 'swr';
 import { Button } from '@/components/ui/Button';
 import { useDialogFocus } from '@/lib/useDialogFocus';
-import { closeSessionDialog, goToSignIn, isSessionEnded, requestSignIn } from '@/lib/sessionEnd';
+import { closeSessionDialog, goToSignIn, isSessionEnded, requestSignIn, showSessionBanner } from '@/lib/sessionEnd';
 import { useSessionEnd } from '@/lib/useSessionEnd';
 
 /**
@@ -85,7 +85,9 @@ export function SessionEndedDialog() {
 export function SessionEndedBanner() {
   const pathname = usePathname();
   const { ended } = useSessionEnd();
-  if (pathname === '/login' || !ended) return null;
+  const shown = pathname !== '/login' && ended;
+  useLayoutEffect(() => (shown ? showSessionBanner() : undefined), [shown]);
+  if (!shown) return null;
   return (
     <section
       aria-label="Session"

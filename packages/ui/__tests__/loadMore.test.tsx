@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
@@ -131,6 +133,14 @@ async function loadTwoQueuePages(user: ReturnType<typeof userEvent.setup>) {
   await waitFor(() => expect(shownKeys()).toHaveLength(30));
 }
 
+describe('C1: Load more keeps its width when it says "Loading…"', () => {
+  it.each(['RunsTable', 'HistoryTable', 'AuditTable'])('%s', (name) => {
+    const dir = name === 'RunsTable' ? 'queue' : name === 'HistoryTable' ? 'history' : 'audit';
+    const src = readFileSync(join(__dirname, `../components/${dir}/${name}.tsx`), 'utf8');
+    expect(src).toMatch(/busy=\{loadMore\.busy\} className="min-w-28" data-load-more>/);
+  });
+});
+
 describe('Queue "Load more"', () => {
   it('keeps both pages on screen, in order', async () => {
     const user = userEvent.setup();
@@ -172,7 +182,7 @@ describe('Queue "Load more"', () => {
 
     await user.click(screen.getByRole('button', { name: 'Load more' }));
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load more runs.');
+    expect(alert).toHaveTextContent('Couldn’t load more actions.');
     expect(shownKeys()).toEqual(queueKeys(pending.slice(0, 25)));
     expect(screen.queryByText('Queue is clear')).not.toBeInTheDocument();
 
@@ -252,7 +262,7 @@ describe('History "Load more"', () => {
 
     await user.click(screen.getByRole('button', { name: 'Load more' }));
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load more decisions.');
+    expect(alert).toHaveTextContent('Couldn’t load more decisions.');
     expect(shownKeys()).toHaveLength(25);
     expect(screen.queryByText('No decisions yet')).not.toBeInTheDocument();
 

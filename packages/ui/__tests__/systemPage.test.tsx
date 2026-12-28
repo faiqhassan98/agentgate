@@ -84,7 +84,7 @@ describe('key fingerprint', () => {
 // The page
 // ---------------------------------------------------------------------------
 
-interface Routes { status?: Response | (() => Response); catalog?: Response; breakers?: Response; keys?: Response }
+interface Routes { status?: Response | (() => Response); catalog?: Response; breakers?: Response; keys?: Response | (() => Response) }
 let routes: Routes;
 const KEY_A = pem();
 const KEY_B = pem();
@@ -126,6 +126,21 @@ describe('System page', () => {
     expect(card('gateway').querySelector('[aria-hidden="true"]')).not.toBeNull();
     expect(card('tools').querySelector('[aria-hidden="true"]')).not.toBeNull();
     expect(card('receipt-keys').querySelector('[aria-hidden="true"]')).not.toBeNull();
+  });
+
+  it('M7: loading placeholders are shaped like the loaded rows, so the cards below don’t move', () => {
+    routes.status = () => new Promise<Response>(() => {}) as unknown as Response;
+    routes.keys = (() => new Promise<Response>(() => {})) as unknown as () => Response;
+    renderPage();
+    const g = card('gateway').querySelector('[data-gateway-skeleton]')!;
+    expect(g).toHaveAttribute('aria-hidden', 'true');
+    expect(g.children).toHaveLength(2);
+    expect(g).toHaveTextContent('Liveness /health');
+    expect(g).toHaveTextContent('Readiness /ready');
+    expect(card('gateway')).toHaveTextContent('Liveness and readiness probes');
+    const k = card('receipt-keys').querySelector('[data-receipt-keys-skeleton]')!;
+    expect(k).toHaveAttribute('aria-hidden', 'true');
+    expect(k.querySelectorAll('li')).toHaveLength(1);
   });
 
   it('gateway responding and ready', async () => {

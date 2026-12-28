@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import useSWR from 'swr';
 import { usePollWhileFailing } from '@/lib/usePoll';
 import { fetchJson, FetchError } from '@/lib/fetchJson';
@@ -8,7 +8,7 @@ import { formatDateTime } from '@/lib/datetime';
 import { isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { Button } from '@/components/ui/Button';
 import { CopyButton } from '@/components/ui/CopyButton';
-import { Shimmer } from '@/components/ui/Shimmer';
+import { GhostText, Shimmer } from '@/components/ui/Shimmer';
 import { cn } from '@/lib/cn';
 
 interface ChainStatus {
@@ -95,32 +95,63 @@ const TONE: Record<ChainState, string> = {
   unavailable: 'border-warning/40 bg-warning/10 text-warning',
 };
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
+function Fact({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
   return (
-    <div className="min-w-0">
+    <div className={cn('min-w-0', className)}>
       <dt className="text-[11px] font-medium uppercase tracking-[0.06em] text-fg-muted">{label}</dt>
       <dd className="mt-0.5 text-sm text-fg">{children}</dd>
     </div>
   );
 }
 
-function HeadFacts({ status }: { status: ChainStatus }) {
+/**
+ * `collapsed`: below md, only "Checked at" shows until Details is opened.
+ * `status` null: the first check is still on its way; the same facts, as
+ * placeholders of the same size, so the banner doesn't change height.
+ */
+function HeadFacts({ status, collapsed, id }: { status: ChainStatus | null; collapsed: boolean; id?: string }) {
+  const hide = collapsed ? 'max-md:hidden' : undefined;
   return (
-    <dl className="mt-4 grid gap-4 sm:grid-cols-[auto_auto_1fr] sm:gap-8">
-      <Fact label="Head seq">
-        <span data-head-seq className="font-mono">#{status.head_seq_no}</span>
-        {status.head_event_type && <span className="text-fg-muted"> ({status.head_event_type})</span>}
+    <dl id={id} className="mt-4 grid gap-4 sm:grid-cols-[auto_auto_1fr] sm:gap-8" aria-hidden={status ? undefined : true}>
+      <Fact label="Head seq" className={hide}>
+        {status ? (
+          <>
+            <span data-head-seq className="font-mono">#{status.head_seq_no}</span>
+            {status.head_event_type && <span className="text-fg-muted"> ({status.head_event_type})</span>}
+          </>
+        ) : <GhostText>#0000 (approved)</GhostText>}
       </Fact>
       <Fact label="Checked at">
-        <time dateTime={status.checked_at} className="tabular-nums">{formatDateTime(status.checked_at)}</time>
+        {status
+          ? <time dateTime={status.checked_at} className="tabular-nums">{formatDateTime(status.checked_at)}</time>
+          : <GhostText>Mmm 00, 00:00:00 AM</GhostText>}
       </Fact>
-      <Fact label="Head hash">
+      <Fact label="Head hash" className={hide}>
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <code data-head-hash className="min-w-0 break-all font-mono text-xs">{status.head_event_hash}</code>
-          <CopyButton text={status.head_event_hash} label="Copy head hash" />
+          {status ? (
+            <>
+              <code data-head-hash className="min-w-0 break-all font-mono text-xs">{status.head_event_hash}</code>
+              <CopyButton text={status.head_event_hash} label="Copy head hash" />
+            </>
+          ) : (
+            <>
+              <code className="min-w-0 break-all font-mono text-xs"><GhostText>{'0'.repeat(64)}</GhostText></code>
+              <Shimmer className="h-7 w-[7.5rem]" />
+            </>
+          )}
         </span>
       </Fact>
     </dl>
+  );
+}
+
+function PassedExplanation() {
+  return (
+    <>
+      The chain head is the newest event in the log, and its hash matches the hash stored on that event. This is
+      a head check only, not a walk of the whole chain: run <code className="font-mono">verify-chain</code> for
+      the full integrity check.
+    </>
   );
 }
 
@@ -142,6 +173,10 @@ export function ChainStatusBanner() {
   const guard = useRef(false);
   const [manual, setManual] = useState(false);
   const [manualDoneAt, setManualDoneAt] = useState<number | null>(null);
+  // Below md only: the passed check's explanation, head seq and hash are behind Details.
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const explainId = useId();
+  const factsId = useId();
   async function checkNow() {
     if (guard.current) return;
     guard.current = true;
@@ -209,33 +244,44 @@ export function ChainStatusBanner() {
     case 'unavailable':
       title = 'Chain status unavailable';
       body = error instanceof FetchError && error.sessionEnded
-        ? <p>Your session has ended, so the chain head can&apos;t be checked. Nothing here counts as a pass. Sign in again to check it.</p>
+        ? <p>Your session has ended, so the chain head can’t be checked. Nothing here counts as a pass. Sign in again to check it.</p>
         : error instanceof FetchError && error.status === 429
-        ? <p>The gateway is busy, so the head check didn&apos;t run. Nothing here counts as a pass. It will try again shortly.</p>
+        ? <p>The gateway is busy, so the head check didn’t run. Nothing here counts as a pass. It will try again shortly.</p>
         : error && isGatewayUnreachable(error)
-        ? <p>Can&apos;t reach the Pactra gateway, so the chain head can&apos;t be checked. Nothing here counts as a pass.</p>
+        ? <p>Can’t reach the Pactra gateway, so the chain head can’t be checked. Nothing here counts as a pass.</p>
         : (
           <p>
-            The head check didn&apos;t answer properly, so nothing here counts as a pass.
+            The head check didn’t answer properly, so nothing here counts as a pass.
             {error instanceof FetchError && <span className="ml-1 font-mono text-xs text-fg-muted">{error.code ?? `HTTP ${error.status}`}</span>}
           </p>
         );
       break;
     case 'checking':
       title = 'Checking the chain head…';
-      body = <p>Asking the gateway whether the chain head is the newest event and its hash matches.</p>;
+      // From md up a pass shows its longer explanation; an invisible copy in the
+      // same grid cell keeps that height, so the banner doesn't grow when it lands.
+      body = (
+        <div className="grid">
+          <p className="[grid-area:1/1]">Asking the gateway whether the chain head is the newest event and its hash matches.</p>
+          <p aria-hidden="true" className="invisible [grid-area:1/1] max-md:hidden"><PassedExplanation /></p>
+        </div>
+      );
       break;
     case 'passed':
       title = `Head check passed at seq #${data!.status.head_seq_no}`;
       body = (
-        <p>
-          The chain head is the newest event in the log, and its hash matches the hash stored on that event. This is
-          a head check only, not a walk of the whole chain: run <code className="font-mono">verify-chain</code> for
-          the full integrity check.
-        </p>
+        <>
+          {/* Below md the explanation is behind Details; this line says the limit meanwhile. */}
+          {!detailsOpen && <p data-chain-short className="md:hidden">Head check only, not the whole chain.</p>}
+          <p id={explainId} data-chain-explain className={cn(!detailsOpen && 'max-md:hidden')}>
+            <PassedExplanation />
+          </p>
+        </>
       );
       break;
   }
+  // Only a pass folds up on narrow screens: failure and unavailable states always show everything.
+  const collapsible = state === 'passed';
 
   const showButton = state !== 'checking' || manual;
 
@@ -264,7 +310,7 @@ export function ChainStatusBanner() {
             <div className="mt-1 text-sm text-fg">{body}</div>
             {manual && state !== 'checking' ? (
               <p data-chain-rechecking className="mt-2 text-xs text-fg-muted">
-                Checking again… What&apos;s shown is from the previous check.
+                Checking again… What’s shown is from the previous check.
               </p>
             ) : manualDoneAt !== null && state !== 'checking' ? (
               <p data-chain-checked-at className="mt-2 text-xs text-fg-muted">
@@ -280,12 +326,27 @@ export function ChainStatusBanner() {
         )}
       </div>
       {data && state !== 'unavailable' ? (
-        <HeadFacts status={data.status} />
+        <HeadFacts status={data.status} collapsed={(collapsible || state === 'checking') && !detailsOpen} id={factsId} />
       ) : state === 'checking' ? (
-        <div className="mt-4 grid gap-4 sm:grid-cols-3" aria-hidden="true">
-          <Shimmer className="h-8" /><Shimmer className="h-8" /><Shimmer className="h-8" />
-        </div>
+        <HeadFacts status={null} collapsed />
       ) : null}
+      {/* While a check runs, keep the place where a pass puts Details (below md), so the banner keeps its height. */}
+      {state === 'checking' && <div aria-hidden="true" data-chain-details-space className="mt-3 h-5 md:hidden" />}
+      {collapsible && (
+        <button
+          type="button"
+          data-chain-details
+          aria-expanded={detailsOpen}
+          aria-controls={`${explainId} ${factsId}`}
+          onClick={() => setDetailsOpen(o => !o)}
+          className="mt-3 inline-flex items-center gap-1 rounded text-sm font-medium text-fg underline underline-offset-2 hover:text-fg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-focus md:hidden"
+        >
+          Details
+          <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cn('motion-safe:transition-transform', detailsOpen && 'rotate-180')}>
+            <path d="m5 8 5 5 5-5" />
+          </svg>
+        </button>
+      )}
     </section>
   );
 }

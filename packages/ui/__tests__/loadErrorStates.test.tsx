@@ -78,7 +78,7 @@ describe('RunsTable error states', () => {
     handlers.runs = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
     wrap(<RunsTable />);
 
-    expect(await screen.findByText('Could not load the approval queue.')).toBeInTheDocument();
+    expect(await screen.findByText('Couldn’t load the approval queue.')).toBeInTheDocument();
     expect(screen.queryByText('Queue is clear')).not.toBeInTheDocument();
     expect(screen.getByText(/GATEWAY_UNREACHABLE/)).toBeInTheDocument();
     const before = runsCalls();
@@ -88,7 +88,7 @@ describe('RunsTable error states', () => {
 
     expect(await screen.findByText('create_issue')).toBeInTheDocument();
     expect(runsCalls()).toBeGreaterThan(before);
-    expect(screen.queryByText('Could not load the approval queue.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Couldn’t load the approval queue.')).not.toBeInTheDocument();
     expect(screen.queryByText('Queue is clear')).not.toBeInTheDocument();
   });
 
@@ -102,11 +102,32 @@ describe('RunsTable error states', () => {
     handlers.catalog = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
     wrap(<RunsTable />);
 
-    expect(await screen.findByText('Could not load the tool catalog.')).toBeInTheDocument();
+    expect(await screen.findByText('Couldn’t load the tool catalog.')).toBeInTheDocument();
     handlers.catalog = () => json(200, { catalog_version: 'x', tools: [] });
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() =>
-      expect(screen.queryByText('Could not load the tool catalog.')).not.toBeInTheDocument());
+      expect(screen.queryByText('Couldn’t load the tool catalog.')).not.toBeInTheDocument());
+  });
+});
+
+describe('M9: one box for one outage on the Queue', () => {
+  it('catalog and queue both down: only the queue box, which says the catalog failed too; its Retry reloads both', async () => {
+    handlers.runs = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
+    handlers.catalog = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
+    wrap(<RunsTable />);
+    expect(await screen.findByText('Couldn’t load the approval queue. The tool catalog didn’t load either.')).toBeInTheDocument();
+    expect(screen.queryByText('Couldn’t load the tool catalog.')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+    const catalogCalls = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/catalog')).length;
+    const [runsBefore, catalogBefore] = [runsCalls(), catalogCalls()];
+
+    // Only the queue comes back: the catalog box shows again, on its own.
+    handlers.runs = () => json(200, { runs: [RUN], next_cursor: null });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('create_issue')).toBeInTheDocument();
+    expect(runsCalls()).toBeGreaterThan(runsBefore);
+    expect(catalogCalls()).toBeGreaterThan(catalogBefore);
+    expect(await screen.findByText('Couldn’t load the tool catalog.')).toBeInTheDocument();
   });
 });
 
@@ -115,7 +136,7 @@ describe('HistoryTable error states', () => {
     handlers.runs = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
     wrap(<HistoryTable />);
 
-    expect(await screen.findByText('Could not load history.')).toBeInTheDocument();
+    expect(await screen.findByText('Couldn’t load history.')).toBeInTheDocument();
     expect(screen.queryByText('No decisions yet')).not.toBeInTheDocument();
 
     handlers.runs = () => json(200, { runs: [{ ...RUN, current_state: 'executed' }], next_cursor: null });

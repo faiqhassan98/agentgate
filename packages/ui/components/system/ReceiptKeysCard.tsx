@@ -5,7 +5,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { CopyButton } from '@/components/ui/CopyButton';
 import { LoadError } from '@/components/ui/LoadError';
-import { Shimmer } from '@/components/ui/Shimmer';
+import { GhostText, Shimmer } from '@/components/ui/Shimmer';
 import { fetchJson } from '@/lib/fetchJson';
 import { keyFingerprint } from '@/lib/keyFingerprint';
 import type { ReceiptKey } from '@/lib/system';
@@ -43,7 +43,19 @@ export function ReceiptKeysCard() {
         <div className="mt-3"><LoadError compact title="Couldn’t load the receipt signing keys." error={error} onRetry={() => void mutate()} lastOkAt={lastOkAt}
           focusTarget={() => document.querySelector<HTMLElement>('[data-system-card="receipt-keys"]')} /></div>
       ) : isLoading || !data ? (
-        <div className="mt-4 space-y-2" aria-hidden="true"><Shimmer className="h-12 w-full" /></div>
+        // Shaped like one key row, the usual case, so nothing below moves when it loads.
+        <ul className="mt-3 divide-y divide-line" aria-hidden="true" data-receipt-keys-skeleton>
+          <li className="space-y-1 py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="font-mono text-sm"><GhostText>receipt-key-01</GhostText></code>
+              <Shimmer className="h-[22px] w-44 rounded-full" />
+            </div>
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <code className="break-words font-mono text-xs"><GhostText>{`SHA-256 ${Array(16).fill('0000').join(' ')}`}</GhostText></code>
+              <Shimmer className="h-7 w-[7.5rem]" />
+            </span>
+          </li>
+        </ul>
       ) : data.keys.length === 0 ? (
         <p data-no-receipt-keys className="mt-4 rounded-md bg-surface-2 px-3 py-2 text-sm text-fg">
           Receipt signing isn’t configured. This gateway doesn’t sign approval receipts or evidence bundles.

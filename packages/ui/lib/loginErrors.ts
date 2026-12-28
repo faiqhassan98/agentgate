@@ -1,6 +1,6 @@
 export const INVALID_TOKEN_TEXT = 'Invalid token. Please try again.';
 export const FORBIDDEN_TEXT =
-  "Sign-in was refused: this page's address doesn't match NEXT_PUBLIC_APP_URL in the UI's settings. Open the UI at that address, or update the setting.";
+  "Sign-in was refused: this page’s address doesn’t match NEXT_PUBLIC_APP_URL in the UI's settings. Open the UI at that address, or update the setting.";
 
 /** "in 5 minutes" / "in 30 seconds" from a Retry-After header (seconds); null if absent or not a number. */
 function retryIn(retryAfter: string | null): string | null {

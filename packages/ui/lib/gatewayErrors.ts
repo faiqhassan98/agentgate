@@ -23,25 +23,25 @@ export function meansNoLongerPending(code: string | null): boolean {
 }
 
 /** The gateway refused the UI's own credentials (its 401, passed on by the proxy as 502 GATEWAY_AUTH_FAILED). */
-export const GATEWAY_AUTH_TEXT = "The gateway didn't accept the UI's credentials, so nothing was decided. Check APPROVER_TOKEN in the UI's settings.";
+export const GATEWAY_AUTH_TEXT = "The gateway didn’t accept the UI’s credentials, so nothing was decided. Check APPROVER_TOKEN in the UI's settings.";
 
 const ACTION_ERROR_TEXT: Record<string, string> = {
   APPROVAL_EXPIRED: 'Time ran out before the gateway received this. Nothing was approved.',
-  PAYLOAD_HASH_MISMATCH: "The payload didn't match the one you reviewed, so the gateway rejected the run.",
+  PAYLOAD_HASH_MISMATCH: "The payload didn’t match the one you reviewed, so the gateway rejected the run.",
   PAYLOAD_INTEGRITY_FAILED: 'The stored payload failed its integrity check. Nothing was approved.',
-  CATALOG_CHANGED: "The tool catalog changed after this run was proposed, so it can't be approved.",
-  SELF_APPROVAL_FORBIDDEN: "You can't approve a request made under your own identity.",
-  DUPLICATE_VOTE: "You've already voted on this run.",
-  OUTCOME_UNKNOWN: "This run's outcome is unknown and needs an operator to resolve it.",
+  CATALOG_CHANGED: "The tool catalog changed after this run was proposed, so it can’t be approved.",
+  SELF_APPROVAL_FORBIDDEN: "You can’t approve a request made under your own identity.",
+  DUPLICATE_VOTE: "You’ve already voted on this run.",
+  OUTCOME_UNKNOWN: "This run’s outcome is unknown and needs an operator to resolve it.",
   NOT_FOUND: 'This run is no longer pending.',
   STATE_CONFLICT: 'This run is no longer pending.',
   INVALID_TRANSITION: 'This run is no longer pending.',
   // Only when no connection was made (lib/gateway.ts): then nothing was sent.
-  GATEWAY_UNREACHABLE: "Can't reach the gateway. Nothing was sent; try again when it's back.",
+  GATEWAY_UNREACHABLE: "Can’t reach the gateway. Nothing was sent; try again when it’s back.",
   GATEWAY_AUTH_FAILED: GATEWAY_AUTH_TEXT,
   // The gateway's throttle runs before the decision is read; the UI's own gate never sent it.
-  RATE_LIMITED: "The gateway is busy, so this wasn't sent. Try again in a moment.",
-  AUTH_RATE_LIMITED: "The gateway is busy, so this wasn't sent. Try again in a moment.",
+  RATE_LIMITED: "The gateway is busy, so this wasn’t sent. Try again in a moment.",
+  AUTH_RATE_LIMITED: "The gateway is busy, so this wasn’t sent. Try again in a moment.",
 };
 
 /**

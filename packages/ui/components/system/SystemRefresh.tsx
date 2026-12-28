@@ -8,6 +8,7 @@ import { formatDateTime } from '@/lib/datetime';
 import { FetchError } from '@/lib/fetchJson';
 import { isGatewayBusy, isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { usePollWhileFailing } from '@/lib/usePoll';
+import { isSessionEnded } from '@/lib/sessionEnd';
 
 /** Every System health card polls on this one cycle. */
 export const SYSTEM_REFRESH_MS = 15_000;
@@ -22,12 +23,13 @@ export const SYSTEM_KEYS = {
   catalog: '/api/catalog',
   receiptKeys: '/api/receipt-keys',
 } as const;
-type CardName = keyof typeof SYSTEM_KEYS;
+export type CardName = keyof typeof SYSTEM_KEYS;
 const CARDS = Object.keys(SYSTEM_KEYS) as CardName[];
 
 /** What a card's last request said about the gateway. 429 is "busy", never an outage. */
-type Outcome = 'ok' | 'unreachable' | 'busy' | 'error';
+export type Outcome = 'ok' | 'unreachable' | 'busy' | 'error' | 'session_ended';
 function outcomeOf(error: unknown): Outcome {
+  if (error instanceof FetchError && error.sessionEnded) return 'session_ended';
   if (isGatewayUnreachable(error)) return 'unreachable';
   if (isGatewayBusy(error)) return 'busy';
   return 'error';
@@ -53,12 +55,19 @@ const SystemRefreshContext = createContext<Ctx | null>(null);
 interface HeaderState { checking: boolean; checkedAt: number | null; summary: string }
 const HeaderContext = createContext<{ state: HeaderState; checkAll: () => void } | null>(null);
 
-function summaryOf(outcomes: Map<CardName, Outcome>): string {
+/**
+ * What one "Check again" found. A session end wins over everything (once it
+ * has ended, polling pauses and the cards don't answer at all); "up to date"
+ * only when every card answered and every answer was a success.
+ */
+export function summaryOf(outcomes: Map<CardName, Outcome>, sessionEnded: boolean): string {
   const all = [...outcomes.values()];
+  if (sessionEnded || all.includes('session_ended')) return 'your session has ended, so nothing was checked';
   if (all.includes('unreachable')) return 'the gateway is unreachable';
   if (all.includes('busy')) return 'the gateway was busy, so some cards will try again shortly';
   if (all.includes('error')) return 'some cards couldn’t be refreshed';
-  return 'everything is up to date';
+  if (CARDS.every(c => outcomes.get(c) === 'ok')) return 'everything is up to date';
+  return 'some cards didn’t answer';
 }
 
 /**
@@ -84,6 +93,8 @@ export function SystemRefreshProvider({ children }: { children: ReactNode }) {
 
   const report = useCallback((card: CardName, outcome: Outcome) => {
     outcomes.current.set(card, outcome);
+    // Only a reachable/unreachable change sets off a re-check; busy, errors and
+    // the session ending (not about the gateway) don't.
     if (outcome !== 'ok' && outcome !== 'unreachable') return;
     const before = reach.current;
     reach.current = outcome;
@@ -103,7 +114,7 @@ export function SystemRefreshProvider({ children }: { children: ReactNode }) {
     void recheck(CARDS).finally(() => {
       running.current = false;
       lastRecheck.current = Date.now();
-      setState({ checking: false, checkedAt: Date.now(), summary: summaryOf(outcomes.current) });
+      setState({ checking: false, checkedAt: Date.now(), summary: summaryOf(outcomes.current, isSessionEnded()) });
     });
   }, [recheck]);
 
@@ -129,11 +140,7 @@ export function useSystemCard<T>(card: CardName, fetcher: (key: never) => Promis
     revalidateOnFocus: false,
     shouldRetryOnError: false,
     onSuccess: () => { setLastOkAt(Date.now()); ctx?.report(card, 'ok'); },
-    onError: (err: unknown) => {
-      // The session ending isn't about the gateway.
-      if (err instanceof FetchError && err.sessionEnded) return;
-      ctx?.report(card, outcomeOf(err));
-    },
+    onError: (err: unknown) => { ctx?.report(card, outcomeOf(err)); },
   });
   usePollWhileFailing(swr.error, () => swr.mutate(), SYSTEM_REFRESH_MS);
   // A spread would read every SWR getter; keep the response object as it is.
@@ -146,7 +153,7 @@ export function SystemHeader() {
   const { checking, checkedAt, summary } = h?.state ?? { checking: false, checkedAt: null, summary: '' };
   const at = checkedAt !== null ? formatDateTime(new Date(checkedAt)) : null;
   return (
-    <PageHeader title="System health" description="Gateway probes, tools, circuit breakers and receipt keys. Read-only.">
+    <PageHeader title="System health" description="Gateway probes, tools, circuit breakers and receipt keys. Read-only." times>
       <div className="flex shrink-0 flex-col items-end gap-1 text-right">
         <Button size="sm" onClick={() => h?.checkAll()} loading={checking} data-system-check>
           {checking ? 'Checking…' : 'Check again'}

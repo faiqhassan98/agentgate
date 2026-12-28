@@ -69,6 +69,33 @@ export function getSessionEndState(): SessionEndState {
   return state;
 }
 
+/**
+ * How many session banners (each with its own Sign in) are on screen. While
+ * one is, an error box outside a dialog can say "session ended" in one line
+ * without its own Sign in: the banner's stays visible after the dialog closes.
+ */
+let bannersShown = 0;
+const bannerListeners = new Set<() => void>();
+
+/** Called by SessionEndedBanner while it is shown; returns the undo. */
+export function showSessionBanner(): () => void {
+  bannersShown += 1;
+  for (const l of bannerListeners) l();
+  return () => {
+    bannersShown -= 1;
+    for (const l of bannerListeners) l();
+  };
+}
+
+export function isSessionBannerShown(): boolean {
+  return bannersShown > 0;
+}
+
+export function subscribeSessionBanner(l: () => void): () => void {
+  bannerListeners.add(l);
+  return () => { bannerListeners.delete(l); };
+}
+
 export const SIGNED_IN_STATE: SessionEndState = INITIAL;
 
 /** Tests only: back to signed in. */

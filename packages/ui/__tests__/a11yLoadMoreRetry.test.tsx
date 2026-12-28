@@ -101,7 +101,7 @@ function holdNextPage(path: string) {
 }
 
 describe.each([
-  ['Queue', () => <RunsTable />, '/api/runs', openers, 25, 30, '5 more runs loaded, 30 shown.'],
+  ['Queue', () => <RunsTable />, '/api/runs', openers, 25, 30, '5 more actions loaded, 30 shown.'],
   ['History', () => <HistoryTable />, '/api/runs', openers, 25, 30, '5 more decisions loaded, 30 shown.'],
   ['Audit', () => <AuditTable filters={{}} />, '/api/audit', toggles, 50, 60, '10 more events loaded, 60 shown.'],
 ] as const)('%s "Load more"', (_name, ui, path, rows, first, all, said) => {

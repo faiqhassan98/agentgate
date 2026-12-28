@@ -14,7 +14,7 @@ vi.mock('next/link', () => ({
 let mockPath = '/';
 
 import { RunsTable } from '@/components/queue/RunsTable';
-import { AUTO_CLOSE_MS } from '@/components/queue/ActionDetailPanel';
+import { AUTO_CLOSE_MS, quorumText } from '@/components/queue/ActionDetailPanel';
 import { RunRow } from '@/components/queue/RunRow';
 import { HistoryTable } from '@/components/history/HistoryTable';
 import { Sidebar, PENDING_COUNT_REFRESH_MS } from '@/components/layout/Sidebar';
@@ -210,10 +210,10 @@ describe('error states', () => {
   it.each(['GATEWAY_UNREACHABLE', 'GATEWAY_TIMEOUT'])('%s → distinct "gateway unreachable" state with Retry', async (code) => {
     runsResponse = () => json(502, { error: code });
     render(<Page><RunsTable /></Page>);
-    const alert = await screen.findByText("Can't reach the Pactra gateway");
+    const alert = await screen.findByText("Can’t reach the Pactra gateway");
     const box = alert.closest('[role="alert"]')!;
     expect(box).toHaveAttribute('data-error-kind', 'unreachable');
-    expect(box).toHaveTextContent('Could not load the approval queue.');
+    expect(box).toHaveTextContent('Couldn’t load the approval queue.');
     expect(within(box as HTMLElement).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(screen.queryByText('Queue is clear')).not.toBeInTheDocument();
   });
@@ -221,16 +221,16 @@ describe('error states', () => {
   it('a gateway error that is not an outage keeps the ordinary error state', async () => {
     runsResponse = () => json(500, { error: 'internal' });
     render(<Page><RunsTable /></Page>);
-    const title = await screen.findByText('Could not load the approval queue.');
+    const title = await screen.findByText('Couldn’t load the approval queue.');
     expect(title.closest('[role="alert"]')).toHaveAttribute('data-error-kind', 'error');
-    expect(screen.queryByText("Can't reach the Pactra gateway")).not.toBeInTheDocument();
+    expect(screen.queryByText("Can’t reach the Pactra gateway")).not.toBeInTheDocument();
   });
 
   it('is reusable: History gets the same unreachable state', async () => {
     runsResponse = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
     render(<Page><HistoryTable /></Page>);
-    expect(await screen.findByText("Can't reach the Pactra gateway")).toBeInTheDocument();
-    expect(screen.getByText('Could not load history.')).toBeInTheDocument();
+    expect(await screen.findByText("Can’t reach the Pactra gateway")).toBeInTheDocument();
+    expect(screen.getByText('Couldn’t load history.')).toBeInTheDocument();
   });
 });
 
@@ -306,7 +306,7 @@ describe('the open panel while the queue refreshes', () => {
     runsResponse = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
     await refreshQueue();
     const notice = await waitFor(() => { const el = dialog.querySelector('[data-refresh-failed]'); expect(el).not.toBeNull(); return el!; });
-    expect(notice).toHaveTextContent("Couldn't refresh this run's status, so it may have changed. Approve and Reject still check with the gateway.");
+    expect(notice).toHaveTextContent("Couldn’t refresh this action’s status, so it may have changed. Approve and Reject still check with the gateway.");
     expect(notice.closest('[data-panel-live]')).not.toBeNull();
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled();
 
@@ -352,6 +352,16 @@ describe('decision panel', () => {
     );
   });
 
+  it('C4: the target is one box, so a target that fits on a line never splits at a hyphen', async () => {
+    const user = userEvent.setup();
+    render(<Page><RunsTable /></Page>);
+    const dialog = await openRun(user, 1);
+    const target = dialog.querySelector('[data-approve-target]') as HTMLElement;
+    expect(target).toHaveTextContent('acme/widgets');
+    expect(target.className).toMatch(/\binline-block\b/);
+    expect(target.className).toContain('max-w-full');
+  });
+
   it('without a target the sentence leaves it out', async () => {
     const user = userEvent.setup();
     render(<Page><RunsTable /></Page>);
@@ -364,15 +374,35 @@ describe('decision panel', () => {
     render(<Page><RunsTable /></Page>);
     let dialog = await openRun(user, 3);
     expect(dialog).toHaveTextContent('1 of 2 votes');
-    expect(dialog).toHaveTextContent("You haven't voted");
-    expect(dialog.querySelector('[data-approve-sentence]')).toHaveTextContent('It needs 2 approvals; yours would be vote 2 of 2.');
+    expect(dialog).toHaveTextContent("You haven’t voted");
+    expect(dialog.querySelector('[data-approve-sentence]')).toHaveTextContent('It has 1 of 2 approvals. Yours would complete it.');
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     detailOver['c-3'] = { has_voted: true, voted_approver_ids: ['approver-001'] };
     dialog = await openRun(user, 3);
-    expect(dialog).toHaveTextContent("You've voted");
+    expect(dialog).toHaveTextContent("You’ve voted");
     expect(within(dialog).getByRole('button', { name: 'Vote recorded' })).toBeDisabled();
+  });
+
+  // M4: from the current count; never "the first" once someone has approved.
+  it.each([
+    [2, 0, false, 'It needs 2 approvals from different approvers. Yours would be the first.'],
+    [2, 1, false, 'It has 1 of 2 approvals. Yours would complete it.'],
+    [2, 2, false, 'It already has 2 of 2 approvals.'],
+    [3, 0, false, 'It needs 3 approvals from different approvers. Yours would be the first.'],
+    [3, 1, false, 'It has 1 of 3 approvals. Yours would be approval 2 of 3.'],
+    [3, 2, false, 'It has 2 of 3 approvals. Yours would complete it.'],
+    // Voted: the count includes my vote (0 = the count hasn't caught up yet).
+    [2, 0, true, 'You’ve approved. It needs 1 more approval, from another approver.'],
+    [2, 1, true, 'You’ve approved. It needs 1 more approval, from another approver.'],
+    [2, 2, true, 'You’ve approved. It has the 2 approvals it needs.'],
+    [3, 0, true, 'You’ve approved. It needs 2 more approvals, from other approvers.'],
+    [3, 1, true, 'You’ve approved. It needs 2 more approvals, from other approvers.'],
+    [3, 2, true, 'You’ve approved. It needs 1 more approval, from another approver.'],
+  ])('quorum %i with %i votes so far (voted: %s): "%s"', (quorum, votes, voted, text) => {
+    expect(quorumText(quorum, votes, voted)).toBe(text);
+    if (votes > 0) expect(quorumText(quorum, votes, voted)).not.toMatch(/first/);
   });
 
   it('why it was escalated, with the per-rule verdicts collapsed, in stored order, as text', async () => {
@@ -404,7 +434,7 @@ describe('decision panel', () => {
     const user = userEvent.setup();
     render(<Page><RunsTable /></Page>);
     const dialog = await openRun(user, 1);
-    expect(await within(dialog).findByText("Couldn't load the escalation reason.")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Couldn’t load the escalation reason.")).toBeInTheDocument();
     const approve = within(dialog).getByRole('button', { name: 'Approve' });
     expect(approve).toBeEnabled();
     await user.click(approve);
@@ -434,7 +464,7 @@ describe('decision panel', () => {
     const dialog = await openRun(user, 1);
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
     expect(within(dialog).getByRole('button', { name: 'Reject' })).toBeDisabled();
-    expect(dialog.querySelector('[data-blocked-reason]')).toHaveTextContent(/Time ran out at .+\. This run can't be approved or rejected now\./);
+    expect(dialog.querySelector('[data-blocked-reason]')).toHaveTextContent(/Time ran out at .+\. This action can’t be approved or rejected now\./);
   });
 
   it('decided elsewhere: the panel stays open, keeps typed text, says what happened; rows keep their order', async () => {

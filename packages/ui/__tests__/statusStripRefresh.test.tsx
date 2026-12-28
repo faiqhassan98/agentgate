@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig, useSWRConfig } from 'swr';
 import { SystemStatusStrip } from '@/components/layout/SystemStatusStrip';
+import { resetSessionEndForTests } from '@/lib/sessionEnd';
 
 // The sidebar circuit-breaker strip when a refresh fails: keep the last known
 // chips and say the status couldn't be refreshed, never quietly drop them.
@@ -16,7 +17,7 @@ beforeEach(() => {
   answer = () => new Response(JSON.stringify({ circuit_breakers: BREAKERS }), { status: 200, headers: { 'content-type': 'application/json' } });
   vi.stubGlobal('fetch', vi.fn(async () => answer()));
 });
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.unstubAllGlobals(); resetSessionEndForTests(); });
 
 let refresh: () => Promise<unknown> = async () => {};
 function Refresher() {
@@ -49,7 +50,7 @@ describe.each(['sidebar', 'bar'] as const)('%s', (variant) => {
     await act(async () => { await refresh().catch(() => {}); });
 
     expect(chips()).toEqual(['create_pull_request', 'close_issue']);
-    expect(screen.getByText("Couldn't refresh circuit-breaker status.")).toHaveAttribute('data-breaker-stale');
+    expect(screen.getByText('Couldn’t refresh circuit-breaker status: the gateway isn’t answering.')).toHaveAttribute('data-breaker-stale');
 
     // The next good answer clears the note.
     answer = () => new Response(JSON.stringify({ circuit_breakers: BREAKERS.slice(1) }), { status: 200 });
@@ -61,7 +62,7 @@ describe.each(['sidebar', 'bar'] as const)('%s', (variant) => {
   it('says it couldn\'t load when the first request fails', async () => {
     failWith(502, 'not json');
     renderStrip(variant);
-    await waitFor(() => expect(screen.getByText("Couldn't load circuit-breaker status.")).toHaveAttribute('data-breaker-stale'));
+    await waitFor(() => expect(screen.getByText('Couldn’t load circuit-breaker status.')).toHaveAttribute('data-breaker-stale'));
     expect(chips()).toEqual([]);
   });
 });
@@ -79,8 +80,21 @@ it('rail: keeps the tripped count and names the failed refresh in its label', as
   await act(async () => { await refresh().catch(() => {}); });
   const after = document.querySelector<HTMLElement>('[data-breaker-rail]')!;
   expect(after.getAttribute('data-breaker-rail')).toBe(tone);
-  expect(after.querySelector('.sr-only')!.textContent).toBe(`${before}. Couldn't refresh circuit-breaker status.`);
+  expect(after.querySelector('.sr-only')!.textContent).toBe(`${before}. Couldn’t refresh circuit-breaker status.`);
   expect(after).toHaveAttribute('data-breaker-stale');
-  expect(after.getAttribute('title')).toMatch(/couldn't refresh/i);
-  expect(after).toHaveTextContent(/couldn't refresh/i);
+  expect(after.getAttribute('title')).toMatch(/couldn’t refresh/i);
+  expect(after).toHaveTextContent(/couldn’t refresh/i);
+});
+
+describe('M9: the strip says why, so it reads as the same outage the page shows', () => {
+  it.each([
+    [502, { error: 'GATEWAY_UNREACHABLE' }, 'Couldn’t load circuit-breaker status: the gateway isn’t answering.'],
+    [429, { error: 'RATE_LIMITED' }, 'Couldn’t load circuit-breaker status: the gateway is busy.'],
+    [401, { error: 'UNAUTHENTICATED' }, 'Couldn’t load circuit-breaker status: your session has ended.'],
+    [500, { error: 'SOMETHING_ELSE' }, 'Couldn’t load circuit-breaker status.'],
+  ])('HTTP %i %j: "%s"', async (status, body, text) => {
+    failWith(status, JSON.stringify(body));
+    renderStrip('bar');
+    await waitFor(() => expect(screen.getByText(text)).toHaveAttribute('data-breaker-stale'));
+  });
 });

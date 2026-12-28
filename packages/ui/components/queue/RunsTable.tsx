@@ -168,7 +168,7 @@ function SkeletonRows() {
 }
 
 const ROW_OPENER = '[data-row-open]';
-const RUN_NOUN = ['run', 'runs'] as const;
+const RUN_NOUN = ['action', 'actions'] as const;
 
 const QUEUE_EMPTY_ICON = (
   <svg className="h-10 w-10" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
@@ -264,13 +264,21 @@ export function RunsTable() {
   useEffect(() => () => publishLoadedRuns('queue', []), []);
   useOpenRequests('queue', rows, r => r.run.correlation_id, r => openPanel(r.run, r.page));
 
+  const catalogToo = catalogError !== undefined ? ' The tool catalog didn’t load either.' : '';
+  function retryBoth() {
+    void retryRuns();
+    if (catalogError !== undefined) retryCatalog();
+  }
+
   return (
     <div ref={rootRef} data-hold-root>
       <p role="status" className="sr-only" data-load-more-status>{loadMore.announcement}</p>
-      {catalogError !== undefined && (
+      {/* One box per outage: while the queue's own box is up, it also covers the
+          catalog (and its Retry reloads both). */}
+      {catalogError !== undefined && runsError === undefined && (
         <LoadError
           compact
-          title="Could not load the tool catalog."
+          title="Couldn’t load the tool catalog."
           error={catalogError}
           onRetry={retryCatalog}
           focusTarget={afterRetry}
@@ -280,11 +288,11 @@ export function RunsTable() {
       {runsError !== undefined && runs.length > 0 && (
         <LoadError
           compact
-          title={loadMoreFailed
-            ? 'Could not load more runs.'
-            : 'Could not refresh the queue. Showing the last loaded results.'}
+          title={(loadMoreFailed
+            ? 'Couldn’t load more actions.'
+            : 'Couldn’t refresh the queue. Showing the last loaded actions.') + catalogToo}
           error={runsError}
-          onRetry={() => { void retryRuns(); }}
+          onRetry={retryBoth}
           focusTarget={afterRetry}
         />
       )}
@@ -303,8 +311,10 @@ export function RunsTable() {
       <Table stack className="md:max-xl:[&_td]:px-3 md:max-xl:[&_th]:px-3" data-queue-table>
         <THead>
           <tr>
-            <TH>Tool</TH>
-            <TH>Agent</TH>
+            {/* From lg up, Tool and Agent get set shares so the browser doesn't give
+                all the spare width to Target and squeeze a normal tool name onto two lines. */}
+            <TH className="lg:w-[28%]" data-col="tool">Tool</TH>
+            <TH className="lg:w-[16%]" data-col="agent">Agent</TH>
             <TH>Target</TH>
             <TH>Risk</TH>
             <TH>Time left</TH>
@@ -316,9 +326,9 @@ export function RunsTable() {
             <TR>
               <TD colSpan={6}>
                 <LoadError
-                  title="Could not load the approval queue."
+                  title={`Couldn’t load the approval queue.${catalogToo}`}
                   error={runsError}
-                  onRetry={() => { void retryRuns(); }}
+                  onRetry={retryBoth}
                   focusTarget={afterRetry}
                 />
               </TD>
@@ -328,7 +338,7 @@ export function RunsTable() {
           ) : display.length === 0 ? (
             <TR>
               <TD colSpan={6}>
-                <EmptyState icon={QUEUE_EMPTY_ICON} title="Queue is clear" description="No actions are pending approval right now" />
+                <EmptyState icon={QUEUE_EMPTY_ICON} title="Queue is clear" description="No actions are waiting for approval right now." />
               </TD>
             </TR>
           ) : (
@@ -351,7 +361,7 @@ export function RunsTable() {
 
       {nextCursor && runsError === undefined && (
         <div className="mt-4 flex justify-center">
-          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} data-load-more>
+          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} className="min-w-28" data-load-more>
             {loadMore.busy ? 'Loading…' : 'Load more'}
           </Button>
         </div>

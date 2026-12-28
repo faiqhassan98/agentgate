@@ -52,7 +52,7 @@ const EMPTY_TEXT: Record<OutcomeChip, { title: string; description: string }> = 
   blocked: { title: 'No blocked runs', description: 'Runs the policy engine stopped before any approval appear here.' },
   expired: { title: 'No expired runs', description: 'Runs nobody decided on in time appear here.' },
   failed: { title: 'No failed runs', description: 'Runs that failed before or during execution appear here.' },
-  outcome_unknown: { title: 'No runs with an unknown outcome', description: 'Runs whose effect the connector could not confirm appear here.' },
+  outcome_unknown: { title: 'No runs with an unknown outcome', description: 'Runs whose effect the connector couldn’t confirm appear here.' },
 };
 
 const COLS = 7;
@@ -181,18 +181,19 @@ export function HistoryTable() {
 
   return (
     <div ref={rootRef} data-hold-root className="space-y-4">
-      {/* The slot is fixed-size: where the chips leave no room for it, it always takes its own line. */}
+      {/* The slot is fixed-size: where the chips leave no room for it, it always takes its own line,
+          flush right (ml-auto) with the table's edge, as on Audit. */}
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <ChipGroup label="Outcome" options={OUTCOME_CHIPS} value={chip} onChange={setChip} />
-        <NewRowsButton count={held} noun={DECISION_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
+        <NewRowsButton className="ml-auto" count={held} noun={DECISION_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
       </div>
 
       {error !== undefined && runs.length > 0 && (
         <LoadError
           compact
           title={loadMoreFailed
-            ? 'Could not load more decisions.'
-            : 'Could not refresh history. Showing the last loaded results.'}
+            ? 'Couldn’t load more decisions.'
+            : 'Couldn’t refresh history. Showing the last loaded decisions.'}
           error={error}
           onRetry={() => { void mutate(); }}
           focusTarget={afterRetry}
@@ -202,21 +203,22 @@ export function HistoryTable() {
       <Table stack className="md:table-fixed">
         <THead>
           <tr>
-            {/* Widths sum to 100% at 768–1279px (Decided at folded) and ~98% from 1280px. */}
-            <TH className="w-[22%] px-3">Tool</TH>
-            <TH className="w-[13%] px-3 xl:w-[14%]">Agent</TH>
-            <TH className="w-[16%] px-3 xl:w-[15%]">Target</TH>
-            <TH className="w-[15%] px-3 xl:w-[13%]">Outcome</TH>
-            <TH className="w-[22%] px-3 xl:w-[12%]">Decided by</TH>
-            <TH className={cn('w-[12%] px-3 xl:w-[15%]', WIDE_ONLY)}>Decided at</TH>
-            <TH className="w-[12%] px-3 xl:w-[8%]">Risk</TH>
+            {/* Widths sum to 100% at 768–1279px (Decided at folded into Decided by,
+                which is sized so the folded time fits on one line) and from 1280px. */}
+            <TH className="w-[17%] px-3 xl:w-[18%]">Tool</TH>
+            <TH className="w-[15%] px-3">Agent</TH>
+            <TH className="w-[20%] px-3 xl:w-[22%]">Target</TH>
+            <TH className="w-[13%] px-3 xl:w-[10%]">Outcome</TH>
+            <TH className="w-[25%] px-3 xl:w-[11%]">Decided by</TH>
+            <TH className={cn('px-3 xl:w-[16%]', WIDE_ONLY)}>Decided at</TH>
+            <TH className="w-[10%] px-3 xl:w-[8%]">Risk</TH>
           </tr>
         </THead>
         <TBody>
           {error !== undefined && runs.length === 0 ? (
             <TR>
               <TD colSpan={COLS}>
-                <LoadError title="Could not load history." error={error} onRetry={() => { void mutate(); }} focusTarget={afterRetry} />
+                <LoadError title="Couldn’t load history." error={error} onRetry={() => { void mutate(); }} focusTarget={afterRetry} />
               </TD>
             </TR>
           ) : (isLoading || pages === undefined) && runs.length === 0 ? (
@@ -240,19 +242,19 @@ export function HistoryTable() {
                     selectedId === run.id ? 'bg-brand-violet/10' : 'hover:bg-surface-2 focus-within:bg-surface-2',
                   )}
                 >
-                  <TD className="px-3 md:truncate">
+                  <TD className="px-3">
                     {/* Keyboard entry point; a row click still opens the panel too. */}
                     <button
                       type="button"
                       data-row-open={run.id}
                       aria-label={`Open ${safeString(run.tool_name)} decision for ${safeString(run.actor_id)}`}
                       onClick={(e) => { e.stopPropagation(); openPanel(run); }}
-                      className={cn(rowOpenButton, 'max-w-full truncate text-xs text-fg')}
+                      className={cn(rowOpenButton, 'text-xs text-fg [overflow-wrap:anywhere]')}
                     >
-                      <SafeText text={run.tool_name} />
+                      <SafeText text={run.tool_name} breakAfter="_" />
                     </button>
                   </TD>
-                  <TD label="Agent" className="px-3 font-mono text-xs text-fg-muted md:truncate" title={safeString(run.actor_id, { isolate: true })}><SafeText text={run.actor_id} /></TD>
+                  <TD label="Agent" className="px-3 font-mono text-xs text-fg-muted [overflow-wrap:anywhere]"><SafeText text={run.actor_id} /></TD>
                   <TD label="Target" className="px-3 font-mono text-xs text-fg">
                     {run.target
                       ? <span data-target className="min-w-0 [overflow-wrap:anywhere] max-md:text-right"><SafeText text={run.target} breakAfter="/" /></span>
@@ -267,7 +269,7 @@ export function HistoryTable() {
                       {run.decided_by ? <SafeText text={run.decided_by} /> : <span aria-label="No approver" className="text-fg-muted">—</span>}
                     </span>
                     {/* Folded "Decided at" for 768–1279px. */}
-                    <span className="hidden tabular-nums text-fg-muted md:max-xl:block">{formatDateTime(at)}</span>
+                    <span data-decided-at-folded className="hidden whitespace-nowrap tabular-nums text-fg-muted md:max-xl:block">{formatDateTime(at)}</span>
                   </TD>
                   <TD label="Decided at" className={cn('px-3 whitespace-nowrap text-xs tabular-nums text-fg-muted', WIDE_ONLY)}>
                     <time data-decided-at dateTime={at} title={run.decided_at ? at : `Last update ${at}`}>{formatDateTime(at)}</time>
@@ -284,7 +286,7 @@ export function HistoryTable() {
 
       {nextCursor && error === undefined && (
         <div className="flex justify-center">
-          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} data-load-more>
+          <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} className="min-w-28" data-load-more>
             {loadMore.busy ? 'Loading…' : 'Load more'}
           </Button>
         </div>

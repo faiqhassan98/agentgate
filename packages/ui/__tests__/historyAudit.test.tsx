@@ -576,6 +576,49 @@ describe('Audit table', () => {
   });
 });
 
+describe('M6: Audit keeps the "Show N new" slot in every state that shows the table or the empty card', () => {
+  const firstIsSlot = () => {
+    const root = document.querySelector('[data-hold-root]')!;
+    return root.firstElementChild?.querySelector('[data-new-rows]') ?? null;
+  };
+
+  it('loading, loaded and empty: the slot is always first, the same element, so the table never moves', async () => {
+    let release: () => void = () => {};
+    let events = [auditEvent(2), auditEvent(1)];
+    handler = () => new Promise<Response>(r => { release = () => r(json(200, { events, next_cursor: null })); });
+    const { rerender } = render(<SWRConfig value={SWR_TEST_CONFIG}><AuditTable filters={{}} /></SWRConfig>);
+    await waitFor(() => expect(document.querySelector('[data-skeleton-row]')).not.toBeNull());
+    const slot = firstIsSlot();
+    expect(slot).not.toBeNull();
+    await act(async () => { release(); });
+    await screen.findByText('tool-2');
+    expect(firstIsSlot()).toBe(slot);
+
+    // A filter with no matches: loading, then the empty card, the slot still first.
+    events = [];
+    rerender(<SWRConfig value={SWR_TEST_CONFIG}><AuditTable filters={{ actor_id: 'nobody' }} /></SWRConfig>);
+    await waitFor(() => expect(document.querySelector('[data-skeleton-row]')).not.toBeNull());
+    expect(firstIsSlot()).toBe(slot);
+    await act(async () => { release(); });
+    await screen.findByText('No events match these filters');
+    expect(screen.getByText('Clear a filter to see more.')).toBeInTheDocument();
+    expect(firstIsSlot()).toBe(slot);
+  });
+});
+
+describe('M11: Audit empty states say what happened and what to do', () => {
+  it.each([
+    [{}, 'No audit events', 'The audit log has no events.'],
+    [{ event_type: 'approved' }, 'No events match these filters', 'Clear a filter to see more.'],
+    [{ correlation_id: '00000000-0000-4000-9000-000000000001' }, 'No audit events', 'This run has no events in the log, or it was removed by retention.'],
+  ])('filters %j: "%s" / "%s"', async (filters, title, description) => {
+    render(<SWRConfig value={SWR_TEST_CONFIG}><AuditTable filters={filters} /></SWRConfig>);
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    expect(screen.getByText(description)).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/yet\./);
+  });
+});
+
 describe('Audit correlation_id filter', () => {
   const CORR = '00000000-0000-4000-9000-000000000001';
 
@@ -643,6 +686,22 @@ describe('Outcome chips styling', () => {
 
 const actorOf = (step: Element) => step.querySelector('[data-step-actor]');
 
+describe('C3: a step whose title names the person has no second line repeating the ID', () => {
+  it.each([
+    ['approved', {}, 'Approved by approver-002'],
+    ['rejected', { metadata: { reason: 'REJECTED_BY_APPROVER' } }, 'Rejected by approver-002'],
+    ['quorum_vote', {}, 'Vote by approver-002'],
+    ['evidence_exported', {}, 'Evidence exported by approver-002'],
+  ])('%s', async (type, over, title) => {
+    const dialog = renderPanel(hrun(1), [aev(1, 'proposed'), aev(2, type, { actor_id: 'approver-002', ...over })]);
+    await waitFor(() => expect(dialog.querySelector('[data-timeline]')).not.toBeNull());
+    const step = [...dialog.querySelectorAll('[data-step]')][1]!;
+    expect(step.querySelector('[data-step-title]')).toHaveTextContent(title);
+    expect(actorOf(step)).toBeNull();
+    expect(step.textContent!.split('approver-002')).toHaveLength(2);
+  });
+});
+
 describe('Timeline actors for gateway decisions', () => {
   it('escalated, blocked and auto-allow show "Policy engine"; expired and failed-from-pending show "Gateway"; people keep their IDs', async () => {
     const events = [
@@ -655,8 +714,10 @@ describe('Timeline actors for gateway decisions', () => {
     const dialog = renderPanel(hrun(1, { current_state: 'expired', decided_by: null, decided_at: null }), events);
     await waitFor(() => expect(dialog.querySelector('[data-timeline]')).not.toBeNull());
     const steps = [...dialog.querySelectorAll('[data-step]')];
-    expect(steps.map(s => actorOf(s)?.textContent)).toEqual(['agent-001', 'Policy engine', 'approver-002', 'Gateway']);
-    expect(steps.map(s => actorOf(s)?.getAttribute('data-step-actor'))).toEqual(['identity', 'system', 'identity', 'system']);
+    // C3: "Viewed by approver-002" names the person in its title, so there's no second line repeating the ID.
+    expect(steps.map(s => actorOf(s)?.textContent)).toEqual(['agent-001', 'Policy engine', undefined, 'Gateway']);
+    expect(steps[2]!.querySelector('[data-step-title]')).toHaveTextContent(/^Viewed by approver-002$/);
+    expect(steps.map(s => actorOf(s)?.getAttribute('data-step-actor'))).toEqual(['identity', 'system', undefined, 'system']);
     expect(actorOf(steps[1]!)!.className).not.toMatch(/font-mono/);
     expect(events).toEqual(stored); // display only: the events are not rewritten
   });
@@ -851,5 +912,23 @@ describe('History target column', () => {
     expect(target.innerHTML).toBe('demo-org/<wbr>demo-repo');
     expect(target.className).toMatch(/overflow-wrap:anywhere/);
     expect(target.closest('td')!.className).not.toMatch(/truncate/);
+  });
+
+  it('M3: tool and agent wrap in full (tool after each "_"); only Decided by truncates, with its full value as a tooltip; the folded time stays on one line', async () => {
+    decided = [hrun(1, { tool_name: 'create_pull_request', actor_id: 'qa-agent-with-a-very-long-identifier-end', decided_by: 'approver-with-a-long-id' })];
+    render(<Page><HistoryTable /></Page>);
+    await waitFor(() => expect(document.querySelector('[data-row-open]')).not.toBeNull());
+    const open = document.querySelector('[data-row-open]') as HTMLElement;
+    expect(open).toHaveTextContent('create_pull_request');
+    expect(open.querySelectorAll('wbr').length).toBe(2);
+    expect(open.className).toContain('[overflow-wrap:anywhere]');
+    const row = open.closest('tr')!;
+    const agent = within(row).getByText('qa-agent-with-a-very-long-identifier-end');
+    expect(agent.className).toContain('[overflow-wrap:anywhere]');
+    for (const el of [open, open.closest('td')!, agent]) expect(el.className).not.toMatch(/truncate/);
+    const by = row.querySelector('[data-decided-by]') as HTMLElement;
+    expect(by.className).toMatch(/truncate/);
+    expect(by.getAttribute('title')).toContain('approver-with-a-long-id');
+    expect((row.querySelector('[data-decided-at-folded]') as HTMLElement).className).toContain('whitespace-nowrap');
   });
 });

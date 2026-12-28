@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig } from 'swr';
@@ -145,5 +147,13 @@ describe('queue row: wraps, never truncates', () => {
     expect(row).toHaveTextContent(run.actor_id);
     expect(row.querySelector('.truncate, [class*="max-w-"]')).toBeNull();
     for (const el of [open, target, within(row).getByText(run.actor_id)]) expect(el.className).toContain('[overflow-wrap:anywhere]');
+  });
+});
+
+describe('M5: Queue Tool and Agent columns get set shares from lg up', () => {
+  it('the Tool and Agent headings carry widths, so Target can’t take all the spare room', () => {
+    const src = readFileSync(join(__dirname, '../components/queue/RunsTable.tsx'), 'utf8');
+    expect(src).toMatch(/<TH className="lg:w-\[28%\]" data-col="tool">Tool<\/TH>/);
+    expect(src).toMatch(/<TH className="lg:w-\[16%\]" data-col="agent">Agent<\/TH>/);
   });
 });

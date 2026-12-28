@@ -30,7 +30,7 @@ describe('429 from the gateway or the UI gate', () => {
 
   it('approve/reject: says it was not sent and to try again', () => {
     for (const code of ['RATE_LIMITED', 'AUTH_RATE_LIMITED', null]) {
-      expect(actionErrorText('Approve', code, 429)).toBe("The gateway is busy, so this wasn't sent. Try again in a moment.");
+      expect(actionErrorText('Approve', code, 429)).toBe("The gateway is busy, so this wasn’t sent. Try again in a moment.");
     }
   });
 

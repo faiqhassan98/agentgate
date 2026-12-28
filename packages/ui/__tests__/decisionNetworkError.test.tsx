@@ -13,7 +13,7 @@ import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
 // Approve/Reject when the request itself fails (network error) or its answer
 // can't be read: the outcome is unknown, so say so and refresh the queue.
 
-const UNCONFIRMED = "Couldn't confirm the request. Check the queue before trying again.";
+const UNCONFIRMED = "Couldn’t confirm the request. Check the queue before trying again.";
 const SWR_TEST_CONFIG = { provider: () => new Map(), dedupingInterval: 0, refreshInterval: 0, shouldRetryOnError: false };
 
 function json(status: number, body: unknown): Response {

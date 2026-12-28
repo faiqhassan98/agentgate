@@ -28,10 +28,14 @@ export interface ReceiptKey { id: string; public_key_pem: string; active: boolea
 
 export interface Verdict { label: string; tone: BadgeTone; detail: string }
 
+/** The usual answers, also used to size the loading placeholders. */
+export const LIVENESS_OK_DETAIL = 'The gateway process answered /health. That route checks nothing else.';
+export const READY_OK_DETAIL = 'The database answered and the tool catalog is loaded.';
+
 /** GET /health: the process answered. Nothing else is checked by it. */
 export function livenessVerdict(p: GatewayPart): Verdict {
   if (p.status === 200 && (p.body as { ok?: unknown } | null)?.ok === true) {
-    return { label: 'Responding', tone: 'success', detail: 'The gateway process answered /health. That route checks nothing else.' };
+    return { label: 'Responding', tone: 'success', detail: LIVENESS_OK_DETAIL };
   }
   return { label: 'Not responding', tone: 'danger', detail: `/health answered HTTP ${p.status}.` };
 }
@@ -45,7 +49,7 @@ const NOT_READY: Record<string, string> = {
 export function readinessVerdict(p: GatewayPart): Verdict {
   const body = p.body as { ok?: unknown; reason?: unknown } | null;
   if (p.status === 200 && body?.ok === true) {
-    return { label: 'Ready', tone: 'success', detail: 'The database answered and the tool catalog is loaded.' };
+    return { label: 'Ready', tone: 'success', detail: READY_OK_DETAIL };
   }
   const reason = typeof body?.reason === 'string' ? body.reason : null;
   return {

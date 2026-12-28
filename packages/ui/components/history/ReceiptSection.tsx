@@ -215,6 +215,12 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
                 <dt className="text-fg-muted">Audit event</dt>
                 <dd className="tabular-nums">#{s.stored.receipt.audit_seq_no}</dd>
               </dl>
+              {!s.result.key ? (
+                // Nothing here was checked against a published key, so the "what a pass shows" text doesn't apply.
+                <p data-receipt-scope="no-key" className="text-fg-muted">
+                  The gateway doesn’t publish a key with this ID, so this receipt can’t be checked here.
+                </p>
+              ) : (
               <p data-receipt-scope className="text-fg-muted">
                 {s.result.overall === 'verified' ? 'This shows' : 'A pass would show'} that the key this gateway publishes
                 as “<SafeText text={s.stored.receipt.key_id} />” signed this receipt, and that the receipt records this run, its binding hash, its decision
@@ -223,6 +229,7 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
                 <Link href="/system" className="underline underline-offset-2 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">System health</Link>{' '}
                 page shows this gateway’s keys).
               </p>
+              )}
             </div>
           )}
         </div>

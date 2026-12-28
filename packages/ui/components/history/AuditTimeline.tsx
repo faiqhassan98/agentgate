@@ -146,6 +146,10 @@ function Step({ severity, title, time, actor, children, last }: {
 }
 
 function EventStep({ ev, last }: { ev: RunAuditEvent; last: boolean }) {
+  const title = stepTitle(ev);
+  const actor = stepActor(ev);
+  // "Approved by approver-002" already names them: no second line repeating the ID.
+  const titleNamesActor = !actor.system && title.endsWith(` by ${actor.label}`);
   const reason = readReason(ev.metadata);
   const verdicts = readVerdicts(ev.metadata);
   const note = ev.event_type === 'rejected' ? readRejectionNote(ev.metadata) : null;
@@ -163,7 +167,7 @@ function EventStep({ ev, last }: { ev: RunAuditEvent; last: boolean }) {
     : reasonText(reason, ev.event_type);
 
   return (
-    <Step severity={auditSeverity(ev.event_type)} title={stepTitle(ev)} time={ev.created_at} actor={stepActor(ev)} last={last}>
+    <Step severity={auditSeverity(ev.event_type)} title={title} time={ev.created_at} actor={titleNamesActor ? null : actor} last={last}>
       {reason !== null && (
         <p data-step-reason className="text-xs text-fg">
           {sentence && <>{sentence} </>}

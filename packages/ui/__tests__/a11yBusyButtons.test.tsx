@@ -308,13 +308,13 @@ describe('decided elsewhere and Retry in the panel', () => {
     let fail = true;
     auditRes = () => fail ? json(502, { error: 'GATEWAY_UNREACHABLE' }) : json(200, { events: [], next_cursor: null });
     const { dialog } = renderPanel();
-    const box = await within(dialog).findByText("Couldn't load the escalation reason.");
+    const box = await within(dialog).findByText("Couldn’t load the escalation reason.");
     const retry = within(box.closest('[data-error-kind]') as HTMLElement).getByRole('button', { name: 'Retry' });
     retry.focus();
     fail = false;
     await userEvent.setup().keyboard('{Enter}');
     await waitFor(() => expect(dialog.querySelector('[data-section="why"]')).toHaveFocus());
-    expect(within(dialog).queryByText("Couldn't load the escalation reason.")).toBeNull();
+    expect(within(dialog).queryByText("Couldn’t load the escalation reason.")).toBeNull();
   });
 });
 

@@ -1,12 +1,13 @@
 'use client';
 
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/cn';
 import { focusEl, focusIsLost } from '@/lib/focus';
 import { FetchError } from '@/lib/fetchJson';
 import { GATEWAY_AUTH_TEXT, isGatewayBusy, isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { formatDateTime } from '@/lib/datetime';
 import { requestSignIn } from '@/lib/sessionEnd';
+import { useSessionBannerShown } from '@/lib/useSessionEnd';
 import { Button } from './Button';
 import { SafeText } from './SafeText';
 
@@ -63,6 +64,14 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget,
   const boxRef = useRef<HTMLDivElement>(null);
   const targetRef = useRef(focusTarget);
   targetRef.current = focusTarget;
+  // Panels cover the session banner, so a box inside one keeps its own Sign in.
+  const [inDialog, setInDialog] = useState(false);
+  useLayoutEffect(() => { setInDialog(!!boxRef.current?.closest('[role="dialog"]')); }, []);
+  const bannerShown = useSessionBannerShown();
+
+  const sessionEnded = error instanceof FetchError && error.sessionEnded;
+  // Session ended with the banner's Sign in on screen: one line, nothing repeated.
+  const brief = sessionEnded && bannerShown && !inDialog;
   // A layout cleanup runs before React removes the box's DOM, so whether focus
   // was inside it can still be read. The move waits for the commit to finish,
   // so the reloaded content exists, and happens only if nothing else took focus.
@@ -76,9 +85,9 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget,
         if (!focusEl(targetRef.current?.() ?? null)) focusEl(fallback);
       });
     };
-  }, []);
+  // Again when the box changes form (the brief session-ended line is another element).
+  }, [brief]);
 
-  const sessionEnded = error instanceof FetchError && error.sessionEnded;
   const authFailed = error instanceof FetchError && error.code === 'GATEWAY_AUTH_FAILED';
   const detail = !sessionEnded && error instanceof Error ? error.message : null;
   const unreachable = isGatewayUnreachable(error);
@@ -86,6 +95,31 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget,
   const busy = !sessionEnded && isGatewayBusy(error);
   const kind = sessionEnded ? 'session' : unreachable ? 'unreachable' : busy ? 'busy' : 'error';
   const warningTone = sessionEnded || unreachable || busy;
+
+  if (brief) {
+    return (
+      <div
+        ref={boxRef}
+        role="alert"
+        data-error-kind={kind}
+        data-error-brief=""
+        className={cn(
+          'flex items-start gap-2.5 text-sm text-fg-muted',
+          compact ? 'mb-4 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3' : 'justify-center py-16 px-4 text-center',
+        )}
+      >
+        <LockIcon large={false} />
+        <p className="min-w-0">
+          Your session has ended, so this isn’t loaded or refreshed until you sign in again.
+          {lastOkAt !== null && (
+            <span data-last-ok className="ml-1 text-xs">
+              Last successful check at <time dateTime={new Date(lastOkAt).toISOString()}>{formatDateTime(new Date(lastOkAt))}</time>.
+            </span>
+          )}
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -115,15 +149,15 @@ export function LoadError({ title, error, onRetry, compact = false, focusTarget,
               <p className="font-medium text-fg">The gateway is busy</p>
               <p className="mt-1 text-fg-muted">{title}</p>
               <p className={cn('mt-1 text-xs text-fg-muted', !compact && 'mx-auto max-w-sm')}>
-                It limits how many requests the UI can make at once. This will try again shortly.
+                The gateway limits how many requests the UI can make at once. This will try again shortly.
               </p>
             </>
           ) : unreachable ? (
             <>
-              <p className="font-medium text-fg">Can&apos;t reach the Pactra gateway</p>
+              <p className="font-medium text-fg">Can’t reach the Pactra gateway</p>
               <p className="mt-1 text-fg-muted">{title}</p>
               <p className={cn('mt-1 text-xs text-fg-muted', !compact && 'mx-auto max-w-sm')}>
-                The UI is running, but the gateway didn&apos;t answer. Nothing can be approved until it&apos;s back.
+                The UI is running, but the gateway didn’t answer. Nothing can be approved until it’s back.
               </p>
             </>
           ) : (

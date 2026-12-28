@@ -115,7 +115,7 @@ export function AuditFilters() {
         <AuditTable filters={filters} />
       ) : (
         <p role="status" data-invalid-run-filter className="rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-fg">
-          The run ID in the address isn&apos;t a valid run ID, so nothing was looked up. Remove the filter to see the full log.
+          The run ID in the address isn’t a valid run ID, so nothing was looked up. Remove the filter to see the full log.
         </p>
       )}
     </div>

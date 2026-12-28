@@ -96,7 +96,7 @@ interface Props {
   refreshFailed?: boolean;
 }
 
-export const REFRESH_FAILED_TEXT = "Couldn't refresh this run's status, so it may have changed. Approve and Reject still check with the gateway.";
+export const REFRESH_FAILED_TEXT = "Couldn’t refresh this action’s status, so it may have changed. Approve and Reject still check with the gateway.";
 
 const sectionLabel = 'mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-fg-subtle';
 
@@ -121,6 +121,27 @@ function outcomeText(o: RunOutcome): string {
   }
 }
 
+const approvals = (n: number) => `${n} ${n === 1 ? 'approval' : 'approvals'}`;
+
+/**
+ * Where the vote stands, from the current count (votes so far, mine included
+ * once I've voted). The UI can only add one vote: it never says yours alone
+ * would finish a quorum that needs others.
+ */
+export function quorumText(quorum: number, votes: number, voted: boolean): string {
+  if (voted) {
+    const left = quorum - Math.max(votes, 1);
+    return left > 0
+      ? `You’ve approved. It needs ${left} more ${left === 1 ? 'approval' : 'approvals'}, from ${left === 1 ? 'another approver' : 'other approvers'}.`
+      : `You’ve approved. It has the ${approvals(quorum)} it needs.`;
+  }
+  if (votes <= 0) return `It needs ${approvals(quorum)} from different approvers. Yours would be the first.`;
+  if (votes >= quorum) return `It already has ${votes} of ${approvals(quorum)}.`;
+  return votes + 1 === quorum
+    ? `It has ${votes} of ${approvals(quorum)}. Yours would complete it.`
+    : `It has ${votes} of ${approvals(quorum)}. Yours would be approval ${votes + 1} of ${quorum}.`;
+}
+
 /** One plain sentence built only from fields the gateway returned. */
 function ApproveSentence({ detail, target, votes, voted }: {
   detail: DetailResponse; target: string | null | undefined; votes: number; voted: boolean;
@@ -131,11 +152,10 @@ function ApproveSentence({ detail, target, votes, voted }: {
       Approving lets <strong className="font-mono font-semibold"><SafeText text={detail.actor_id} /></strong> run{' '}
       <strong className="font-mono font-semibold"><SafeText text={detail.tool_name} breakAfter="_" /></strong>, a{' '}
       <strong className="font-semibold"><SafeText text={detail.action_class} /></strong> action
-      {target ? <> on <strong className="font-mono font-semibold"><SafeText text={target} breakAfter="/" /></strong></> : null}
+      {/* inline-block: a target that fits on a line moves down whole instead of splitting at a hyphen ("qa-" / "org/…"). */}
+      {target ? <> on <strong data-approve-target className="inline-block max-w-full font-mono font-semibold [overflow-wrap:anywhere]"><SafeText text={target} breakAfter="/" /></strong></> : null}
       , with exactly the payload below.
-      {quorum > 1 && (voted
-        ? ` You have voted; it needs ${quorum} approvals in total.`
-        : ` It needs ${quorum} approvals; yours would be vote ${Math.min(votes + 1, quorum)} of ${quorum}.`)}
+      {quorum > 1 && ` ${quorumText(quorum, votes, voted)}`}
     </p>
   );
 }
@@ -221,21 +241,21 @@ const SuccessState = forwardRef<HTMLDivElement, { kind: 'approved' | 'rejected' 
   );
 });
 
-export const UNCONFIRMED_TEXT = "Couldn't confirm the request. Check the queue before trying again.";
+export const UNCONFIRMED_TEXT = "Couldn’t confirm the request. Check the queue before trying again.";
 
 /**
  * The browser's sign-in ended while the panel was open. Only says what this
  * panel did (nothing was sent from here); the run may have been decided
  * elsewhere meanwhile, and the queue can't be checked until sign-in.
  */
-export const SESSION_ENDED_TEXT = 'Your session ended, so nothing was sent from here. Sign in again to check this run.';
+export const SESSION_ENDED_TEXT = 'Your session ended, so nothing was sent from here. Sign in again to check this action.';
 
 /**
  * Session ended after an earlier approve or reject from this panel couldn't be
  * confirmed: that one may have gone through, so "nothing was sent" would be wrong.
  */
 export function sessionEndedAfterUnconfirmedText(verb: 'Approve' | 'Reject'): string {
-  return `Your session ended. Your earlier ${verb === 'Approve' ? 'approve' : 'reject'} from this panel couldn't be confirmed, so it may have gone through. Sign in again and check this run.`;
+  return `Your session ended. Your earlier ${verb === 'Approve' ? 'approve' : 'reject'} from this panel couldn’t be confirmed, so it may have gone through. Sign in again and check this action.`;
 }
 
 /** For the request that itself got the UI's 401: the UI refused it before sending it to the gateway. */
@@ -487,10 +507,10 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
 
   // Why the buttons can't be used right now, in words.
   const blockedReason =
-    decidedElsewhere ? "This run is no longer pending, so it can't be approved or rejected here."
+    decidedElsewhere ? "This action is no longer pending, so it can’t be approved or rejected here."
     : sessionEnded ? (unconfirmedVerb ? sessionEndedAfterUnconfirmedText(unconfirmedVerb) : SESSION_ENDED_TEXT)
-    : timeUp ? `Time ran out at ${formatDateTime(run.ttl_expires_at!)}. This run can't be approved or rejected now.`
-    : stopped ? 'This run can no longer be approved or rejected here.'
+    : timeUp ? `Time ran out at ${formatDateTime(run.ttl_expires_at!)}. This action can’t be approved or rejected now.`
+    : stopped ? 'This action can no longer be approved or rejected here.'
     : null;
   // Unavailable: native disabled. In flight: `busy` (aria-disabled, keeps focus, ignores presses).
   const actionsOff = done !== null || blockedReason !== null || detail === null;
@@ -632,7 +652,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
 
         {!loading && !done && loadError !== null && (
           <LoadError
-            title="Could not load this action."
+            title="Couldn’t load this action."
             error={loadError}
             onRetry={() => { focusAfterReload.current = true; setReloadKey(k => k + 1); }}
           />
@@ -657,12 +677,12 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
             {/* 2. Why it was escalated, then the per-rule verdicts (collapsed) */}
             <Section label="Why it was escalated" id="why">
               {auditError ? (
-                <LoadError compact title="Couldn't load the escalation reason." error={auditError} onRetry={() => void refetchAudit()}
+                <LoadError compact title="Couldn’t load the escalation reason." error={auditError} onRetry={() => void refetchAudit()}
                   focusTarget={() => bodyRef.current?.querySelector<HTMLElement>('[data-section="why"]') ?? null} />
               ) : escalation === undefined ? (
                 <Skeleton className="h-4 w-3/4" />
               ) : escalation === null || escalation.reason === null ? (
-                <p className="text-sm text-fg-muted">No escalation reason was recorded for this run.</p>
+                <p className="text-sm text-fg-muted">No escalation reason was recorded for this action.</p>
               ) : (
                 <p className="text-sm text-fg">
                   <SafeText text={escalationText(escalation.reason)} />{' '}
@@ -693,7 +713,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
                 <div className="flex items-center justify-between text-sm text-fg">
                   <span>{votes} of {quorum} votes</span>
                   <span className={voted ? 'font-medium text-fg' : 'text-fg-muted'}>
-                    {voted ? "You've voted" : "You haven't voted"}
+                    {voted ? 'You’ve voted' : 'You haven’t voted'}
                   </span>
                 </div>
                 <div
@@ -728,7 +748,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
               <p id="rejection-note-hint" className="mt-1 text-xs text-fg-muted">
                 {noteUnsent
                   ? 'Not sent: your session ended. Copy the note if you need it; it isn’t kept after you sign in.'
-                  : <>Saved permanently in the audit log. Don&apos;t include personal data.</>}
+                  : <>Saved permanently in the audit log. Don’t include personal data.</>}
               </p>
             </Section>
 

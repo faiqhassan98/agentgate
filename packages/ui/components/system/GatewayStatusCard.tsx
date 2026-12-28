@@ -3,10 +3,10 @@
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { LoadError } from '@/components/ui/LoadError';
-import { Shimmer } from '@/components/ui/Shimmer';
+import { GhostText, Shimmer } from '@/components/ui/Shimmer';
 import { fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
-import { livenessVerdict, readinessVerdict, type SystemStatus, type Verdict } from '@/lib/system';
+import { LIVENESS_OK_DETAIL, READY_OK_DETAIL, livenessVerdict, readinessVerdict, type SystemStatus, type Verdict } from '@/lib/system';
 import { SYSTEM_REFRESH_MS, useSystemCard } from './SystemRefresh';
 
 /** Same cycle as every System health card. */
@@ -39,7 +39,9 @@ export function GatewayStatusCard() {
         <div>
           <h2 id="gateway-status-title" className="font-display text-base font-semibold text-fg">Gateway</h2>
           <p className="mt-0.5 text-xs text-fg-muted">
-            {data ? <>{error ? 'Last successful check at' : 'Checked at'} <time dateTime={new Date(data.receivedAt).toISOString()}>{formatDateTime(new Date(data.receivedAt))}</time> (this browser’s clock)</> : 'Liveness and readiness probes'}
+            {data ? <>{error ? 'Last successful check at' : 'Checked at'} <time dateTime={new Date(data.receivedAt).toISOString()}>{formatDateTime(new Date(data.receivedAt))}</time> (this browser’s clock)</>
+              : !error ? <><span className="sr-only">Liveness and readiness probes</span><GhostText>Checked at Mmm 00, 00:00:00 AM (this browser’s clock)</GhostText></>
+              : 'Liveness and readiness probes'}
           </p>
         </div>
       </div>
@@ -48,8 +50,17 @@ export function GatewayStatusCard() {
         <div className="mt-3"><LoadError compact title="Couldn’t check the gateway." error={error} onRetry={() => void mutate()}
           focusTarget={() => document.querySelector<HTMLElement>('[data-system-card="gateway"]')} /></div>
       ) : isLoading || !data ? (
-        <div className="mt-4 space-y-3" aria-hidden="true">
-          <Shimmer className="h-10 w-full" /><Shimmer className="h-10 w-full" />
+        // Shaped like the loaded rows (with the usual answers' text), so the cards below don't move.
+        <div className="mt-2 divide-y divide-line" aria-hidden="true" data-gateway-skeleton>
+          {([['Liveness', '/health', LIVENESS_OK_DETAIL], ['Readiness', '/ready', READY_OK_DETAIL]] as const).map(([name, route, detail]) => (
+            <div key={route} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 py-3">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-fg">{name} <code className="font-mono text-xs text-fg-muted">{route}</code></p>
+                <p className="mt-0.5 text-xs"><GhostText>{detail}</GhostText></p>
+              </div>
+              <Shimmer className="h-[22px] w-24 rounded-full" />
+            </div>
+          ))}
         </div>
       ) : (
         <div className="mt-2 divide-y divide-line">

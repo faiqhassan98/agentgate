@@ -129,7 +129,7 @@ export function HistoryDetailPanel({ run, isOpen, onClose, returnFocus }: Props)
           )}
         </div>
         {error ? (
-          <LoadError compact title="Couldn't load this run's audit trail." error={error} onRetry={() => void mutate()}
+          <LoadError compact title="Couldn’t load this run’s audit trail." error={error} onRetry={() => void mutate()}
             focusTarget={() => document.querySelector<HTMLElement>(`[data-history-panel="${run.correlation_id}"] [data-section="timeline"]`)} />
         ) : null}
 

@@ -3,7 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig, useSWRConfig, type Key } from 'swr';
 import SystemPage from '@/app/system/page';
-import { SYSTEM_KEYS, SYSTEM_CHECK_CONCURRENCY, SYSTEM_RECHECK_COOLDOWN_MS, SYSTEM_REFRESH_MS, runLimited } from '@/components/system/SystemRefresh';
+import { SYSTEM_KEYS, SYSTEM_CHECK_CONCURRENCY, SYSTEM_RECHECK_COOLDOWN_MS, SYSTEM_REFRESH_MS, runLimited, summaryOf, type CardName, type Outcome } from '@/components/system/SystemRefresh';
+import { resetSessionEndForTests } from '@/lib/sessionEnd';
 import { SYSTEM_STATUS_REFRESH_MS } from '@/components/system/GatewayStatusCard';
 import { BREAKERS_REFRESH_MS } from '@/components/system/ToolsTable';
 import { pollTick } from './helpers/poll';
@@ -29,6 +30,7 @@ const OK: Record<Route, () => Response> = {
 };
 const UNREACHABLE = () => json(502, { error: 'GATEWAY_UNREACHABLE' });
 const BUSY = () => json(429, { error: 'RATE_LIMITED' });
+const SESSION_ENDED = () => json(401, { error: 'UNAUTHENTICATED' });
 
 /** What each route answers now. */
 let answer: Record<Route, () => Response>;
@@ -71,7 +73,7 @@ beforeEach(() => {
   fetchMock.mockClear();
   vi.stubGlobal('fetch', fetchMock);
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); resetSessionEndForTests(); });
 
 function renderPage() {
   return render(<SWRConfig value={SWR_TEST_CONFIG}><Refresher /><SystemPage /></SWRConfig>);
@@ -171,6 +173,44 @@ describe('"Check again" in the page header', () => {
     await waitFor(() => expect(document.querySelector('[data-system-announce]')).toHaveTextContent('the gateway was busy, so some cards will try again shortly.'));
     expect(card('tools').querySelector('[data-error-kind="busy"]')).not.toBeNull();
     expect(card('tools').querySelector('[data-error-kind="unreachable"]')).toBeNull();
+  });
+});
+
+describe('M1: the Check again summary', () => {
+  const map = (o: Partial<Record<CardName, Outcome>>) => new Map(Object.entries(o) as Array<[CardName, Outcome]>);
+  const ALL_OK = { status: 'ok', breakers: 'ok', catalog: 'ok', receiptKeys: 'ok' } as const;
+
+  it('says "up to date" only when every card answered with a success', () => {
+    expect(summaryOf(map(ALL_OK), false)).toBe('everything is up to date');
+    expect(summaryOf(map({}), false)).not.toBe('everything is up to date');
+    expect(summaryOf(map({ status: 'ok', catalog: 'ok' }), false)).toBe('some cards didn’t answer');
+  });
+
+  it('a session end wins over every other result', () => {
+    expect(summaryOf(map(ALL_OK), true)).toBe('your session has ended, so nothing was checked');
+    expect(summaryOf(map({}), true)).toBe('your session has ended, so nothing was checked');
+    for (const other of ['ok', 'unreachable', 'busy', 'error'] as const) {
+      expect(summaryOf(map({ ...ALL_OK, status: other, catalog: 'session_ended' }), false)).toBe('your session has ended, so nothing was checked');
+    }
+  });
+
+  it('after the session ends, pressing Check again never says "up to date"', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await allLoaded();
+    answer = { status: SESSION_ENDED, catalog: SESSION_ENDED, breakers: SESSION_ENDED, keys: SESSION_ENDED };
+    await user.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(document.querySelector('[data-system-announce]')).toHaveTextContent(/^Checked at .+: your session has ended, so nothing was checked\.$/));
+    expect(document.querySelector('[data-system-announce]')).not.toHaveTextContent('up to date');
+  });
+
+  it('one card finding the session ended beats another finding the gateway down', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await allLoaded();
+    answer = { status: UNREACHABLE, catalog: SESSION_ENDED, breakers: UNREACHABLE, keys: UNREACHABLE };
+    await user.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(document.querySelector('[data-system-announce]')).toHaveTextContent(': your session has ended, so nothing was checked.'));
   });
 });
 

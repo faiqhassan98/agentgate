@@ -7,7 +7,8 @@ import { cn } from '@/lib/cn';
 import { formatDateTime } from '@/lib/datetime';
 import { BADGE_TONE } from '@/components/ui/Badge';
 import { SafeText } from '@/components/ui/SafeText';
-import { fetchJson } from '@/lib/fetchJson';
+import { FetchError, fetchJson } from '@/lib/fetchJson';
+import { isGatewayBusy, isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { breakerSummary, breakerVerdict, type CircuitBreaker } from '@/lib/system';
 
 interface CircuitBreakersResponse {
@@ -87,9 +88,15 @@ export function SystemStatusStrip({ variant }: Props) {
 
   const breakers = data?.circuit_breakers ?? [];
   // A failed request keeps the last chips (SWR keeps data) and says so.
+  // Says why, so it reads as the same outage the page shows, not a second problem.
+  const why = error === undefined ? ''
+    : error instanceof FetchError && error.sessionEnded ? ': your session has ended'
+    : isGatewayUnreachable(error) ? ': the gateway isn’t answering'
+    : isGatewayBusy(error) ? ': the gateway is busy'
+    : '';
   const stale = error === undefined ? null
-    : data ? "Couldn't refresh circuit-breaker status."
-    : "Couldn't load circuit-breaker status.";
+    : data ? `Couldn’t refresh circuit-breaker status${why}.`
+    : `Couldn’t load circuit-breaker status${why}.`;
   if (breakers.length === 0 && stale === null) return null;
 
   if (variant === 'rail') {
