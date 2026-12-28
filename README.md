@@ -42,8 +42,15 @@ database: run `npm run migrate` again (and recreate identities in database mode)
 ```bash
 cd packages/gateway
 npm ci
-cp .env.example .env
+cp -n .env.example .env   # -n never replaces an existing .env
 ```
+
+If `.env` already exists it is kept: don't replace it; compare it with `.env.example` and
+add only what's missing. **Never regenerate keys on an install that has data:** without the
+old `PAYLOAD_KEYS` stored payloads can't be decrypted, without the old `AUDIT_HMAC_KEYS`
+the audit chain can't be verified, and changing `TOKEN_HMAC_PEPPER` (database identity mode)
+stops every agent and approver token from working until each is rotated and committed
+([ADR 009](docs/adr/009-per-human-approver-identity.md)).
 
 Edit `packages/gateway/.env`. Every line not marked optional must be filled:
 
@@ -97,7 +104,7 @@ the repositories, then point `CATALOG_PATH` at it:
 
 ```bash
 mkdir -p ~/pactra
-cp config/tools.demo.json ~/pactra/tools.json
+cp -n config/tools.demo.json ~/pactra/tools.json   # -n keeps an existing copy
 # In ~/pactra/tools.json, set each tool's "resourceAllowlist" to the exact
 # "owner/repo" strings agents may use, e.g. ["your-org/your-test-repo"].
 ```
@@ -128,8 +135,11 @@ In a second terminal:
 ```bash
 cd packages/ui
 npm ci
-cp .env.example .env
+cp -n .env.example .env   # -n never replaces an existing .env
 ```
+
+If `.env` already exists it is kept: don't replace it; compare it with `.env.example` and
+add only what's missing.
 
 Edit `packages/ui/.env`:
 
@@ -297,6 +307,8 @@ AUDIT_HMAC_ACTIVE_KEY_ID=k1 \
 npm run verify-chain -- --head /path/to/head.json
 npm run export-head -- --out /path/to/head.json
 ```
+
+`--out` replaces an existing file at that path, so use a new name to keep an earlier head.
 
 Both CLIs use `DATABASE_URL_VERIFIER` (the `agentgate_verifier` read-only role, created by migration 016).
 That role has SELECT-only grants; it cannot see `payload_encrypted`, `payload_key_id`, or the stored tool output (`result_encrypted`, `result_key_id`).
