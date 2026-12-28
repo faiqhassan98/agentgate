@@ -21,10 +21,11 @@ import { encryptPayload, makeAad } from '../src/crypto/payload';
 import { bindingHash } from '../src/audit/canonical';
 import { adminSeed } from './helpers/adminSeed';
 import { runVerifyEvidence } from '../src/cli/verify-evidence';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
-const DB_URL       = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL       = testDatabaseUrl();
 const AGENT_TOKEN  = 'agent-token-that-is-32-chars-min';
 const AGENT_ID     = 'agent-001';
 const APPROVER_ID  = 'approver-001';

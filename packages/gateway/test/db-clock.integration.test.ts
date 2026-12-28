@@ -35,9 +35,10 @@ import {
   READ_RATE_CAP,
 } from '../src/policy/limits';
 import { bindingHash } from '../src/audit/canonical';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const KEY = makeKeyRing('db-clock-test-key');
-const url = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/agentgate_test';
+const url = testDatabaseUrl();
 const admin = new Pool({ connectionString: url });
 const gw = new Pool({ connectionString: url, options: '-c role=gateway_role' });
 

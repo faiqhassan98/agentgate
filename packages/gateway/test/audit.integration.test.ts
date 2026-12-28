@@ -9,9 +9,10 @@ import { loadCatalog } from '../src/tools/catalog';
 import { ToolCatalog } from '../src/tools/registry';
 import { appendAuditEvent } from '../src/audit/writer';
 import { connectFromPool } from '../src/db/pool';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
-const DB_URL           = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL           = testDatabaseUrl();
 
 const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
 const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';

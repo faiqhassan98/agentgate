@@ -3,7 +3,7 @@
 import { useState, useEffect, useLayoutEffect, useRef, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { safeNext } from '@/lib/nextPath';
-import { INVALID_TOKEN_TEXT, loginErrorText } from '@/lib/loginErrors';
+import { INVALID_TOKEN_TEXT, errorCode, loginErrorText } from '@/lib/loginErrors';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { useBrandLoader } from '@/components/brand/BrandLoaderProvider';
 import { Wordmark } from '@/components/brand/Wordmark';
@@ -168,7 +168,9 @@ export default function LoginPage() {
           router.push(safeNext(new URLSearchParams(window.location.search).get('next')));
         }, 1000);
       } else {
-        setError(loginErrorText(res.status, res.headers.get('retry-after')));
+        // A 500 may carry a setup code (APP_URL missing or invalid) worth explaining.
+        const code = res.status === 500 ? await errorCode(res) : null;
+        setError(loginErrorText(res.status, res.headers.get('retry-after'), code));
         // Only a wrong token sends focus back to the field; otherwise the button keeps it.
         if (res.status === 401) setRejectedAt(Date.now());
       }

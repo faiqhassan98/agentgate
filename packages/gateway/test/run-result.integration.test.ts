@@ -22,8 +22,9 @@ import { claimAndRun, type ExecutorConfig } from '../src/executor/worker';
 import type { GitHubConnector, ConnectorResult } from '../src/connectors/types';
 import { purgeExpiredOutputs, sweepNeverClaimed, sweepStaleExecuting } from '../src/sweeper';
 import { RESULT_MAX_BYTES } from '../src/policy/limits';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
 const AGENT_TOKEN    = 'result-agent-token-that-is-32chr';

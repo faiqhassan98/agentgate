@@ -11,7 +11,7 @@ const hardNavigate = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/hardNavigate', () => ({ hardNavigate: (url: string) => hardNavigate(url) }));
 
 import { ActionDetailPanel, SESSION_ENDED_TEXT, UNCONFIRMED_TEXT, sessionEndedAfterUnconfirmedText } from '@/components/queue/ActionDetailPanel';
-import { FORBIDDEN_TEXT, INVALID_TOKEN_TEXT, loginErrorText } from '@/lib/loginErrors';
+import { APP_URL_INVALID_TEXT, APP_URL_NOT_SET_TEXT, FORBIDDEN_TEXT, INVALID_TOKEN_TEXT, errorCode, loginErrorText } from '@/lib/loginErrors';
 import { SessionEndedBanner, SessionEndedDialog, SessionSWRConfig } from '@/components/layout/SessionEnded';
 import { RunsTable } from '@/components/queue/RunsTable';
 import { ToastProvider } from '@/components/ui/Toast';
@@ -488,7 +488,31 @@ describe('loginErrorText', () => {
   });
 
   it('the 403 text names the setting', () => {
-    expect(FORBIDDEN_TEXT).toContain('NEXT_PUBLIC_APP_URL');
+    expect(FORBIDDEN_TEXT).toContain(' APP_URL ');
+    expect(FORBIDDEN_TEXT).not.toContain('NEXT_PUBLIC_APP_URL');
+  });
+
+  it.each([
+    [500, 'APP_URL_NOT_SET', APP_URL_NOT_SET_TEXT],
+    [500, 'APP_URL_INVALID', APP_URL_INVALID_TEXT],
+    [500, 'SOMETHING_ELSE', 'Sign-in failed (HTTP 500). Please try again.'],
+    [403, 'APP_URL_NOT_SET', FORBIDDEN_TEXT],
+  ])('%i with code %s → its own text', (status, code, text) => {
+    expect(loginErrorText(status, null, code)).toBe(text);
+  });
+
+  it('the APP_URL setup texts say what to set and that a restart is needed', () => {
+    for (const t of [APP_URL_NOT_SET_TEXT, APP_URL_INVALID_TEXT]) {
+      expect(t).toContain('APP_URL');
+      expect(t).toContain('http://localhost:3001');
+      expect(t).toContain('restart the UI');
+    }
+  });
+
+  it('errorCode reads the JSON error code, null otherwise', async () => {
+    expect(await errorCode(json(500, { error: 'APP_URL_NOT_SET' }))).toBe('APP_URL_NOT_SET');
+    expect(await errorCode(json(500, { error: 5 }))).toBeNull();
+    expect(await errorCode(new Response('<html/>', { status: 500 }))).toBeNull();
   });
 });
 
@@ -526,6 +550,8 @@ describe('the login page on a failed sign-in', () => {
     ['429 with Retry-After', () => new Response(JSON.stringify({ error: 'TOO_MANY_REQUESTS' }), { status: 429, headers: { 'retry-after': '240' } }), 'Too many sign-in attempts. Try again in 4 minutes.'],
     ['429 without Retry-After', () => json(429, { error: 'TOO_MANY_REQUESTS' }), 'Too many sign-in attempts. Try again later.'],
     ['500', () => json(500, { error: 'internal' }), 'Sign-in failed (HTTP 500). Please try again.'],
+    ['500 APP_URL_NOT_SET', () => json(500, { error: 'APP_URL_NOT_SET' }), APP_URL_NOT_SET_TEXT],
+    ['500 APP_URL_INVALID', () => json(500, { error: 'APP_URL_INVALID' }), APP_URL_INVALID_TEXT],
     ['400 INVALID_BODY', () => json(400, { error: 'INVALID_BODY' }), 'Sign-in failed (HTTP 400). Please try again.'],
     ['502 HTML page', () => new Response('<html>bad gateway</html>', { status: 502 }), 'Sign-in failed (HTTP 502). Please try again.'],
   ])('%s → its own message, not "Invalid token"; the token isn’t marked invalid and the button keeps focus', async (_what, answer, text) => {

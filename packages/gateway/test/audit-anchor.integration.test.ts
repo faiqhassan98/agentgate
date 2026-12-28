@@ -17,8 +17,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { resetAndMigrate } from './helpers/migrate';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL = process.env['DATABASE_URL'] ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 
 const AUDIT_KEY    = 'anchor-integration-audit-key-32ch';
 const SCRIPT       = join(__dirname, '../../../scripts/audit-anchor.sh');

@@ -6,7 +6,7 @@
  *  - appendAuditEvent succeeds (INSERT on audit_events is allowed)
  *  - UPDATE, DELETE and TRUNCATE on audit_events are blocked (append-only guarantee)
  *
- * Requires DATABASE_URL pointing to a Postgres instance where the connecting
+ * Requires TEST_DATABASE_URL pointing to a Postgres instance where the connecting
  * user has superuser rights (to set the test password and reset schema).
  */
 import { Pool } from 'pg';
@@ -14,8 +14,9 @@ import { appendAuditEvent } from '../src/audit/writer';
 import { resetAndMigrate } from './helpers/migrate';
 import { makeKeyRing } from '../src/config';
 import { systemClock } from '../src/clock';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL   = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL   = testDatabaseUrl();
 const APP_PASS = 'test-app-password-not-for-prod';
 
 // Admin pool — has superuser rights to set the role password and reset schema

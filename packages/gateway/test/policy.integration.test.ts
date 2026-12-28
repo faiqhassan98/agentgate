@@ -9,10 +9,11 @@ import { loadCatalog } from '../src/tools/catalog';
 import { ReasonCode } from '../src/errors/codes';
 import { READ_RATE_CAP } from '../src/policy/limits';
 import type { PolicyFn } from '../src/routes/actions';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
-const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 
 const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
 const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';

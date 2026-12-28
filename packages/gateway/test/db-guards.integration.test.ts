@@ -18,8 +18,9 @@ import { applyEvent } from '../src/state-machine/repository';
 import { reconcileRunsWithChain } from '../src/audit/reconcile';
 import { makeKeyRing } from '../src/config';
 import { adminSeed } from './helpers/adminSeed';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 const APP_PASS = 'test-app-password-not-for-prod';
 
 const KEY = makeKeyRing('guards-key');

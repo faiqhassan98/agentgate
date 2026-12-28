@@ -10,9 +10,10 @@ tamper-evident audit trail.
 
 ```bash
 # 1. Start Postgres
-#    On a fresh volume, docker-compose automatically creates both databases:
-#    agentgate (dev) and agentgate_test (integration tests).
-docker compose up -d postgres
+#    postgres (port 5432) holds the dev database, agentgate.
+#    postgres-test (port 5433) is a separate, throwaway server for the
+#    integration tests; its data lives in memory and is gone when it stops.
+docker compose up -d postgres postgres-test
 
 # 2. Install dependencies
 cd packages/gateway && npm ci
@@ -35,7 +36,8 @@ npm run migrate
 
 # 5. Run tests
 npm test                    # unit + property-based tests (no DB)
-npm run test:integration    # against Postgres
+cp -n .env.test.example .env.test   # TEST_DATABASE_URL for postgres-test (5433); -n keeps an existing file
+npm run test:integration    # against postgres-test only — see the warning below
 
 # 6. Build and start the gateway (uses DATABASE_URL — agentgate_app connection)
 npm run build
@@ -49,8 +51,8 @@ Running the full stack locally (gateway + UI) for manual smoke testing. Requires
 **Terminal 1 — gateway**
 
 ```bash
-# Start Postgres. On a fresh volume this creates both the agentgate and
-# agentgate_test databases automatically.
+# Start the dev Postgres (port 5432). On a fresh volume this creates the
+# agentgate database automatically.
 docker compose up -d postgres
 
 cd packages/gateway
@@ -80,7 +82,8 @@ npm start         # listens on http://127.0.0.1:3000
 cd packages/ui
 cp .env.example .env
 # Edit .env: set GATEWAY_URL=http://localhost:3000, APPROVER_TOKEN (same value
-#            as in gateway .env), SESSION_PASSWORD (openssl rand -base64 32).
+#            as in gateway .env), SESSION_PASSWORD (openssl rand -base64 32),
+#            APP_URL=http://localhost:3001 (the address you open the UI at).
 
 npm ci
 npm run dev       # listens on http://localhost:3001
@@ -88,11 +91,17 @@ npm run dev       # listens on http://localhost:3001
 
 Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOKEN`.
 
+> **APP_URL:** sign-in, sign-out, approve, reject and evidence export are refused unless the browser's `Origin` matches `APP_URL` (scheme, host and port; a trailing slash or capitals in the host don't matter). It is read when the UI starts, so after changing it restart the UI; no rebuild is needed. In production the UI won't start without it. The old name `NEXT_PUBLIC_APP_URL` is still accepted (now also read at startup) when `APP_URL` isn't set; prefer `APP_URL`.
+
 > **Session lifetime:** a sign-in lasts 8 hours, enforced on the sealed cookie value itself, not only the cookie's expiry. **Upgrading an existing install:** rotate `SESSION_PASSWORD` once (`openssl rand -base64 32`) and restart the UI. Cookies sealed before the 8-hour limit carry a 14-day expiry, and only a new password makes the server reject them; everyone has to sign in again. After a session ends the UI stops polling, says so, and returns you to the page you were on after sign-in.
 
 > **Login rate limit:** 10 wrong tokens within 5 minutes lock sign-in for 5 minutes. By default (`UI_TRUST_PROXY_HOPS=0`) the UI ignores `X-Forwarded-For`, which any client can set, so all attempts share one bucket. The trade-off: someone guessing tokens also locks the real approver out for those 5 minutes. If the UI runs behind reverse proxies you trust, set `UI_TRUST_PROXY_HOPS` to how many of them append to `X-Forwarded-For`; the address that many places from the right is used, giving each client its own bucket. Set it only when every request passes through those proxies, or clients can choose their own bucket.
 
-> **Warning:** `npm run test:integration` drops and recreates the `public` schema. Do not point your local dev `DATABASE_URL` at the same database used for integration tests (`agentgate_test`). Keep them separate.
+> **Warning:** `npm run test:integration` drops and recreates the `public` schema and changes cluster-wide role passwords (`agentgate_app`), which would break a gateway running on the same Postgres server. So the tests use their own server and their own variable:
+>
+> - `docker compose up -d postgres-test` starts it on `127.0.0.1:5433`, data in memory.
+> - The tests read only `TEST_DATABASE_URL`, never `DATABASE_URL`. Set it in the shell or in `packages/gateway/.env.test` (copy `.env.test.example`; only `TEST_DATABASE_URL` is read from that file).
+> - Before dropping anything, every integration suite (also one run on its own) checks that the database name ends in `_test`, that it carries the comment `pactra:disposable-test-database` (set only by the postgres-test init script and the CI step), and that it isn't the database your `DATABASE_URL` or `DATABASE_ADMIN_URL` names. Otherwise it stops with an explanation. Never add that comment to a database you want to keep.
 
 **Seed a pending run for smoke testing**
 
@@ -446,7 +455,7 @@ into Postgres.
 | Trade-off | Decision in v0.1 | Rationale |
 |---|---|---|
 | `POST /actions` throughput | Audit chain serialised globally during the flush critical section | `SELECT FOR UPDATE` on `audit_chain_head` guarantees a gap-free, tamper-evident `seq_no` across all actors. With sharding as a future `hash_version 2`, each shard would get its own lock row, trading global ordering for horizontal scale. |
-| Database names | Dev: `agentgate`, integration tests: `agentgate_test` | Integration tests `DROP` and recreate the `public` schema; they must never point at the dev database. Set `DATABASE_URL` / `DATABASE_ADMIN_URL` accordingly. |
+| Database names | Dev: `agentgate` on `postgres` (5432); integration tests: `agentgate_test` on `postgres-test` (5433) | Integration tests `DROP` and recreate the `public` schema and change role passwords, so they run on a separate server, read only `TEST_DATABASE_URL`, and refuse any database not marked as a throwaway test database. |
 
 ## License
 

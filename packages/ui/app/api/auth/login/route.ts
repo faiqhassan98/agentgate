@@ -3,13 +3,14 @@ import { getIronSession } from 'iron-session';
 import { cookies } from 'next/headers';
 import { timingSafeEqual } from 'crypto';
 import { sessionOptions, type SessionData } from '@/lib/session';
-import { checkOrigin } from '@/lib/checkOrigin';
+import { refuseCrossOrigin } from '@/lib/checkOrigin';
 import { jsonNoStore, readRequestJson } from '@/lib/proxy';
 import { extractIp, checkLoginRateLimit, recordLoginFailure, clearLoginBucket } from '@/lib/loginBucket';
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   // Checked first: a cross-site attempt is refused without touching the rate limit.
-  if (!checkOrigin(req)) return jsonNoStore(403, { error: 'FORBIDDEN' });
+  const refused = refuseCrossOrigin(req);
+  if (refused) return refused;
   const ip = extractIp(req.headers);
   const rateCheck = checkLoginRateLimit(ip);
   if (rateCheck.limited) {

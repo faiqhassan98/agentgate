@@ -32,9 +32,10 @@ import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { adminSeed } from './helpers/adminSeed';
 import { DbTokenIdentityProvider } from '../src/auth/dbIdentity';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
-const DB_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 
 // ---------------------------------------------------------------------------
 // Credentials (two distinct approvers for quorum tests)

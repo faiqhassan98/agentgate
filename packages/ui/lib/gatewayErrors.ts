@@ -23,7 +23,7 @@ export function meansNoLongerPending(code: string | null): boolean {
 }
 
 /** The gateway refused the UI's own credentials (its 401, passed on by the proxy as 502 GATEWAY_AUTH_FAILED). */
-export const GATEWAY_AUTH_TEXT = "The gateway didn’t accept the UI’s credentials, so nothing was decided. Check APPROVER_TOKEN in the UI's settings.";
+export const GATEWAY_AUTH_TEXT = 'The gateway didn’t accept the UI’s credentials, so nothing was decided. Check APPROVER_TOKEN in the UI’s settings.';
 
 const ACTION_ERROR_TEXT: Record<string, string> = {
   APPROVAL_EXPIRED: 'Time ran out before the gateway received this. Nothing was approved.',

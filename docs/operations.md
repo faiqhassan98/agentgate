@@ -133,3 +133,50 @@ scripts/audit-anchor.sh verify "${latest}"
 
 Exit code 0 means the chain is intact and matches the exported head.
 Exit code 1 means a mismatch was detected — investigate immediately.
+
+## Integration test database
+
+`npm run test:integration` wipes the database it is given (`DROP SCHEMA public CASCADE`)
+and changes cluster-wide roles (`ALTER ROLE agentgate_app PASSWORD …`, test-only roles).
+Never run it against a server that hosts a database you care about, including a local
+dev server with a gateway running on it.
+
+- **Server:** the `postgres-test` service in `docker-compose.yml` (`127.0.0.1:5433`,
+  data on tmpfs, database `agentgate_test`). Start it with `docker compose up -d postgres-test`.
+- **Variable:** the tests read only `TEST_DATABASE_URL`. They never fall back to
+  `DATABASE_URL`. `packages/gateway/.env.test` is read if present, and only for
+  `TEST_DATABASE_URL`; `.env.test.example` holds the local value.
+- **Guard:** before any suite runs, and again before each reset, the tests refuse unless
+  - the connected database's name ends in `_test`;
+  - it has the comment `pactra:disposable-test-database`, set by
+    `scripts/initdb-test-database.sql` (the postgres-test init script) or by the
+    "mark test database" step in CI;
+  - `TEST_DATABASE_URL` doesn't name the same host, port and database as `DATABASE_URL`
+    or `DATABASE_ADMIN_URL` in the shell.
+
+  A refusal happens before anything is dropped or altered. The guard lives in
+  `packages/gateway/test/helpers/testDb.ts`. Unit tests (`npm test`) need no database.
+- **CI** uses its own Postgres service, sets `TEST_DATABASE_URL`, and marks `agentgate_test`
+  before the integration step.
+- **Upgrading an older checkout:** the old setup kept `agentgate_test` on the dev server
+  (port 5432). Nothing uses it any more. You can drop it there
+  (`DROP DATABASE agentgate_test;` as `postgres`) or leave it; the tests will refuse it
+  because it has no marker.
+
+## UI address (APP_URL)
+
+The UI refuses sign-in, sign-out, approve, reject and evidence export unless the request's
+`Origin` header (or, when Origin is missing, its `Referer`) matches `APP_URL`.
+
+- **Value:** the origin users open the UI at, e.g. `https://approvals.example.com`, given as
+  scheme, host and optional port. A trailing slash and capitals in the host are normalised
+  away. A path, query, fragment, user name or password, or a scheme other than http/https,
+  is refused.
+- **Read at runtime:** change it and restart the UI. No rebuild is needed.
+- **Missing or invalid:** in production the UI stops at startup with
+  `[agentgate] Fatal: APP_URL is not set. …` (or what is wrong with it). In development,
+  sign-in and sign-out answer `500 APP_URL_NOT_SET` / `500 APP_URL_INVALID`, and the
+  sign-in page says what to set.
+- **Old name:** `NEXT_PUBLIC_APP_URL` is still accepted when `APP_URL` isn't set. Next.js
+  substitutes `NEXT_PUBLIC_*` values at build time, so before this change a new value needed
+  a rebuild. Move the setting to `APP_URL`.

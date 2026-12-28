@@ -27,6 +27,7 @@ import type { ApprovalReceipt } from '../src/receipt/types';
 import { runVerifyEvidence } from '../src/cli/verify-evidence';
 import { signBundle } from '../src/services/EvidenceService';
 import type { EvidenceBundle } from '../src/services/EvidenceService';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DIST_CLI = join(__dirname, '../dist/cli/verify-evidence.js');
@@ -35,7 +36,7 @@ const GATEWAY_DIR = join(__dirname, '..');
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-const DB_URL         = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL         = testDatabaseUrl();
 const AGENT_TOKEN    = 'agent-token-verevid-32-chars-min';
 const APPROVER_TOKEN = 'approver-token-verevid-32chars!!';
 const AGENT_ID       = 'agent-verevid-001';

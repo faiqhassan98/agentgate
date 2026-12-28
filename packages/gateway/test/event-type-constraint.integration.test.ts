@@ -9,8 +9,9 @@ import { Pool } from 'pg';
 import { resetAndMigrate } from './helpers/migrate';
 import { AUDIT_EVENT_TYPES } from '../src/audit/chain';
 import { randomUUID } from 'node:crypto';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL = process.env['DATABASE_URL'] ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 
 let pool: Pool;
 

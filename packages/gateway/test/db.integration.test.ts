@@ -9,10 +9,11 @@ import { systemClock } from '../src/clock';
 import type { Clock } from '../src/clock';
 import { JsonbUnsafeError } from '../src/audit/jsonbSafe';
 import * as fc from 'fast-check';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const KEY = makeKeyRing('integration-key');
 const REPO_CONFIG = { auditHmacKeys: KEY, retentionDays: 30 };
-const url = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/agentgate_test';
+const url = testDatabaseUrl();
 const admin = new Pool({ connectionString: url });
 const gw = new Pool({ connectionString: url, options: '-c role=gateway_role' });
 

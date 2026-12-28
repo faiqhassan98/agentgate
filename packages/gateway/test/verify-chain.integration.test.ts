@@ -17,8 +17,9 @@ import { join } from 'node:path';
 import { writeFileSync, readFileSync, unlinkSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL = process.env['DATABASE_URL'] ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 
 const AUDIT_KEY = 'verify-chain-test-audit-key-32ch';
 const keyRing = makeKeyRing(AUDIT_KEY, 'k1');

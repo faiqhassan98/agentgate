@@ -17,8 +17,9 @@ import {
 import { applyEvent } from '../src/state-machine/repository';
 import type { RepoConfig } from '../src/state-machine/repository';
 import { randomUUID } from 'node:crypto';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL   = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL   = testDatabaseUrl();
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
 const AGENT_TOKEN    = 'sweeper-agent-token-32-chars-min!';

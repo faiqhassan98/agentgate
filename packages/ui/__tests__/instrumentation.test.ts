@@ -7,6 +7,8 @@ describe('instrumentation register()', () => {
   const originalNodeEnv = env.NODE_ENV;
   const originalRuntime = env.NEXT_RUNTIME;
   const originalPw = env.SESSION_PASSWORD;
+  const originalAppUrl = env.APP_URL;
+  const originalLegacyAppUrl = env.NEXT_PUBLIC_APP_URL;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let exitSpy: any;
@@ -19,6 +21,8 @@ describe('instrumentation register()', () => {
       throw new Error(`process.exit(${_code})`);
     });
     stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    delete env.APP_URL;
+    delete env.NEXT_PUBLIC_APP_URL;
   });
 
   afterEach(() => {
@@ -30,6 +34,9 @@ describe('instrumentation register()', () => {
       delete env.SESSION_PASSWORD;
     } else {
       env.SESSION_PASSWORD = originalPw;
+    }
+    for (const [k, v] of [['APP_URL', originalAppUrl], ['NEXT_PUBLIC_APP_URL', originalLegacyAppUrl]] as const) {
+      if (v === undefined) delete env[k]; else env[k] = v;
     }
     vi.resetModules();
   });
@@ -100,7 +107,47 @@ describe('instrumentation register()', () => {
     env.NEXT_RUNTIME = 'nodejs';
     env.NODE_ENV = 'production';
     env.SESSION_PASSWORD = 'a'.repeat(32);
+    env.APP_URL = 'http://localhost:3001';
     await callRegister();
     expect(exitSpy).not.toHaveBeenCalled();
+  });
+
+  describe('APP_URL at startup (production+nodejs, valid SESSION_PASSWORD)', () => {
+    beforeEach(() => {
+      env.NEXT_RUNTIME = 'nodejs';
+      env.NODE_ENV = 'production';
+      env.SESSION_PASSWORD = 'a'.repeat(32);
+    });
+
+    it('exits with a clear message when neither APP_URL nor NEXT_PUBLIC_APP_URL is set', async () => {
+      await expect(callRegister()).rejects.toThrow('process.exit(1)');
+      expect(stderrSpy).toHaveBeenCalledWith(
+        '[agentgate] Fatal: APP_URL is not set. Set it to the address you open the UI at, e.g. http://localhost:3001\n',
+      );
+    });
+
+    it.each([
+      ['a path', 'http://localhost:3001/ui'],
+      ['a query', 'http://localhost:3001?x=1'],
+      ['credentials', 'http://user:pw@localhost:3001'],
+      ['a non-http scheme', 'ftp://localhost:3001'],
+      ['not a URL', 'localhost:3001'],
+    ])('exits when APP_URL has %s', async (_l, value) => {
+      env.APP_URL = value;
+      await expect(callRegister()).rejects.toThrow('process.exit(1)');
+      expect(stderrSpy).toHaveBeenCalledWith(expect.stringMatching(/^\[agentgate\] Fatal: APP_URL /));
+    });
+
+    it('starts with only the old name, NEXT_PUBLIC_APP_URL', async () => {
+      env.NEXT_PUBLIC_APP_URL = 'http://localhost:3001';
+      await callRegister();
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('is still a no-op outside production with APP_URL unset', async () => {
+      env.NODE_ENV = 'development';
+      await callRegister();
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
   });
 });

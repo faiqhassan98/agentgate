@@ -9,3 +9,17 @@ services:
       - "./migrations:/migrations:ro"
       - "./scripts/initdb-create-databases.sql:/docker-entrypoint-initdb.d/init.sql:ro"
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 2s, retries: 15 }
+
+  # Integration tests only. They drop the public schema and change cluster-wide
+  # role passwords, so they get their own server: separate port, data on tmpfs
+  # (gone when the container stops), and a marker the tests check before resetting.
+  postgres-test:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: agentgate_test
+    ports: ["127.0.0.1:5433:5432"]  # local only — do not expose to 0.0.0.0
+    tmpfs: ["/var/lib/postgresql/data"]
+    volumes:
+      - "./scripts/initdb-test-database.sql:/docker-entrypoint-initdb.d/init.sql:ro"
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres -d agentgate_test"], interval: 2s, retries: 15 }

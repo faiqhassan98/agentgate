@@ -1,6 +1,7 @@
 'use client';
 
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import useSWR from 'swr';
 import useSWRInfinite from 'swr/infinite';
 import { auditSeverity, type AuditSeverity } from '@/lib/auditSeverity';
@@ -145,7 +146,16 @@ function SkeletonRows() {
 const EVENT_TOGGLE = 'tr[data-seq] button[aria-expanded]';
 const EVENT_NOUN = ['event', 'events'] as const;
 
-export function AuditTable({ filters }: { filters: AuditFilterValues }) {
+/**
+ * Where the "Show N new events" slot goes when the page puts it beside the
+ * filters (AuditFilters): `host` is the fixed-size spot in the filter row and
+ * `holdRef` the element that holds new rows while the pointer or focus is on
+ * it (filters and table together). Without it the slot sits above the table
+ * and the table itself is the hold area.
+ */
+export type AuditSlotPlacement = { host: HTMLElement | null; holdRef: RefObject<HTMLElement | null> };
+
+export function AuditTable({ filters, slotPlacement }: { filters: AuditFilterValues; slotPlacement?: AuditSlotPlacement }) {
   // Page keys are built from the filters, so a filter change gives a new first
   // key and useSWRInfinite starts again at page 1; no cursor state to reset.
   const getKey = (index: number, prev: AuditResponse | null): string | null => {
@@ -191,7 +201,7 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
   const rootRef = useRef<HTMLDivElement>(null);
   // While the pointer or focus is on the log, new events wait above it
   // ("Show N new events") instead of pushing rows down.
-  const holding = usePointerFocusHold(rootRef);
+  const holding = usePointerFocusHold(slotPlacement?.holdRef ?? rootRef);
   const { visible: events, held, reveal } = useHeldNew(allEvents, ev => ev.seq_no, holding, getKey(0, null));
   const focusFirstRow = useRef(false);
   useLayoutEffect(() => {
@@ -206,7 +216,17 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
   /** After a successful Retry: the first event's toggle (else LoadError falls back to <main>). */
   const afterRetry = () => rootRef.current?.querySelector<HTMLElement>(EVENT_TOGGLE) ?? null;
 
+  const showNew = <NewRowsButton count={held} noun={EVENT_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />;
+
   // One container for every state, so the pointer/focus hold is attached from the start.
+  if (slotPlacement) {
+    return (
+      <div ref={rootRef} className="space-y-4">
+        {body()}
+        {slotPlacement.host && createPortal(showNew, slotPlacement.host)}
+      </div>
+    );
+  }
   return <div ref={rootRef} data-hold-root className="space-y-4">{body()}</div>;
 
   function body() {
@@ -214,13 +234,10 @@ export function AuditTable({ filters }: { filters: AuditFilterValues }) {
     return <LoadError title="Couldn’t load the audit log." error={error} onRetry={() => void mutate()} focusTarget={afterRetry} />;
   }
 
-  // The "Show N new" slot is in every state that shows the table or the empty
-  // card, so the table doesn't move up and back down while a filter loads.
-  const slot = (
-    <div className="flex justify-end">
-      <NewRowsButton count={held} noun={EVENT_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
-    </div>
-  );
+  // Standalone, the "Show N new" slot is in every state that shows the table
+  // or the empty card, so the table doesn't move up and back down while a
+  // filter loads. Beside the filters it is always there (see slotPlacement).
+  const slot = slotPlacement ? null : <div className="flex justify-end">{showNew}</div>;
 
   if ((isLoading || pages === undefined) && allEvents.length === 0) {
     return (

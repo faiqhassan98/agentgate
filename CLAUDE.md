@@ -19,10 +19,13 @@ Read `docs/design.md` before any design or implementation work. It is the locked
 
 ## Commands
 ```bash
-docker compose up -d postgres         # from repo root
+docker compose up -d postgres postgres-test   # from repo root (dev :5432, tests :5433)
 cd packages/gateway
-npm test                              # unit + property tests
-npm run test:integration              # needs the Postgres container running
+npm test                              # unit + property tests (no DB)
+npm run test:integration              # needs postgres-test + TEST_DATABASE_URL (.env.test)
 npm run typecheck
 ```
-Integration tests DROP and recreate the `public` schema — only ever point them at the test DB.
+Integration tests DROP and recreate the `public` schema and ALTER cluster roles. They read only
+`TEST_DATABASE_URL` (never `DATABASE_URL`) and refuse any database that isn't named `*_test` and
+marked `pactra:disposable-test-database` (`test/helpers/testDb.ts`). Never weaken that guard or
+add the marker to a database you want to keep.

@@ -18,13 +18,14 @@ import { bindingHash } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
 import { verifyReceiptSig } from '../src/receipt/signer';
 import type { StoredReceipt } from '../src/receipt/types';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-const DB_URL         = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL         = testDatabaseUrl();
 const AGENT_TOKEN    = 'agent-token-that-is-32-chars-min';
 const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';
 const AGENT_ID       = 'agent-receipt-001';

@@ -1,6 +1,6 @@
 /**
  * Integration tests for PoolTimeoutError and pg_sleep/statement_timeout.
- * Requires a live Postgres instance (DATABASE_URL or the default test URL).
+ * Requires a live Postgres instance (TEST_DATABASE_URL; see test/helpers/testDb.ts).
  */
 import { Pool } from 'pg';
 import { join } from 'node:path';
@@ -11,10 +11,11 @@ import { loadConfig } from '../src/config';
 import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import { PoolTimeoutError, connectFromPool, isUnavailableError } from '../src/db/pool';
+import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
-const DB_URL       = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL       = testDatabaseUrl();
 const AGENT_TOKEN  = 'agent-token-that-is-32-chars-min';
 const APPROVER_TOKEN = 'approver-token-that-is-32chars!!';
 const AGENT_ID     = 'agent-001';

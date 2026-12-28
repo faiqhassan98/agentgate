@@ -16,8 +16,9 @@ import { appendAuditEvent } from '../src/audit/writer';
 import { DbTokenIdentityProvider } from '../src/auth/dbIdentity';
 import { createIpAuthBucket } from '../src/middleware/ipAuthBucket';
 import type { Request } from 'express';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const DB_URL = process.env['DATABASE_URL'] ?? 'postgres://postgres:postgres@127.0.0.1:5432/agentgate_test';
+const DB_URL = testDatabaseUrl();
 
 // Use the admin (superuser) pool for setup and the app pool to test permissions.
 let adminPool: Pool;

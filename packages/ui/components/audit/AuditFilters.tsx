@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AuditTable } from './AuditTable';
 import { useDebouncedValue } from '@/lib/useDebouncedValue';
@@ -28,6 +28,11 @@ export function AuditFilters() {
   const [toolName, setToolName] = useState('');
   const [actorId, setActorId] = useState('');
   const [eventType, setEventType] = useState('');
+  // The "Show N new events" button lives in the filter row (AuditTable renders
+  // into this spot), and the hold area spans filters and table, so moving the
+  // pointer from the table to the button doesn't let new rows in.
+  const holdRef = useRef<HTMLDivElement>(null);
+  const [slotHost, setSlotHost] = useState<HTMLDivElement | null>(null);
 
   // ?correlation_id= comes from History's "View in audit log". It shows as a
   // removable chip; removing it updates the URL.
@@ -57,8 +62,10 @@ export function AuditFilters() {
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
+    <div ref={holdRef} data-hold-root className="space-y-4">
+      {/* Below sm the slot wraps under the full-width fields; the negative margin
+          trims the space under it so the gap above the table stays small. */}
+      <div className="flex flex-wrap items-center gap-3 max-sm:-mb-3">
         <input
           type="text"
           placeholder="Tool name"
@@ -86,6 +93,10 @@ export function AuditFilters() {
             <option key={et} value={et}>{et}</option>
           ))}
         </select>
+        {/* "Show N new events": fixed size and always present, so nothing moves when
+            the button appears. Flush right after the select; a run chip wraps below
+            it. On phones it comes last, just above the table. */}
+        <div ref={setSlotHost} data-new-rows-slot className="ml-auto flex h-8 w-56 max-w-full shrink-0 items-center justify-end max-sm:order-last" />
         {correlationId !== null && (
           <span
             data-correlation-chip={correlationValid ? 'valid' : 'invalid'}
@@ -112,7 +123,7 @@ export function AuditFilters() {
         )}
       </div>
       {correlationValid ? (
-        <AuditTable filters={filters} />
+        <AuditTable filters={filters} slotPlacement={{ host: slotHost, holdRef }} />
       ) : (
         <p role="status" data-invalid-run-filter className="rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-fg">
           The run ID in the address isn’t a valid run ID, so nothing was looked up. Remove the filter to see the full log.

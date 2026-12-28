@@ -13,7 +13,9 @@ jobs:
         options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 15
     defaults: { run: { working-directory: packages/gateway } }
     env:
-      DATABASE_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
+      # Integration tests read only TEST_DATABASE_URL (never DATABASE_URL) and refuse
+      # a database without the marker set in the "mark test database" step.
+      TEST_DATABASE_URL: "postgres://postgres:postgres@localhost:5432/agentgate_test"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -26,6 +28,11 @@ jobs:
       - run: npm test -- --coverage --coverageReporters=text-summary
       - name: build
         run: npm run build
+      - name: mark test database
+        # Same marker the postgres-test compose service sets (scripts/initdb-test-database.sql).
+        run: |
+          psql "postgres://postgres:postgres@localhost:5432/postgres" \
+            -c "COMMENT ON DATABASE agentgate_test IS 'pactra:disposable-test-database'"
       - name: test:integration
         run: npm run test:integration
         env:

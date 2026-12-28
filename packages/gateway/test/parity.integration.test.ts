@@ -13,8 +13,9 @@ import { adminSeed } from './helpers/adminSeed';
 import { transition } from '../src/state-machine/machine';
 import { ReasonCode } from '../src/errors/codes';
 import type { State, Event, RunSnapshot } from '../src/state-machine/machine';
+import { testDatabaseUrl } from './helpers/testDb';
 
-const url = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/agentgate_test';
+const url = testDatabaseUrl();
 const admin = new Pool({ connectionString: url });
 // App role: same role the gateway uses so trigger fires as it would in production
 const appPool = new Pool({ connectionString: url, options: '-c role=agentgate_app' });
