@@ -1,4 +1,5 @@
 import fc from 'fast-check';
+import * as registry from '../src/tools/registry';
 import { ToolCatalog, blocksEveryCall, type ToolDef } from '../src/tools/registry';
 import { resourceAllowlistRule } from '../src/policy/rules/resourceAllowlist';
 
@@ -28,8 +29,34 @@ describe('blocksEveryCall', () => {
     expect(blocksEveryCall(def(extra))).toBe(expected);
   });
 
-  it('matches the policy rule: flagged tools block every payload, unflagged ones allow some payload', () => {
-    const value = fc.string({ maxLength: 8 });
+  // Independent oracle for the rule, used below. Payload fields are always strings here.
+  function expectedOutcome(d: ToolDef, payload: { owner: string; repo: string }): 'allow' | 'block' {
+    if (d.resourceKey === undefined && d.resourceField === undefined) return 'allow';
+    const list = d.resourceAllowlist;
+    if (!list || list.length === 0) return 'block';
+    const resolved = d.resourceKey !== undefined
+      // One pass, like the rule, so a value that looks like a placeholder is never re-read.
+      // Bounded alternation on the trusted test template, not on user input.
+      ? d.resourceKey.replace(/\{(owner|repo)\}/g, (_m, f: 'owner' | 'repo') => payload[f])
+      : payload[d.resourceField as 'owner'];
+    return list.includes(resolved) ? 'allow' : 'block';
+  }
+
+  /** A payload that resolves to `entry` for this tool, or null if none can. */
+  function payloadFor(d: ToolDef, entry: string): { owner: string; repo: string } | null {
+    if (d.resourceKey === '{owner}/{repo}') {
+      const i = entry.indexOf('/');
+      return i < 0 ? null : { owner: entry.slice(0, i), repo: entry.slice(i + 1) };
+    }
+    if (d.resourceKey === '{owner}' || (d.resourceKey === undefined && d.resourceField === 'owner')) return { owner: entry, repo: 'x' };
+    if (d.resourceKey === 'fixed') return entry === 'fixed' ? { owner: 'x', repo: 'x' } : null;
+    return null;
+  }
+
+  it('the rule matches an independent oracle for every tool shape and payload; flagged tools block every payload; '
+    + 'unflagged checked tools allow each reachable list entry', () => {
+    // Mix fixed values with random ones so payloads sometimes match a list entry.
+    const value = fc.oneof(fc.constantFrom('a', 'b', 'fixed', ''), fc.string({ maxLength: 8 }));
     const defArb = fc.record({
       resourceKey:       fc.option(fc.constantFrom('{owner}/{repo}', '{owner}', 'fixed'), { nil: undefined }),
       resourceField:     fc.option(fc.constant('owner'), { nil: undefined }),
@@ -41,18 +68,59 @@ describe('blocksEveryCall', () => {
       const c = new ToolCatalog();
       c.register('t', d);
       const verdict = resourceAllowlistRule('t', payload, c);
-      if (blocksEveryCall(d)) {
-        expect(verdict.outcome).toBe('block');
-      } else {
-        // Not flagged: the first allowlist entry (or any payload, with no check) gets through.
-        const first = d.resourceAllowlist?.[0];
-        const hasCheck = d.resourceKey !== undefined || d.resourceField !== undefined;
-        if (!hasCheck) {
-          expect(verdict.outcome).toBe('allow');
-        } else if (first !== undefined && d.resourceKey === undefined) {
-          expect(resourceAllowlistRule('t', { owner: first }, c).outcome).toBe('allow');
+
+      expect(verdict.outcome).toBe(expectedOutcome(d, payload));
+      if (verdict.outcome === 'block') expect(verdict.reason).toBe('BLOCKED_RESOURCE_NOT_ALLOWED');
+      if (blocksEveryCall(d)) expect(verdict.outcome).toBe('block');
+
+      const hasCheck = d.resourceKey !== undefined || d.resourceField !== undefined;
+      if (hasCheck && !blocksEveryCall(d)) {
+        // Covers resourceKey with a filled list too: every entry some payload can reach is allowed.
+        for (const entry of d.resourceAllowlist ?? []) {
+          const p = payloadFor(d, entry);
+          if (p) expect(resourceAllowlistRule('t', p, c).outcome).toBe('allow');
         }
       }
+    }));
+  });
+
+  it('fails closed on its own: a checked tool with a missing or empty list blocks even if blocksEveryCall says false', () => {
+    // Simulate blocksEveryCall drifting (always false): the rule must still never allow.
+    const spy = jest.spyOn(registry, 'blocksEveryCall').mockReturnValue(false);
+    try {
+      for (const extra of [{ resourceKey: '{owner}' }, { resourceKey: '{owner}', resourceAllowlist: [] },
+        { resourceField: 'owner' }, { resourceField: 'owner', resourceAllowlist: [] }] as Partial<ToolDef>[]) {
+        const c = new ToolCatalog();
+        c.register('t', def(extra));
+        expect(resourceAllowlistRule('t', { owner: 'a', repo: 'b' }, c))
+          .toEqual({ rule: 'resourceAllowlist', outcome: 'block', reason: 'BLOCKED_RESOURCE_NOT_ALLOWED' });
+      }
+      expect(spy).toHaveBeenCalledTimes(0); // the rule's own check blocked first
+      // The spy does reach the rule (so the line above means something): forced true, it only adds a block.
+      spy.mockReturnValue(true);
+      const filled = new ToolCatalog();
+      filled.register('t', def({ resourceField: 'owner', resourceAllowlist: ['a'] }));
+      expect(resourceAllowlistRule('t', { owner: 'a', repo: 'b' }, filled).outcome).toBe('block');
+      expect(spy).toHaveBeenCalledTimes(1);
+      spy.mockReturnValue(false);
+      expect(resourceAllowlistRule('t', { owner: 'a', repo: 'b' }, filled).outcome).toBe('allow');
+      // A tool with neither key nor field is still allowed without a list.
+      const c = new ToolCatalog();
+      c.register('plain', def({}));
+      expect(resourceAllowlistRule('plain', {}, c).outcome).toBe('allow');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('not detected: a filled list that can never match is not flagged, yet blocks every call', () => {
+    // Documented limit of blocksEveryCall: "a" can never equal "<owner>/<repo>".
+    const d = def({ resourceKey: '{owner}/{repo}', resourceAllowlist: ['a'] });
+    const c = new ToolCatalog();
+    c.register('t', d);
+    expect(blocksEveryCall(d)).toBe(false);
+    fc.assert(fc.property(fc.string({ maxLength: 8 }), fc.string({ maxLength: 8 }), (owner, repo) => {
+      expect(resourceAllowlistRule('t', { owner, repo }, c).outcome).toBe('block');
     }));
   });
 

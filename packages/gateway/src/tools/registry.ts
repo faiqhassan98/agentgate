@@ -32,9 +32,12 @@ export interface ToolDef {
 }
 
 /**
- * True exactly when resourceAllowlistRule blocks every call to this tool: it declares
- * resourceKey or resourceField, but its resourceAllowlist is missing or empty.
- * The single source for that rule, the boot warning and the approver catalog flag.
+ * True when the tool declares resourceKey or resourceField but its resourceAllowlist is
+ * missing or empty, so resourceAllowlistRule blocks every call to it. Covers that case only:
+ * a list whose entries can never match (e.g. "acme" for the key "{owner}/{repo}") also
+ * blocks every call and is NOT detected. Shared by the boot warning and the approver
+ * catalog flag; the rule also checks a missing or empty list itself, so it fails closed
+ * even if this function changes.
  */
 export function blocksEveryCall(def: ToolDef): boolean {
   const hasCheck = def.resourceKey !== undefined || def.resourceField !== undefined;

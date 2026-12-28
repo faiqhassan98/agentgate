@@ -40,14 +40,15 @@ export function resourceAllowlistRule(toolName: string, payload: unknown, catalo
   const def = catalog.lookup(toolName);
   if (!def) return { rule: 'resourceAllowlist', outcome: 'allow' };
 
-  if (blocksEveryCall(def)) {
-    return { rule: 'resourceAllowlist', outcome: 'block', reason: ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED };
-  }
-
+  // Only a tool with neither resourceKey nor resourceField is allowed without a list check.
   const hasCheck = def.resourceKey !== undefined || def.resourceField !== undefined;
+  if (!hasCheck) return { rule: 'resourceAllowlist', outcome: 'allow' };
+
+  // Fail closed on its own, whatever blocksEveryCall says: a checked tool with a missing
+  // or empty list never reaches "allow". blocksEveryCall can only add blocks here.
   const { resourceAllowlist } = def;
-  if (!hasCheck || !resourceAllowlist) {
-    return { rule: 'resourceAllowlist', outcome: 'allow' };
+  if (!resourceAllowlist || resourceAllowlist.length === 0 || blocksEveryCall(def)) {
+    return { rule: 'resourceAllowlist', outcome: 'block', reason: ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED };
   }
 
   let resolved: string | null = null;
