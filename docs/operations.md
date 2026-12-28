@@ -1,4 +1,4 @@
-# agentgate — Operations Guide
+# Pactra — Operations Guide
 
 ## Audit Chain Anchoring
 
@@ -7,7 +7,9 @@ tampering, regularly export the chain head to off-host storage and verify the ch
 against that export.
 
 The `scripts/audit-anchor.sh` script wraps the `export-head` and `verify-chain` CLI
-tools for use in cron jobs and systemd timers.
+tools for use in cron jobs and systemd timers. Run `npm run build` in `packages/gateway`
+first. The script is not executable in the repository, so call it with `bash` (as below)
+or `chmod +x` it once where you install it.
 
 ### Environment variables
 
@@ -26,7 +28,7 @@ Exports the current chain head (seq_no, event_hash, signature) to
 `<dest-dir>/audit-head-<timestamp>.json`.
 
 ```bash
-scripts/audit-anchor.sh export-head /var/lib/agentgate/anchors
+bash scripts/audit-anchor.sh export-head /var/lib/agentgate/anchors
 ```
 
 **Exit codes:**
@@ -40,7 +42,7 @@ Verifies the full audit chain against the DB and checks the given head file.
 Run this after every export and before any chain-sensitive operation.
 
 ```bash
-scripts/audit-anchor.sh verify /var/lib/agentgate/anchors/audit-head-20260101T000000Z.json
+bash scripts/audit-anchor.sh verify /var/lib/agentgate/anchors/audit-head-20260101T000000Z.json
 ```
 
 **Exit codes:**
@@ -68,8 +70,8 @@ Export the chain head every 6 hours and immediately verify:
 
 ```cron
 # /etc/cron.d/agentgate-audit
-0 */6 * * * agentgate /opt/agentgate/scripts/audit-anchor.sh export-head /var/lib/agentgate/anchors && \
-  /opt/agentgate/scripts/audit-anchor.sh verify "$(ls -t /var/lib/agentgate/anchors/audit-head-*.json | head -1)"
+0 */6 * * * agentgate bash /opt/agentgate/scripts/audit-anchor.sh export-head /var/lib/agentgate/anchors && \
+  bash /opt/agentgate/scripts/audit-anchor.sh verify "$(ls -t /var/lib/agentgate/anchors/audit-head-*.json | head -1)"
 ```
 
 Redirect stderr to a log file and configure alerting on non-zero exit codes.
@@ -89,8 +91,8 @@ After=network.target
 Type=oneshot
 User=agentgate
 EnvironmentFile=/etc/agentgate/env
-ExecStart=/opt/agentgate/scripts/audit-anchor.sh export-head /var/lib/agentgate/anchors
-ExecStartPost=/bin/bash -c '/opt/agentgate/scripts/audit-anchor.sh verify "$(ls -t /var/lib/agentgate/anchors/audit-head-*.json | head -1)"'
+ExecStart=/bin/bash /opt/agentgate/scripts/audit-anchor.sh export-head /var/lib/agentgate/anchors
+ExecStartPost=/bin/bash -c 'bash /opt/agentgate/scripts/audit-anchor.sh verify "$(ls -t /var/lib/agentgate/anchors/audit-head-*.json | head -1)"'
 StandardOutput=journal
 StandardError=journal
 ```
@@ -123,13 +125,17 @@ systemctl enable --now agentgate-audit-anchor.timer
 To verify the chain at any time against the most recent exported head:
 
 ```bash
-export DATABASE_URL="postgres://verifier:password@db:5432/agentgate"
+export DATABASE_URL_VERIFIER="postgres://verifier:password@db:5432/agentgate"   # an agentgate_verifier login
 export AUDIT_HMAC_KEYS="k1:your-key-here"
 export AUDIT_HMAC_ACTIVE_KEY_ID="k1"
 
 latest=$(ls -t /var/lib/agentgate/anchors/audit-head-*.json | head -1)
-scripts/audit-anchor.sh verify "${latest}"
+bash scripts/audit-anchor.sh verify "${latest}"
 ```
+
+The script reads only `DATABASE_URL_VERIFIER`; with just `DATABASE_URL` set it stops with
+exit code 2. For a local dev login, see "Optional: a read-only login for `verify-chain`" in
+the README.
 
 Exit code 0 means the chain is intact and matches the exported head.
 Exit code 1 means a mismatch was detected — investigate immediately.
@@ -180,3 +186,15 @@ The UI refuses sign-in, sign-out, approve, reject and evidence export unless the
 - **Old name:** `NEXT_PUBLIC_APP_URL` is still accepted when `APP_URL` isn't set. Next.js
   substitutes `NEXT_PUBLIC_*` values at build time, so before this change a new value needed
   a rebuild. Move the setting to `APP_URL`.
+
+## Health checks and what they don't cover
+
+- `GET /health` answers `{"ok":true}` whenever the process is running (liveness).
+- `GET /ready` answers `503` with `db_unavailable` or `catalog_not_loaded` until the database
+  answers and the catalog is loaded, then `{"ok":true}` (readiness).
+
+Neither checks the executor or sweeper loops, or the GitHub connector. Watch the gateway's
+logs for executor and sweeper errors, the UI's System health page for tripped circuit
+breakers, and History → Outcome unknown for calls that may or may not have taken effect.
+Runs in `outcome_unknown` are never resolved or purged automatically; check the target
+system and decide by hand.

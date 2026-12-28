@@ -102,6 +102,14 @@ and the DB has `CHECK (approved_by <> actor_id)` on `action_runs`.
 **Honest limits:**
 - No auth cache: every request queries the DB. Acceptable at the expected
   request rate for a human-approval workflow.
+
+  > **Correction (2026-12-28):** this is no longer true. `DbTokenIdentityProvider`
+  > (`packages/gateway/src/auth/dbIdentity.ts`) caches successful token checks in
+  > memory, per gateway process, for `AUTH_CACHE_TTL_MS` (default 5000 ms, capped at
+  > 30000 ms; `0` turns the cache off; at most 1000 entries). A cache hit skips the
+  > database query, so a token keeps working for up to that long after `disable`, and an
+  > old token for up to that long after a rotation is committed. Failed checks are not
+  > cached.
 - Tokens are 256-bit random; `TOKEN_HMAC_PEPPER` is defence-in-depth, not the
   primary security control.
 - No OIDC/JWT integration in v0.1; identities are created and managed manually

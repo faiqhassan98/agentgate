@@ -4,118 +4,168 @@ Runtime execution control for tool-using AI agents: deterministic policy gates,
 human approval bound to the exact payload, idempotent execution, and a
 tamper-evident audit trail.
 
-> Status: **Weekend 5 complete**. HTTP API, policy engine, auth, encrypted payload storage, audit chain, executor, read endpoints, Next.js approval UI, and verifiable approval receipts are done.
+> Status: pre-release, not yet ready for production use.
 
-## Quick start
+Read [Known limits](#known-limits) before you run it anywhere that matters, and
+[Before turning on the executor](#before-turning-on-the-executor) before it calls GitHub.
+
+## Requirements
+
+- **Node.js 22.9 or newer** for both packages (`packages/gateway/package.json` requires
+  `>=22.9`; the scripts use `node --env-file-if-exists`). With nvm, run `nvm install` in the
+  repo root: `.nvmrc` selects the latest Node 22.
+- **Docker** with Compose v2, for the two PostgreSQL 16 servers.
+- Optional: `jq` (pretty-prints the example responses) and `psql` (only for the optional
+  verifier login; a `docker compose exec` alternative is shown).
+
+## Setup
+
+All commands start from the repo root unless they `cd` somewhere.
+
+### 1. Start the two databases
 
 ```bash
-# 1. Start Postgres
-#    postgres (port 5432) holds the dev database, agentgate.
-#    postgres-test (port 5433) is a separate, throwaway server for the
-#    integration tests; its data lives in memory and is gone when it stops.
 docker compose up -d postgres postgres-test
-
-# 2. Install dependencies
-cd packages/gateway && npm ci
-
-# 3. Copy and fill in the env file
-#    Set DATABASE_URL, DATABASE_ADMIN_URL, AGENT_ID, AGENT_TOKEN,
-#    APPROVER_ID, APPROVER_TOKEN, AUDIT_HMAC_KEYS + AUDIT_HMAC_ACTIVE_KEY_ID,
-#    PAYLOAD_KEYS + PAYLOAD_ACTIVE_KEY_ID, REDACTION_HMAC_KEY.
-#    For the local docker-compose setup:
-#      DATABASE_ADMIN_URL=postgres://postgres:postgres@localhost:5432/agentgate
-#      DATABASE_URL=postgres://agentgate_app:<your-chosen-password>@localhost:5432/agentgate
-cp .env.example .env
-# edit .env
-
-# 4. Apply migrations and configure the agentgate_app role password
-#    This applies all SQL migrations and then sets the agentgate_app login
-#    password to match the password in DATABASE_URL (non-production only).
-#    No separate ALTER ROLE step is needed.
-npm run migrate
-
-# 5. Run tests
-npm test                    # unit + property-based tests (no DB)
-cp -n .env.test.example .env.test   # TEST_DATABASE_URL for postgres-test (5433); -n keeps an existing file
-npm run test:integration    # against postgres-test only — see the warning below
-
-# 6. Build and start the gateway (uses DATABASE_URL — agentgate_app connection)
-npm run build
-npm start
 ```
 
-## Local development
+| Service | Address | Holds | Data |
+|---|---|---|---|
+| `postgres` | `127.0.0.1:5432` | `agentgate`, the dev database the gateway uses | Anonymous Docker volume: kept across `stop`/`start` and restarts, but `docker compose down` discards it |
+| `postgres-test` | `127.0.0.1:5433` | `agentgate_test`, used only by the integration tests | In memory, gone when the container stops |
 
-Running the full stack locally (gateway + UI) for manual smoke testing. Requires Node >= 22.9 and Docker.
+Both use the user `postgres` with password `postgres`. They listen on localhost only; don't
+expose them. After `docker compose down` the next `up` starts with an empty `agentgate`
+database: run `npm run migrate` again (and recreate identities in database mode).
 
-**Terminal 1 — gateway**
+### 2. Configure the gateway
 
 ```bash
-# Start the dev Postgres (port 5432). On a fresh volume this creates the
-# agentgate database automatically.
-docker compose up -d postgres
-
 cd packages/gateway
-cp .env.example .env
-# Edit .env:
-#   DATABASE_ADMIN_URL=postgres://postgres:postgres@localhost:5432/agentgate
-#   DATABASE_URL=postgres://agentgate_app:<pick-a-dev-password>@localhost:5432/agentgate
-#   AGENT_ID, AGENT_TOKEN, APPROVER_ID, APPROVER_TOKEN
-#   AUDIT_HMAC_KEYS + AUDIT_HMAC_ACTIVE_KEY_ID
-#   PAYLOAD_KEYS + PAYLOAD_ACTIVE_KEY_ID
-#   REDACTION_HMAC_KEY
-# Leave EXECUTOR_ENABLED=false unless you have a GITHUB_TOKEN.
-# Generate secrets: openssl rand -base64 32 | tr -d '='  (tokens/HMAC keys)
-#                   openssl rand -hex 32                  (PAYLOAD_KEYS value)
-
 npm ci
-# Applies all migrations and sets the agentgate_app role password from DATABASE_URL.
-# No separate ALTER ROLE step needed.
-npm run migrate
-npm run build
-npm start         # listens on http://127.0.0.1:3000
+cp .env.example .env
 ```
 
-**Terminal 2 — UI**
+Edit `packages/gateway/.env`. Every line not marked optional must be filled:
+
+```bash
+DATABASE_ADMIN_URL=postgres://postgres:postgres@localhost:5432/agentgate
+DATABASE_URL=postgres://agentgate_app:<pick-a-password>@localhost:5432/agentgate
+AGENT_ID=agent-01
+AGENT_TOKEN=<openssl rand -base64 32 | tr -d '='>
+APPROVER_ID=approver-01
+APPROVER_TOKEN=<another: openssl rand -base64 32 | tr -d '='>
+AUDIT_HMAC_KEYS=k1:<openssl rand -base64 32 | tr -d '='>
+AUDIT_HMAC_ACTIVE_KEY_ID=k1
+PAYLOAD_KEYS=k1:<openssl rand -hex 32>
+PAYLOAD_ACTIVE_KEY_ID=k1
+REDACTION_HMAC_KEY=<another: openssl rand -base64 32 | tr -d '='>
+EXECUTOR_ENABLED=false
+```
+
+- Pick an `agentgate_app` password made of letters and digits, so it needs no escaping in the URL.
+- Every token and key must be a different value. The two tokens and the HMAC keys need at
+  least 32 characters.
+- Keep `EXECUTOR_ENABLED=false` (the copied file already has it). The default is `true`,
+  which needs a `GITHUB_TOKEN` and makes the gateway call GitHub; see
+  [Before turning on the executor](#before-turning-on-the-executor).
+- Optional: `PORT` (default `3000`), `HOST` (default `127.0.0.1`), `CATALOG_PATH` (next step).
+
+### 3. Migrate, build and start
+
+```bash
+npm run migrate   # applies migrations/ and sets the agentgate_app password from DATABASE_URL
+npm run build
+npm start         # http://127.0.0.1:3000
+curl -s http://127.0.0.1:3000/ready   # {"ok":true}
+```
+
+`npm run migrate` uses `DATABASE_ADMIN_URL`. Outside production (`NODE_ENV` not
+`production`) it also sets the `agentgate_app` login password to the one in `DATABASE_URL`,
+so no separate `ALTER ROLE` is needed. `npm start` uses only `DATABASE_URL`.
+
+### 4. Choose a tool catalog
+
+Without `CATALOG_PATH` the gateway loads `packages/gateway/config/tools.json` (resolved from
+the built files, so it doesn't depend on the directory you start in). In that catalog
+**every call is blocked**: `get_issue` has no `resourceAllowlist`, and `create_pull_request`
+and `close_issue` have an empty one. Any call is refused with
+`BLOCKED_RESOURCE_NOT_ALLOWED` before it reaches the queue; the gateway logs a warning at
+start, the Queue shows a banner, and System health marks each tool "Every call blocked".
+
+To allow calls, make your own copy **outside the repo** (so it is never committed) and list
+the repositories, then point `CATALOG_PATH` at it:
+
+```bash
+mkdir -p ~/pactra
+cp config/tools.demo.json ~/pactra/tools.json
+# In ~/pactra/tools.json, set each tool's "resourceAllowlist" to the exact
+# "owner/repo" strings agents may use, e.g. ["your-org/your-test-repo"].
+```
+
+Pass it on the command line for one run:
+
+```bash
+CATALOG_PATH="$HOME/pactra/tools.json" npm start
+```
+
+or put it in `packages/gateway/.env` to keep it (use an absolute path; a relative one is
+resolved from the directory `npm start` runs in):
+
+```bash
+CATALOG_PATH=/home/you/pactra/tools.json
+```
+
+A value set in the shell wins over the one in `.env`. The log line
+`tool catalog loaded: … (<path>)` shows which file was used. `config/tools.demo.json`
+allowlists `demo-org/demo-repo` for all three tools, which is enough to try the approval
+flow without GitHub. Entries are exact matches; see
+[Tool catalog and resource allowlists](#tool-catalog-and-resource-allowlists).
+
+### 5. Start the UI
+
+In a second terminal:
 
 ```bash
 cd packages/ui
-cp .env.example .env
-# Edit .env: set GATEWAY_URL=http://localhost:3000, APPROVER_TOKEN (same value
-#            as in gateway .env), SESSION_PASSWORD (openssl rand -base64 32),
-#            APP_URL=http://localhost:3001 (the address you open the UI at).
-
 npm ci
-npm run dev       # listens on http://localhost:3001
+cp .env.example .env
 ```
 
-Open `http://localhost:3001` and log in with the value you set for `APPROVER_TOKEN`.
+Edit `packages/ui/.env`:
 
-> **APP_URL:** sign-in, sign-out, approve, reject and evidence export are refused unless the browser's `Origin` matches `APP_URL` (scheme, host and port; a trailing slash or capitals in the host don't matter). It is read when the UI starts, so after changing it restart the UI; no rebuild is needed. In production the UI won't start without it. The old name `NEXT_PUBLIC_APP_URL` is still accepted (now also read at startup) when `APP_URL` isn't set; prefer `APP_URL`.
+```bash
+GATEWAY_URL=http://localhost:3000
+APPROVER_TOKEN=<the same value as APPROVER_TOKEN in packages/gateway/.env>
+SESSION_PASSWORD=<openssl rand -base64 32>
+APP_URL=http://localhost:3001
+```
+
+```bash
+npm run dev       # http://localhost:3001
+```
+
+Open `http://localhost:3001` (the exact address in `APP_URL`) and sign in with the approver
+token. For a production build: `npm run build && npm start` (also port 3001).
+
+> **APP_URL:** sign-in, sign-out, approve, reject and evidence export are refused unless the browser's `Origin` matches `APP_URL` (scheme, host and port; a trailing slash or capitals in the host don't matter). Opening the UI at `http://127.0.0.1:3001` while `APP_URL` says `localhost` is a different origin and is refused. It is read when the UI starts, so after changing it restart the UI; no rebuild is needed. In production the UI won't start without it. The old name `NEXT_PUBLIC_APP_URL` is still accepted (now also read at startup) when `APP_URL` isn't set; prefer `APP_URL`.
 
 > **Session lifetime:** a sign-in lasts 8 hours, enforced on the sealed cookie value itself, not only the cookie's expiry. **Upgrading an existing install:** rotate `SESSION_PASSWORD` once (`openssl rand -base64 32`) and restart the UI. Cookies sealed before the 8-hour limit carry a 14-day expiry, and only a new password makes the server reject them; everyone has to sign in again. After a session ends the UI stops polling, says so, and returns you to the page you were on after sign-in.
 
 > **Login rate limit:** 10 wrong tokens within 5 minutes lock sign-in for 5 minutes. By default (`UI_TRUST_PROXY_HOPS=0`) the UI ignores `X-Forwarded-For`, which any client can set, so all attempts share one bucket. The trade-off: someone guessing tokens also locks the real approver out for those 5 minutes. If the UI runs behind reverse proxies you trust, set `UI_TRUST_PROXY_HOPS` to how many of them append to `X-Forwarded-For`; the address that many places from the right is used, giving each client its own bucket. Set it only when every request passes through those proxies, or clients can choose their own bucket.
 
-> **Warning:** `npm run test:integration` drops and recreates the `public` schema and changes cluster-wide role passwords (`agentgate_app`), which would break a gateway running on the same Postgres server. So the tests use their own server and their own variable:
->
-> - `docker compose up -d postgres-test` starts it on `127.0.0.1:5433`, data in memory.
-> - The tests read only `TEST_DATABASE_URL`, never `DATABASE_URL`. Set it in the shell or in `packages/gateway/.env.test` (copy `.env.test.example`; only `TEST_DATABASE_URL` is read from that file).
-> - Before dropping anything, every integration suite (also one run on its own) checks that the database name ends in `_test`, that it carries the comment `pactra:disposable-test-database` (set only by the postgres-test init script and the CI step), and that it isn't the database your `DATABASE_URL` or `DATABASE_ADMIN_URL` names. Otherwise it stops with an explanation. Never add that comment to a database you want to keep.
+### 6. Try the approval flow
 
-**Seed a pending run for smoke testing**
-
-The default catalog (`packages/gateway/config/tools.json`) is deny-all: `get_issue` has no `resourceAllowlist` and `create_pull_request` / `close_issue` have `[]`, and both mean every call is blocked with `BLOCKED_RESOURCE_NOT_ALLOWED` before it reaches the queue. To try the approval flow locally, start the gateway with the demo catalog, which allowlists `demo-org/demo-repo` for all three tools:
+Start the gateway with the demo catalog (or your own copy):
 
 ```bash
 cd packages/gateway
 CATALOG_PATH="$PWD/config/tools.demo.json" npm start
 ```
 
-Then seed a write, which always escalates to a human:
+Seed a write, which always escalates to a human:
 
 ```bash
-# Replace <AGENT_TOKEN> with the value from your gateway .env.
+# Replace <AGENT_TOKEN> with the value from packages/gateway/.env.
 curl -s -X POST http://localhost:3000/actions \
   -H "Authorization: Bearer <AGENT_TOKEN>" \
   -H "Content-Type: application/json" \
@@ -123,27 +173,68 @@ curl -s -X POST http://localhost:3000/actions \
   | jq .
 ```
 
-It returns `202` with `status: "pending_approval"` and appears in the pending queue in the UI within 5 seconds (SWR poll interval).
+It returns `status: "pending_approval"` and appears in the UI's queue within 5 seconds. With
+the default catalog the same request returns `status: "blocked"` with
+`reason: "BLOCKED_RESOURCE_NOT_ALLOWED"`.
 
-- `get_issue` is a read: against `demo-org/demo-repo` it is auto-allowed and goes straight to `executing`, so it never appears in the queue.
+- `get_issue` is a read: against an allowlisted repo it is allowed without a human and goes
+  straight to `executing`, so it never appears in the queue.
 - With `EXECUTOR_ENABLED=false`, an approved run stays `approved`; nothing is sent to GitHub.
-- `demo-org/demo-repo` isn't a real repo to write to, so with the executor on, approving that run ends as `failed` with a GitHub error; use your own test repo to see it succeed.
-- To use your own repo, copy the catalog, add it to `resourceAllowlist` (exact match, e.g. `"your-org/your-repo"`), and point `CATALOG_PATH` at the copy. Don't commit personal repos to `config/tools.json`.
+  It will still run later if you turn the executor on against the same database; see
+  [Before turning on the executor](#before-turning-on-the-executor).
+- `demo-org/demo-repo` isn't a real repo, so with the executor on, approving that run ends as
+  `failed` with a GitHub error.
 
-**Optional: set up the `verifier_dev` login for `verify-chain` CLI testing**
-
-Only needed if you want to run the `verify-chain` or `export-head` CLIs locally using the read-only verifier role. Run this *after* `npm run migrate`:
+### 7. Run the tests
 
 ```bash
+cd packages/gateway
+npm test                              # unit + property tests, no database
+npm run build                         # the integration tests refuse a missing or stale build
+cp -n .env.test.example .env.test     # TEST_DATABASE_URL for postgres-test; -n keeps an existing file
+npm run test:integration              # against postgres-test only, see the warning below
+
+cd ../ui
+npm test                              # UI tests, no database or gateway
+```
+
+`.env.test.example` holds `TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5433/agentgate_test`.
+You can set `TEST_DATABASE_URL` in the shell instead; only that variable is read from `.env.test`.
+
+> **Warning:** `npm run test:integration` drops and recreates the `public` schema and changes cluster-wide role passwords (`agentgate_app`), which would break a gateway running on the same Postgres server. So the tests use their own server and their own variable:
+>
+> - `docker compose up -d postgres-test` starts it on `127.0.0.1:5433`, data in memory.
+> - The tests read only `TEST_DATABASE_URL`, never `DATABASE_URL`. Set it in the shell or in `packages/gateway/.env.test` (copy `.env.test.example`; only `TEST_DATABASE_URL` is read from that file).
+> - Before dropping anything, every integration suite (also one run on its own) checks that the database name ends in `_test`, that it carries the comment `pactra:disposable-test-database` (set only by the postgres-test init script and the CI step), and that it isn't the database your `DATABASE_URL` or `DATABASE_ADMIN_URL` names. Otherwise it stops with an explanation. Never add that comment to a database you want to keep.
+
+### Optional: a read-only login for `verify-chain`
+
+Only needed to run the `verify-chain` or `export-head` CLIs locally with the read-only
+verifier role. After `npm run migrate`, from the repo root:
+
+```bash
+docker compose exec -T postgres psql -U postgres -d agentgate < scripts/init-dev.sql
+# or, with psql installed on the host:
 psql postgres://postgres:postgres@localhost:5432/agentgate -f scripts/init-dev.sql
 ```
 
-This creates a `verifier_dev` login (password: `verifier_dev_password`) that is a member of the `agentgate_verifier` role created by migration 016. It is dev-only and must not be used in production.
+This creates a `verifier_dev` login (password `verifier_dev_password`) in the
+`agentgate_verifier` role (migration 016). It is for local development only. Then, from
+`packages/gateway` after `npm run build`:
+
+```bash
+export DATABASE_URL_VERIFIER=postgres://verifier_dev:verifier_dev_password@localhost:5432/agentgate
+set -a; . ./.env; set +a        # AUDIT_HMAC_KEYS and AUDIT_HMAC_ACTIVE_KEY_ID
+npm run export-head -- --out /tmp/head.json
+npm run verify-chain -- --head /tmp/head.json   # {"ok":true,"count":N}
+```
 
 ## Tool catalog and resource allowlists
 
-The gateway loads a JSON tool catalog (`packages/gateway/config/tools.json` or `$CATALOG_PATH`).
-Each tool entry can restrict which resource values an agent may target via `resourceAllowlist`.
+The gateway loads a JSON tool catalog: `$CATALOG_PATH` if set, otherwise
+`packages/gateway/config/tools.json`, in which every call is blocked (see
+[Choose a tool catalog](#4-choose-a-tool-catalog)). Each tool entry can restrict which
+resource values an agent may target via `resourceAllowlist`.
 
 **`resourceAllowlist` uses exact-match, not prefix-match.**
 When a payload field value is checked against `resourceAllowlist`, the check is:
@@ -153,8 +244,16 @@ allowlist.includes(resolvedResourceKey)
 Entries are exact strings. A payload value of `"my-org/my-repo/subdir"` is **not** allowed by an
 entry of `"my-org/my-repo"` — the two strings are different. Use the exact value the agent will send.
 
+A tool that names a `resourceKey` or `resourceField` but has a missing or empty
+`resourceAllowlist` blocks every call. A list whose entries can never match (e.g. `"acme"` for
+the key `{owner}/{repo}`) also blocks every call but is not flagged by the warning, the banner
+or System health.
+
 A demo catalog (`packages/gateway/config/tools.demo.json`) shows the three GitHub tools with
-allowlists set to `["demo-org/demo-repo"]`. Copy and edit it to restrict your own deployment.
+allowlists set to `["demo-org/demo-repo"]`. Copy and edit it to restrict your own deployment;
+don't commit personal repos to `config/tools.json`. Changing the catalog changes its version:
+runs still waiting for approval then fail with `CATALOG_CHANGED` when someone tries to approve
+them.
 
 ## What is in place
 
@@ -162,7 +261,7 @@ allowlists set to `["demo-org/demo-repo"]`. Copy and edit it to restrict your ow
 |---|---|---|
 | State machine | Pure transitions, terminal states final, no self-approval, TTL + payload-hash binding | `src/state-machine/machine.ts` |
 | Concurrency | Every transition is a compare-and-set on `current_state` | `src/state-machine/repository.ts` |
-| Approval queue | `pending_approval` row deleted in the same transaction that resolves it | `repository.ts` |
+| Approval queue | Pending runs are the `action_runs` rows in `pending_approval`, served by a partial index; a decision is a compare-and-set on that row (the separate `pending_approval` table was dropped in migration 015) | `migrations/015_drop_pending_approval.sql`, `repository.ts` |
 | Audit log | `UPDATE`/`DELETE`/`TRUNCATE` blocked by triggers; gateway role is INSERT-only | `migrations/001_init.sql` |
 | Hash chain | HMAC-SHA256 (key outside DB), canonical JSON, appends serialised on `audit_chain_head` row lock, gap-free `seq_no` | `src/audit/` |
 | Payload hashing | Canonical JSON (sorted keys), depth ≤ 20, size ≤ 256 KB | `src/audit/canonical.ts` |
@@ -283,7 +382,7 @@ Write actions get Approve and Reject buttons. Destructive actions get no Approve
 
 ## Verifiable approval receipts
 
-Each approved or rejected run produces a signed receipt stored in `approval_receipts`. Receipts use Ed25519 asymmetric signatures so they can be verified by any third party holding only the public key — no DB access or shared secret is required.
+When receipt signing is configured, each approval or rejection (API, UI or Slack) produces a signed receipt stored in `approval_receipts`, written just after the decision. A run rejected for a third wrong binding hash gets none (see [Known limits](#known-limits)), and expired, blocked or auto-allowed runs have no decision to sign. Receipts use Ed25519 asymmetric signatures so they can be verified by any third party holding only the public key — no DB access or shared secret is required.
 
 ### Enabling receipt signing
 
@@ -309,6 +408,8 @@ GET /approval/:correlationId/receipt     (agent or approver token)
 ```
 
 Returns `{ receipt: { v, correlation_id, tool_name, decision, approver_id, ... }, signature }`.
+Any agent token can read any run's receipt, not only the agent that proposed the run (see
+[Known limits](#known-limits)).
 
 Public keys are also available without authentication at:
 
@@ -400,7 +501,7 @@ TIER3_APPROVAL_QUORUM=2  # require 2 distinct approvers (default: 1)
 - Duplicate votes from the same approver return HTTP 409 `DUPLICATE_VOTE`.
 - Self-approval is still forbidden: an approver cannot vote on their own run.
 - `TIER3_APPROVAL_QUORUM=1` (the default) leaves the existing single-approver path unchanged.
-- **Env mode has exactly one approver identity**, so `TIER3_APPROVAL_QUORUM > 1` is incompatible with `IDENTITY_TABLE_MODE=env` and throws at boot. Set `IDENTITY_TABLE_MODE=db` to use quorum with multiple approver identities.
+- **Env mode has exactly one approver identity**, so `TIER3_APPROVAL_QUORUM > 1` is incompatible with `IDENTITY_TABLE_MODE=env` and throws at boot. Set `IDENTITY_TABLE_MODE=db` to use quorum with multiple approver identities; see [Several approvers](#several-approvers-identity_table_modedb). The web UI casts only one vote.
 
 **Evidence and receipts:**
 
@@ -408,24 +509,132 @@ Approved quorum runs include `approver_ids` (all voters) and `quorum_threshold` 
 
 **GET `/approval/:id`** includes `quorum_threshold` and `votes_so_far` for agents polling their run status.
 
-## Known limits (so far)
+## Known limits
 
-- A DB superuser can still drop the triggers. The HMAC key makes that rewrite *detectable*;
-  exporting the chain head externally (done in Weekend 2) makes it *provable*.
-- Policy rules, connectors, and the Next.js UI land in Weekends 3–4.
+Confirmed in the code as of this version. Each one is a reason the status is pre-release.
+
+- **Approved runs never age out.** The TTL applies only while a run waits for approval. Once
+  `approved`, a run has no reject, expire or cancel transition (`state-machine/machine.ts`),
+  and the executor claims every `approved` run whatever its age
+  (`executor/worker.ts`). Turning the executor on runs every earlier approval in that database.
+- **The catalog version isn't checked at execution.** Approving fails with `CATALOG_CHANGED`
+  if the catalog changed while the run was pending, but the executor doesn't compare versions.
+  A run approved under an older catalog is executed under the current one; only the resource
+  allowlist is checked again, against the current catalog.
+- **Any agent can read any receipt.** `GET /approval/:id/receipt` checks only that the caller
+  is an agent or an approver, not that the agent proposed the run. Anyone with an agent token
+  and a correlation ID sees the tool name, decision, approver ID(s), binding hash and decision
+  time. (`GET /approval/:id` and `GET /actions/:id/result` do check the agent.)
+- **`outcome_unknown` runs are never resolved or purged.** No API, CLI or job moves them on;
+  only a late result from the call that was already in flight can turn them into `executed`
+  or `failed`. They get no retention date, so the retention purge never deletes them. Check
+  the target system by hand.
+- **A third-strike rejection writes no receipt.** After three approve attempts with a wrong
+  binding hash the run is rejected with `PAYLOAD_HASH_MISMATCH`, but no signed receipt is
+  written for it. The rejection is in the audit chain.
+- **The web UI is one approver.** It sends every request with its single `APPROVER_TOKEN`, so
+  it can cast one vote. With `TIER3_APPROVAL_QUORUM=2` or more, a tier-3 run can't be
+  completed from the UI: the other votes must come from other approver identities through
+  the API (Slack can't approve destructive runs). See
+  [Several approvers](#several-approvers-identity_table_modedb).
+- **Health checks don't cover the executor, the sweeper or the connectors.** `/health` answers
+  `{"ok":true}` while the process runs; `/ready` checks only the database and the loaded
+  catalog. A stopped executor or sweeper loop, or a failing GitHub connection, doesn't show
+  there (tripped circuit breakers show on the UI's System health page).
+- **Hidden-character warnings let one variation selector per visible character through.**
+  The UI marks invisible characters in agent-supplied text, but a single U+FE00–FE0F right
+  after any visible character is treated as an emoji presentation selector and shown as
+  text, not counted, even after a letter (e.g. `admin` + U+FE0F). Two strings can therefore
+  look identical without a warning. U+E0100–E01EF and repeated selectors are always marked.
+  Allowlist checks are exact, so such a string doesn't match an allowlist entry.
+- **A database superuser can still drop the audit triggers.** The HMAC chain makes a rewrite
+  detectable; exporting the chain head off the host makes it provable
+  ([operations guide](docs/operations.md)).
+
+## Before turning on the executor
+
+`EXECUTOR_ENABLED=true` makes the gateway call GitHub for real. Before you set it:
+
+- [ ] **Use a new database with no earlier approvals.** Existing `approved` runs can't be
+      cancelled and will execute as soon as the executor starts, however old they are.
+      Don't enable it on a database you used for testing with the executor off.
+- [ ] **Point it at a separate test repository**, and allowlist only that repository in your
+      catalog copy (`CATALOG_PATH`). Don't rely on `config/tools.demo.json`.
+- [ ] **Give it a token with the smallest scope:** a fine-grained token for that one
+      repository with only *Issues* and *Pull requests* read and write (the connector calls
+      the issues and pulls endpoints only). Store it in `GITHUB_TOKEN_FILE` rather than `.env`
+      where you can.
+- [ ] **Review the approved runs first:** History → Approved lists what would run. If
+      anything there shouldn't happen, start over with a new database.
+- [ ] **Watch for `outcome_unknown`** afterwards (History → Outcome unknown): those calls may
+      or may not have taken effect, and nothing resolves them.
 
 ## Limitations to understand before deploying
 
-### Single shared approver identity
+### Approver identities
 
-v0.1 ships one static approver identity (`APPROVER_ID` / `APPROVER_TOKEN`).
-Any approval or rejection is recorded as that single ID in the audit log —
-individual human approvers are indistinguishable. If you need per-human
-accountability, see ADR 009 for the planned `IdentityProvider` extension.
+By default (`IDENTITY_TABLE_MODE=env`) the gateway has one agent and one approver identity,
+`AGENT_ID`/`AGENT_TOKEN` and `APPROVER_ID`/`APPROVER_TOKEN`. Every approval or rejection is
+recorded under that one approver ID, so individual people are indistinguishable. For one
+identity per person, use database mode below.
 
-**Consequence for UI builders:** the approver token is a bearer secret that
-grants approval power. Your UI must keep it on the server side and never
-expose it to the browser or end-user. Treat it like a database password.
+**Consequence for UI builders:** an approver token is a bearer secret that grants approval
+power. Your UI must keep it on the server side and never expose it to the browser or
+end-user. Treat it like a database password.
+
+### Several approvers (`IDENTITY_TABLE_MODE=db`)
+
+In database mode each agent and approver has its own token, managed with the
+`manage-identity` CLI. Design and token handling: [ADR 009](docs/adr/009-per-human-approver-identity.md).
+
+1. In `packages/gateway/.env`, remove `AGENT_ID`, `AGENT_TOKEN`, `APPROVER_ID` and
+   `APPROVER_TOKEN` (the gateway refuses to start with them in this mode) and add:
+
+   ```bash
+   IDENTITY_TABLE_MODE=db
+   TOKEN_HMAC_PEPPER=<openssl rand -base64 32 | tr -d '='>   # different from every other key
+   TIER3_APPROVAL_QUORUM=2                                   # optional: two approvers for tier-3 runs
+   ```
+
+2. Create identities (after `npm run migrate` and `npm run build`, from `packages/gateway`).
+   Each token is written once to its file (mode 0600; the file must not exist yet):
+
+   ```bash
+   mkdir -m 700 -p ~/pactra/tokens
+   node --env-file=.env dist/cli/manage-identity.js create agent-01 --role agent --token-file ~/pactra/tokens/agent-01
+   node --env-file=.env dist/cli/manage-identity.js create alice --role approver --token-file ~/pactra/tokens/alice
+   node --env-file=.env dist/cli/manage-identity.js create bob --role approver --token-file ~/pactra/tokens/bob
+   node --env-file=.env dist/cli/manage-identity.js list
+   ```
+
+   The CLI uses `DATABASE_ADMIN_URL`, `TOKEN_HMAC_PEPPER` and the audit keys, and writes an
+   audit event for each change. `npm run manage-identity -- …` runs the same CLI but doesn't
+   read `.env`, so export those variables first if you use it. Other commands: `rotate <id>`,
+   `commit <id>`, `disable <id>`.
+
+   - If the token file already exists, `create` exits with an error **but the identity is
+     still created**, active, with a token nobody has. Give it a token with
+     `rotate <id> --token-file <new-file>` then `commit <id>`, or `disable <id>`.
+   - The gateway caches a successful token check for `AUTH_CACHE_TTL_MS` (default 5000,
+     at most 30000; `0` turns the cache off). A `disable` or a committed rotation takes effect
+     only after that, so a disabled token keeps working for up to 5 seconds by default.
+
+3. Restart the gateway. Agents use their own token; put one approver's token (e.g. alice's)
+   in `packages/ui/.env` as `APPROVER_TOKEN` and restart the UI.
+
+**The web UI still can't complete a two-person quorum.** It acts as the one approver whose
+token it holds. With `TIER3_APPROVAL_QUORUM=2`, approving a tier-3 run in the UI records one
+vote (the panel says it needs 1 more approval, from another approver); the second must come
+from another approver through the API:
+
+```bash
+# As bob: read the binding hash, then approve with it.
+TOKEN=$(cat ~/pactra/tokens/bob)
+HASH=$(curl -s http://localhost:3000/approval/<correlation-id>/detail -H "Authorization: Bearer $TOKEN" | jq -r .binding_hash)
+curl -s -X POST http://localhost:3000/approval/<correlation-id>/approve \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d "{\"binding_hash\":\"$HASH\"}"        # {"status":"approved"} once the quorum is met
+```
 
 ### Server binding (HOST and PORT)
 

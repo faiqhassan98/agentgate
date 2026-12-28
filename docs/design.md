@@ -39,12 +39,17 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 11. Approval UI renders agent-controlled text as plain text only (no markdown, no `dangerouslySetInnerHTML`).
 12. Token comparison: hash both values to fixed length, then `timingSafeEqual`. Refuse to boot without tokens.
 
-## 3. Data model (implemented in `migrations/001_init.sql`)
+## 3. Data model (`migrations/`, 001–025)
 
 - `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
 - `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
 - `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`.
 - `circuit_breaker`, `rate_cap` — safety-control state.
+- `tool_catalogs` (008) — append-only copy of every catalog version the gateway has loaded.
+- `identities` (017) — agent and approver identities for `IDENTITY_TABLE_MODE=db` (ADR 009).
+- `approval_receipts` (020) — signed approval/rejection receipts.
+- `quorum_votes` (022) — one row per approver vote on a tier-3 run.
+- Run results (024) — encrypted tool output and sanitized failure details as columns on `action_runs`.
 
 GDPR: retention job deletes `action_runs` only. `audit_events` is never deleted; if erasure is legally
 required, pseudonymise `actor_id`. README states this is a technical hook, not legal compliance.
@@ -53,18 +58,29 @@ required, pseudonymise `actor_id`. README states this is a technical hook, not l
 
 ```
 proposed ──allow──▶ executing ──▶ executed | failed
+    │                    ├── allowlist re-check or tripped breaker before the call ──▶ failed
+    │                    ├── connector timeout / 5xx / network error on a write or destructive call ──▶ outcome_unknown
+    │                    └── claimed and stale (EXECUTING_STALE_SECONDS) ──▶ outcome_unknown
     │ escalate
     ▼
 pending_approval ──approve (TTL ok, binding_hash ok, not self)──▶ approved ──start (hash ok)──▶ executing
-    │                                                                └── start (hash mismatch) ──▶ failed
+    │                                                                ├── start (hash mismatch) ──▶ failed
+    │                                                                └── executor refuses before starting ──▶ failed
+    │                                                                    (ciphertext check, quorum not met)
     ├── approve by actor itself ──▶ refused, state unchanged (SELF_APPROVAL_FORBIDDEN)
+    ├── approve after the TTL ──▶ expired
     ├── catalog_mismatch (active catalogVersion ≠ run catalogVersion) ──▶ failed (CATALOG_CHANGED)
     ├── reject ─────────▶ rejected
     ├── TTL elapsed ────▶ expired
     └── hash mismatch ──▶ rejected (PAYLOAD_HASH_MISMATCH)
 proposed ──block──▶ blocked
+outcome_unknown ──late result from the in-flight call──▶ executed | failed
 ```
-Terminal: executed, failed, blocked, rejected, expired.
+Terminal: executed, failed, blocked, rejected, expired. `outcome_unknown` is final for every
+caller except a late result of the call already in flight; nothing else resolves or purges it.
+`approved` has no reject, expire or cancel transition: an approved run waits for the executor
+however long that takes, and the executor doesn't re-check the catalog version (only the
+resource allowlist, against the current catalog).
 
 ## 5. Idempotency
 
@@ -103,8 +119,8 @@ and writes nothing (no run row, no audit event) when the actor has >1000 runs of
 the last 10 min. It is a cheap backstop; the in-transaction caps above stay authoritative.
 
 All rule verdicts are stored in `audit_events.metadata.policy` on the event that leaves `proposed`
-(`executing`, `escalated` or `blocked`). Weekend 2: also add a `proposed` audit event when the run
-is created (extend `AuditEventType`).
+(`executing`, `escalated` or `blocked`). A `proposed` audit event is written when the run is
+created.
 
 ## 7. Approval contract
 
@@ -133,7 +149,7 @@ is created (extend `AuditEventType`).
 
 ## 8. Circuit breaker
 
-5 errors in 60 s → trip; tripped → structured block; reset via admin API or cooldown.
+5 errors in 60 s → trip; tripped → structured block; reset by cooldown only (`CIRCUIT_BREAKER_RESET_SECONDS`, default 300). There is no admin reset API.
 Note: an agent can trip it deliberately (DoS on that tool) — accepted and documented.
 
 ## 9. Time authority
@@ -175,8 +191,10 @@ transaction** so that concurrent appends cannot cause false mismatches. Steps:
 5. ROLLBACK the read-only transaction.
 
 Connection: `DATABASE_URL_VERIFIER` only; missing → exit 2. The `agentgate_verifier` DB role
-has SELECT on `audit_events` and `audit_chain_head`, and column-level SELECT on `action_runs`
-excluding `payload_encrypted` and `payload_key_id`.
+has SELECT on `audit_events`, `audit_chain_head` and `approval_receipts`, and column-level
+SELECT on only these `action_runs` columns: `id`, `tool_name`, `actor_id`, `current_state`,
+`created_at`, `updated_at`, `ttl_expires_at`, `correlation_id`, `catalog_version`,
+`approved_by` (migration 016). It can't read payloads, results or any other column.
 
 ### Head export
 
@@ -195,6 +213,9 @@ sub-chain. With an exported head, truncation is detected because the event at th
 `seq_no` is missing from the DB.
 
 ## 11. Milestones
+
+The weekend plan below is kept as written. Its checkboxes were not updated as work landed;
+the README describes what is built, and its Known limits section lists what isn't done.
 
 ### Weekend 1 — DONE
 Schema + triggers + roles + chain head; pure state machine; CAS repository; queue cleanup;
