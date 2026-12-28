@@ -11,18 +11,24 @@ import { formatDateTime } from '@/lib/datetime';
 import { ACTION_CLASS_TONE, RISK_SHORT, RISK_TONE, isActionClass } from '@/lib/runDisplay';
 import { breakerVerdict, type CatalogResponse, type CircuitBreaker } from '@/lib/system';
 import { SYSTEM_REFRESH_MS, useSystemCard } from './SystemRefresh';
+import { BLOCKED_TOOL_LABEL, BLOCKED_TOOL_NOTE, isBlockedTool } from '@/lib/blockedTools';
 
 /** Same cycle as every System health card (the catalog too, so an outage shows at once). */
 export const BREAKERS_REFRESH_MS = SYSTEM_REFRESH_MS;
 
-interface Row { name: string; inCatalog: boolean; actionClass?: string; riskTier?: number; breaker?: CircuitBreaker }
+interface Row { name: string; inCatalog: boolean; blocked?: boolean; actionClass?: string; riskTier?: number; breaker?: CircuitBreaker }
 
 function rowsOf(catalog: CatalogResponse, breakers: CircuitBreaker[]): Row[] {
   const byTool = new Map(breakers.map(b => [b.tool_name, b]));
-  const rows: Row[] = catalog.tools.map(t => ({ name: t.name, inCatalog: true, actionClass: t.action_class, riskTier: t.risk_tier, breaker: byTool.get(t.name) }));
+  const rows: Row[] = catalog.tools.map(t => ({ name: t.name, inCatalog: true, blocked: isBlockedTool(t), actionClass: t.action_class, riskTier: t.risk_tier, breaker: byTool.get(t.name) }));
   const known = new Set(catalog.tools.map(t => t.name));
   for (const b of breakers) if (!known.has(b.tool_name)) rows.push({ name: b.tool_name, inCatalog: false, breaker: b });
   return rows;
+}
+
+/** Header count: tripped circuit breakers only. */
+export function trippedText(n: number): string {
+  return `${n} circuit breaker${n === 1 ? '' : 's'} tripped`;
 }
 
 function BreakerCell({ b }: { b?: CircuitBreaker }) {
@@ -42,7 +48,7 @@ function BreakerCell({ b }: { b?: CircuitBreaker }) {
   );
 }
 
-/** Catalog tools with their circuit-breaker state. Read-only; no allowlists (the approver catalog has none). */
+/** Catalog tools with their circuit-breaker state, marking tools whose every call is blocked. Read-only; no allowlists (the approver catalog has none). */
 export function ToolsTable() {
   const catalog = useSystemCard<CatalogResponse>('catalog', (url: string) => fetchJson<CatalogResponse>(url));
   // Own SWR key: the sidebar strip reads the same route with a fetcher that doesn't throw.
@@ -60,13 +66,14 @@ export function ToolsTable() {
     <section aria-labelledby="tools-title" data-system-card="tools" tabIndex={-1} className="space-y-3 rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-focus">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 id="tools-title" className="font-display text-base font-semibold text-fg">Tools and circuit breakers</h2>
-        {/* Hidden while a refresh fails: "0 blocking" from before an outage must not read as current. */}
+        {/* Hidden while a refresh fails: "0 circuit breakers tripped" from before an outage must not read as current.
+            Counts tripped breakers only, not tools blocked for having no allowed resources (marked per row). */}
         {catalog.data && !error && (
           <p className="min-w-0 max-w-full text-xs text-fg-muted">
             {/* A version can be a 64-character hash with no break points: let it break anywhere. */}
             Catalog version <code data-catalog-version className="font-mono text-fg [overflow-wrap:anywhere]">{catalog.data.catalog_version ?? 'not set'}</code>
             {' · '}{catalog.data.tools.length} tool{catalog.data.tools.length === 1 ? '' : 's'}
-            {breakers.data && <>{' · '}{tripped} blocking</>}
+            {breakers.data && <>{' · '}<span data-breakers-tripped>{trippedText(tripped)}</span></>}
           </p>
         )}
       </div>
@@ -99,6 +106,12 @@ export function ToolsTable() {
                 <TD className="px-4 align-top">
                   <span className="break-all font-mono text-sm text-fg"><SafeText text={r.name} /></span>
                   {!r.inCatalog && <span className="mt-1 block text-xs text-fg-muted">Not in the current catalog</span>}
+                  {r.blocked && (
+                    <span data-tool-blocked className="mt-1 block space-y-1">
+                      <Badge tone="danger" dot>{BLOCKED_TOOL_LABEL}</Badge>
+                      <span className="block text-xs text-fg-muted">{BLOCKED_TOOL_NOTE}</span>
+                    </span>
+                  )}
                 </TD>
                 <TD label="Action" className="px-4 align-top">
                   {isActionClass(r.actionClass) ? <Badge tone={ACTION_CLASS_TONE[r.actionClass]}>{r.actionClass}</Badge> : <span className="text-fg-muted" aria-label="Not available">—</span>}

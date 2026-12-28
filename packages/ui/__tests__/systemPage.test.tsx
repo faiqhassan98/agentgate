@@ -197,6 +197,24 @@ describe('System page', () => {
     expect(document.body.textContent).not.toMatch(/allowlist|allowed resources|healthy/i);
   });
 
+  it.each<[string, CircuitBreaker[], string]>([
+    ['none tripped', [], '0 circuit breakers tripped'],
+    ['one tripped, one reset time passed (not counted)', [
+      breaker({ tool_name: 'close_issue', tripped: true, error_count: 5 }),
+      breaker({ tool_name: 'list_issues', tripped: true, error_count: 5, reset_at: new Date(Date.now() - 60_000).toISOString() }),
+    ], '1 circuit breaker tripped'],
+    ['two tripped', [
+      breaker({ tool_name: 'close_issue', tripped: true, error_count: 5 }),
+      breaker({ tool_name: 'create_pull_request', tripped: true, error_count: 5, reset_at: new Date(Date.now() + 600_000).toISOString() }),
+    ], '2 circuit breakers tripped'],
+  ])('header count names tripped circuit breakers only: %s', async (_label, circuit_breakers, text) => {
+    routes.breakers = json(200, { circuit_breakers });
+    renderPage();
+    await waitFor(() => expect(card('tools').querySelector('[data-breakers-tripped]')).toHaveTextContent(text));
+    expect(card('tools').querySelector('[data-breakers-tripped]')!.textContent).toBe(text);
+    expect(card('tools')).not.toHaveTextContent(/blocking/);
+  });
+
   it('a full 64-character catalog version is shown whole and may break anywhere', async () => {
     const version = 'a1b2c3d4e5f6'.repeat(5) + 'abcd';
     expect(version).toHaveLength(64);

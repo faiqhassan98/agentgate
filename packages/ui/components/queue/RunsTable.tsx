@@ -23,11 +23,12 @@ import { usePointerFocusHold } from '@/lib/useHold';
 import { retryButtonIn } from '@/lib/focus';
 import { publishLoadedRuns } from '@/lib/loadedRuns';
 import { useOpenRequests } from '@/lib/useOpenRequests';
+import { blockedBannerText, blockedToolNames } from '@/lib/blockedTools';
 
 interface CatalogTool {
   name: string;
   action_class?: string;
-  resourceAllowlist?: string[];
+  blocked_no_allowlist?: boolean;
 }
 
 interface CatalogResponse {
@@ -44,11 +45,7 @@ function useCatalog(): {
     fetchJson<CatalogResponse>(url),
     { revalidateOnFocus: false },
   );
-  const blockedTools = data
-    ? data.tools
-      .filter(t => 'resourceAllowlist' in t && (t.resourceAllowlist ?? []).length === 0)
-      .map(t => t.name)
-    : [];
+  const blockedTools = data ? blockedToolNames(data.tools) : [];
   // Action class by tool name, from the current catalog.
   const classes = new Map<string, ActionClass>();
   for (const t of data?.tools ?? []) if (isActionClass(t.action_class)) classes.set(t.name, t.action_class);
@@ -298,11 +295,10 @@ export function RunsTable() {
       )}
 
       {blockedTools.length > 0 && (
-        <div className="mb-4 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
-          The following tools have no allowlisted resources and will block every write/destructive
-          action:{' '}
-          <span className="font-mono font-medium">{blockedTools.map((t, i) => <span key={t}>{i > 0 && ', '}<SafeText text={t} /></span>)}</span>.{' '}
-          Add entries to <code className="font-mono">config/tools.json</code> to allow specific resources.
+        <div data-blocked-tools className="mb-4 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
+          {blockedBannerText(blockedTools.length).lead}{' '}
+          <span className="break-all font-mono font-medium">{blockedTools.map((t, i) => <span key={t}>{i > 0 && ', '}<SafeText text={t} /></span>)}</span>.{' '}
+          {blockedBannerText(blockedTools.length).tail}
         </div>
       )}
 

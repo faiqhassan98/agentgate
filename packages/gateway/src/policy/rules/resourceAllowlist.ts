@@ -1,5 +1,5 @@
 import { ReasonCode } from '@gateway/errors/codes';
-import type { ToolCatalog } from '@gateway/tools/registry';
+import { blocksEveryCall, type ToolCatalog } from '@gateway/tools/registry';
 import type { PolicyVerdict } from '../types';
 
 /** Resolves a composite key template like "{owner}/{repo}" against the payload.
@@ -40,14 +40,14 @@ export function resourceAllowlistRule(toolName: string, payload: unknown, catalo
   const def = catalog.lookup(toolName);
   if (!def) return { rule: 'resourceAllowlist', outcome: 'allow' };
 
-  const hasCheck = def.resourceKey !== undefined || def.resourceField !== undefined;
-  if (!hasCheck) {
-    return { rule: 'resourceAllowlist', outcome: 'allow' };
+  if (blocksEveryCall(def)) {
+    return { rule: 'resourceAllowlist', outcome: 'block', reason: ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED };
   }
 
+  const hasCheck = def.resourceKey !== undefined || def.resourceField !== undefined;
   const { resourceAllowlist } = def;
-  if (!resourceAllowlist || resourceAllowlist.length === 0) {
-    return { rule: 'resourceAllowlist', outcome: 'block', reason: ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED };
+  if (!hasCheck || !resourceAllowlist) {
+    return { rule: 'resourceAllowlist', outcome: 'allow' };
   }
 
   let resolved: string | null = null;

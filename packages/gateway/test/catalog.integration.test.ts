@@ -5,7 +5,7 @@ import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { loadCatalog } from '../src/tools/catalog';
-import { ToolCatalog } from '../src/tools/registry';
+import { ToolCatalog, type ToolDef } from '../src/tools/registry';
 import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -78,11 +78,12 @@ describe('GET /catalog — auth', () => {
     }
   });
 
-  it('approver response is unchanged: catalog_version plus name, action_class, risk_tier, schema', async () => {
+  it('approver response: catalog_version plus name, action_class, risk_tier, schema, blocked_no_allowlist', async () => {
     const res = await request(makeApp()).get('/catalog').set(approverHeaders());
     expect(Object.keys(res.body).sort()).toEqual(['catalog_version', 'tools']);
     for (const tool of res.body.tools as Array<Record<string, unknown>>) {
-      expect(Object.keys(tool).sort()).toEqual(['action_class', 'name', 'risk_tier', 'schema']);
+      expect(Object.keys(tool).sort()).toEqual(['action_class', 'blocked_no_allowlist', 'name', 'risk_tier', 'schema']);
+      expect(typeof tool['blocked_no_allowlist']).toBe('boolean');
     }
   });
 
@@ -172,5 +173,59 @@ describe('GET /catalog — content', () => {
     expect(schema['type']).toBe('object');
     expect(schema['additionalProperties']).toBe(false);
     expect(schema['properties']).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// blocked_no_allowlist (approver only)
+// ---------------------------------------------------------------------------
+
+describe('GET /catalog — blocked_no_allowlist', () => {
+  const schema = {
+    type: 'object', additionalProperties: false, maxProperties: 2,
+    properties: { owner: { type: 'string', maxLength: 64 }, repo: { type: 'string', maxLength: 64 } },
+  };
+  const cases: Array<[string, Partial<ToolDef>, boolean]> = [
+    ['key_empty',     { resourceKey: '{owner}/{repo}', resourceAllowlist: [] }, true],
+    ['key_missing',   { resourceKey: '{owner}/{repo}' }, true],
+    ['key_filled',    { resourceKey: '{owner}/{repo}', resourceAllowlist: ['acme/site'] }, false],
+    ['field_empty',   { resourceField: 'owner', resourceAllowlist: [] }, true],
+    ['field_missing', { resourceField: 'owner' }, true],
+    ['field_filled',  { resourceField: 'owner', resourceAllowlist: ['acme'] }, false],
+    ['no_check',      {}, false],
+  ];
+
+  function caseApp() {
+    const c = new ToolCatalog();
+    for (const [name, extra] of cases) c.register(name, { actionClass: 'read', riskTier: 1, schema, ...extra });
+    return createApp(config, pool, c);
+  }
+
+  it.each(cases)('%s → %s', async (name, _extra, expected) => {
+    const res = await request(caseApp()).get('/catalog').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const tool = (res.body.tools as Array<Record<string, unknown>>).find(t => t['name'] === name);
+    expect(tool?.['blocked_no_allowlist']).toBe(expected);
+  });
+
+  it('never sends the allowlist, its values, resourceKey or resourceField', async () => {
+    const res = await request(caseApp()).get('/catalog').set(approverHeaders());
+    const text = JSON.stringify(res.body);
+    expect(text).not.toContain('acme');
+    expect(text).not.toContain('{owner}/{repo}');
+    for (const tool of res.body.tools as Array<Record<string, unknown>>) {
+      expect('resourceAllowlist' in tool).toBe(false);
+      expect('resourceKey' in tool).toBe(false);
+      expect('resourceField' in tool).toBe(false);
+    }
+  });
+
+  it('agent response is exactly as before: only tools[] of name, action_class, schema, no flag', async () => {
+    const res = await request(caseApp()).get('/catalog').set(agentHeaders());
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      tools: cases.map(([name]) => ({ name, action_class: 'read', schema })),
+    });
+    expect(JSON.stringify(res.body)).not.toContain('blocked');
   });
 });

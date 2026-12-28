@@ -252,7 +252,7 @@ A run left in `executing` that the executor never claimed (no call was made) is 
 
 ### Tool catalog for agents
 
-`GET /catalog` with an agent token returns `{ "tools": [{ "name", "action_class", "schema" }] }`, enough to build valid payloads. The approver response (adds `catalog_version` and `risk_tier`) is unchanged.
+`GET /catalog` with an agent token returns `{ "tools": [{ "name", "action_class", "schema" }] }`, enough to build valid payloads. The approver response adds `catalog_version`, `risk_tier` and `blocked_no_allowlist`: `true` when the tool has a `resourceKey` or `resourceField` but its `resourceAllowlist` is missing or empty, so every call to it is blocked (`BLOCKED_RESOURCE_NOT_ALLOWED`). The allowlist itself is never sent.
 
 ### Rejection note
 

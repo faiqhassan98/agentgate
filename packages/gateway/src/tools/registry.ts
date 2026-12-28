@@ -31,6 +31,16 @@ export interface ToolDef {
   auditPlainFields?: string[];
 }
 
+/**
+ * True exactly when resourceAllowlistRule blocks every call to this tool: it declares
+ * resourceKey or resourceField, but its resourceAllowlist is missing or empty.
+ * The single source for that rule, the boot warning and the approver catalog flag.
+ */
+export function blocksEveryCall(def: ToolDef): boolean {
+  const hasCheck = def.resourceKey !== undefined || def.resourceField !== undefined;
+  return hasCheck && (!def.resourceAllowlist || def.resourceAllowlist.length === 0);
+}
+
 interface CompiledEntry {
   def: ToolDef;
   validate: ValidateFunction;
@@ -264,9 +274,7 @@ export class ToolCatalog {
   warnIfMissingAllowlist(): void {
     const tools: string[] = [];
     for (const [name, { def }] of this.entries) {
-      if ((def.resourceField || def.resourceKey) && (!def.resourceAllowlist || def.resourceAllowlist.length === 0)) {
-        tools.push(name);
-      }
+      if (blocksEveryCall(def)) tools.push(name);
     }
     if (tools.length > 0) {
       console.warn(JSON.stringify({

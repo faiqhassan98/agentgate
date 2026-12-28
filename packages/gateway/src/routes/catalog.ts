@@ -1,5 +1,5 @@
 import express from 'express';
-import type { ToolCatalog } from '../tools/registry';
+import { blocksEveryCall, type ToolCatalog } from '../tools/registry';
 
 export function catalogRouter(catalogVersion: string | undefined, catalog: ToolCatalog): express.Router {
   const router = express.Router();
@@ -31,6 +31,8 @@ export function catalogRouter(catalogVersion: string | undefined, catalog: ToolC
         action_class: def.actionClass,
         risk_tier:    def.riskTier,
         schema:       def.schema,
+        // Whether the resource allowlist blocks every call; the allowlist itself is never sent.
+        blocked_no_allowlist: blocksEveryCall(def),
       })),
     });
   });

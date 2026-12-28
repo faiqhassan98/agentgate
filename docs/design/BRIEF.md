@@ -61,7 +61,3 @@ Text-only "PACTRA" in the brand gradient. No logo beside it.
   shows an empty state.
 - Optional rejection note on reject.
 - Every run state and reason must read clearly, including `outcome_unknown` and `NOT_EXECUTED`.
-
-## Known gap
-
-The blocked-tools banner never shows: the approver catalog response has no `resourceAllowlist`.

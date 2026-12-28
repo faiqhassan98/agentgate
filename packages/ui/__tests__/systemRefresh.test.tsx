@@ -228,7 +228,8 @@ describe('an outage found by one card shows on every card at once', () => {
     }
     // The tools card no longer reads as current ("No errors recorded" is gone with the table).
     expect(card('tools')).not.toHaveTextContent('No errors recorded');
-    expect(card('tools')).not.toHaveTextContent(/\d+ blocking/);
+    expect(card('tools')).not.toHaveTextContent(/\d+ circuit breakers? tripped/);
+    expect(card('tools').querySelector('[data-breakers-tripped]')).toBeNull();
     expect(card('tools').querySelector('[data-catalog-version]')).toBeNull();
     expect(card('tools').querySelector('[data-last-ok]')).toHaveTextContent('Last successful check at');
     expect(card('receipt-keys').querySelector('[data-last-ok]')).toHaveTextContent('Last successful check at');

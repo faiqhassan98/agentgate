@@ -13,9 +13,11 @@ export interface CatalogTool {
   name: string;
   action_class?: string;
   risk_tier?: number;
+  /** True when every call is blocked (no allowed resources). Absent from older gateways. */
+  blocked_no_allowlist?: boolean;
 }
 
-/** Approver catalog (GET /catalog): no resource allowlists, so none are shown or implied. */
+/** Approver catalog (GET /catalog): no resource allowlists, only whether a tool's is missing. */
 export interface CatalogResponse {
   catalog_version?: string | null;
   tools: CatalogTool[];
