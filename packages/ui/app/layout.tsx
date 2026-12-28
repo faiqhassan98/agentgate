@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { Bricolage_Grotesque, Inter, JetBrains_Mono } from 'next/font/google';
 import { ThemeProvider } from 'next-themes';
 import { AppChrome } from '@/components/layout/AppChrome';
+import { InputModality } from '@/components/layout/InputModality';
 import { SessionEndedBanner, SessionEndedDialog, SessionSWRConfig } from '@/components/layout/SessionEnded';
 import { BrandLoaderProvider } from '@/components/brand/BrandLoaderProvider';
 import { ToastProvider } from '@/components/ui/Toast';
@@ -31,6 +32,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       className={`${inter.variable} ${jetbrainsMono.variable} ${bricolage.variable}`}
     >
       <body className="bg-canvas text-fg font-sans antialiased">
+        <InputModality />
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
           <BrandLoaderProvider>
             <SessionSWRConfig>

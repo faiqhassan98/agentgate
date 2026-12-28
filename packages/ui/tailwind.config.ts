@@ -62,6 +62,21 @@ const config: Config = {
     // `live:` = usable right now: not disabled and not aria-disabled (a button
     // whose request is in flight stays focusable but mustn't look active).
     plugin(({ addVariant }) => { addVariant('live', '&:enabled:not([aria-disabled="true"])'); }),
+    // `focus-visible:` styles (the focus ring, the primary button's focus glow) apply
+    // only while the user is on the keyboard. After a mouse, touch or pen press,
+    // lib/inputModality.ts sets <html data-input-modality="pointer">, and a later
+    // letter or shortcut key no longer brings the ring back on the element that was
+    // clicked. Text fields (input, textarea, select, contenteditable) keep their focus
+    // styles in both modes. Only these `focus-visible:` rules change, so an element's
+    // own decorative ring (e.g. ring-1 ring-inset) stays as it is. Forced-colors mode
+    // draws no box-shadow; its visible focus indicator is the outline that
+    // `focus:outline-none` leaves (2px transparent, shown in system colours).
+    plugin(({ addVariant }) => {
+      addVariant('focus-visible', [
+        'html:not([data-input-modality="pointer"]) &:focus-visible',
+        '&:focus-visible:is(input, textarea, select, [contenteditable]:not([contenteditable="false"]))',
+      ]);
+    }),
   ],
 };
 

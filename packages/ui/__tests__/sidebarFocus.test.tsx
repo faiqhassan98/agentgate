@@ -12,35 +12,46 @@ vi.mock('next/link', () => ({
 }));
 
 import { Sidebar } from '@/components/layout/Sidebar';
+import { installInputModality, MODALITY_ATTR } from '@/lib/inputModality';
 
-// A plain mouse click on a sidebar link must not leave focus on it (the browser would then
-// show its focus-visible ring at the next key press). Everything else keeps focus as before.
+// Focus stays where the browser puts it: a click never moves or removes it. The focus ring
+// after a mouse click is hidden by pointer mode (lib/inputModality.ts), not by blurring.
 
+let uninstall: () => void = () => {};
 beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ circuit_breakers: [] }), { status: 200 })));
+  uninstall = installInputModality();
 });
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => {
+  uninstall();
+  document.documentElement.removeAttribute(MODALITY_ATTR);
+  vi.unstubAllGlobals();
+});
+const mode = () => document.documentElement.getAttribute(MODALITY_ATTR);
 
 const aside = () => screen.getByRole('complementary', { name: 'Sidebar' });
 const link = (name: string) => within(aside()).getByRole('link', { name });
 
 describe('sidebar links: focus after a click', () => {
-  it('a plain mouse click leaves no focus on the link, so a key press shows no ring', async () => {
+  it('a plain mouse click keeps focus on the link in pointer mode, and a letter or Shift keeps that mode (no ring)', async () => {
     const user = userEvent.setup();
     render(<Sidebar />);
     const history = link('History');
     await user.click(history);
-    expect(history).not.toHaveFocus();
-    expect(document.activeElement).toBe(document.body);
+    expect(history).toHaveFocus();
+    expect(mode()).toBe('pointer');
     await user.keyboard('{Shift}');
-    expect(history).not.toHaveFocus();
+    await user.keyboard('a');
+    expect(history).toHaveFocus();
+    expect(mode()).toBe('pointer');
   });
 
   it('the current page link too', async () => {
     const user = userEvent.setup();
     render(<Sidebar />);
     await user.click(link('Queue'));
-    expect(link('Queue')).not.toHaveFocus();
+    expect(link('Queue')).toHaveFocus();
+    expect(mode()).toBe('pointer');
   });
 
   it('Tab then Enter keeps focus on the link', async () => {
@@ -50,6 +61,7 @@ describe('sidebar links: focus after a click', () => {
     link('Queue').focus();
     await user.tab();
     expect(history).toHaveFocus();
+    expect(mode()).toBe('keyboard');
     await user.keyboard('{Enter}');
     expect(history).toHaveFocus();
   });

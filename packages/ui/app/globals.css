@@ -83,6 +83,17 @@
   html:has([data-brand-loader='visible']):not(#_) {
     background-color: #0e0e10; /* BrandLoader's fill; :not(#_) puts it above the rules above */
   }
+  /*
+   * After a mouse, touch or pen press (lib/inputModality.ts), also hide the
+   * browser's own focus-visible outline on anything that has no focus styles of
+   * its own. Text fields keep theirs. Forced-colors mode is left alone, so it
+   * always keeps a visible focus indicator.
+   */
+  @media (forced-colors: none) {
+    html[data-input-modality='pointer'] :focus-visible:not(input, textarea, select, [contenteditable]:not([contenteditable='false'])) {
+      outline: none;
+    }
+  }
   /* Login never scrolls the page (its form pane scrolls itself): no gutter to show. */
   html:has([data-login-page]) {
     scrollbar-gutter: auto;
