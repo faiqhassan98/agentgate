@@ -12,6 +12,7 @@ import { DbTokenIdentityProvider } from './auth/dbIdentity';
 import type { IdentityProvider } from './auth/identity';
 import { logger } from './logger';
 import { installProcessHandlers } from './logging/process';
+import { safePath } from './logging/serializeError';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -28,7 +29,7 @@ export async function main(): Promise<void> {
     ?? join(__dirname, '..', 'config', 'tools.json');
   const catalog = loadCatalog(catalogPath);
   config.catalogVersion = catalog.version;
-  logger.info({ catalog_version: catalog.version.slice(0, 12), path: catalogPath }, 'tool catalog loaded');
+  logger.info({ catalog_version: catalog.version.slice(0, 12), path: safePath(catalogPath) }, 'tool catalog loaded');
   catalog.catalog.warnIfMissingAllowlist();
 
   const pool = new Pool({ connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000 });

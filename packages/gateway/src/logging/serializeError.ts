@@ -1,4 +1,4 @@
-import { SafeMessageError } from './safeError';
+import { LoggedPath, SafeMessageError } from './safeError';
 
 /**
  * The only way an error reaches the logs. It keeps what identifies the error
@@ -11,7 +11,8 @@ import { SafeMessageError } from './safeError';
  *   routine (schema names). Never detail, where, hint, query, parameters or
  *   message, which can quote row values;
  * - for system errors: syscall and errno;
- * - SafeMessageError details that are short plain values;
+ * - SafeMessageError details that are short plain values, and file paths we
+ *   wrapped with loggedPath() (see safePath);
  * - cause, to a depth of 3.
  *
  * Messages from JSON.parse, body-parser (`body`), Postgres and everything
@@ -27,6 +28,13 @@ const MAX_FRAMES = 10;
 const MAX_FRAME_LENGTH = 300;
 const MAX_MESSAGE_LENGTH = 500;
 const MAX_CAUSE_DEPTH = 3;
+export const MAX_PATH_LENGTH = 512;
+export const PATH_TRUNCATED = '...[truncated]';
+// C0 and C1 control characters, DEL, zero-width and bidi formatting characters,
+// line and paragraph separators, and the byte-order mark. One character per
+// match, no quantifier.
+// eslint-disable-next-line no-control-regex
+const UNSAFE_PATH_CHAR = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
 
 export interface SerializedError {
   name: string;
@@ -60,6 +68,18 @@ export function plain(v: unknown): string | number | boolean | undefined {
   return undefined;
 }
 
+/**
+ * A file path as we log it: at most MAX_PATH_LENGTH characters (cut before it
+ * is scanned), with control and invisible formatting characters replaced by
+ * '?'. Spaces, quotes, brackets and other ordinary path characters are kept.
+ */
+export function safePath(v: unknown): string | undefined {
+  if (typeof v !== 'string' || v.length === 0) return undefined;
+  const long = v.length > MAX_PATH_LENGTH;
+  const clean = (long ? v.slice(0, MAX_PATH_LENGTH) : v).replace(UNSAFE_PATH_CHAR, '?');
+  return long ? clean + PATH_TRUNCATED : clean;
+}
+
 export function serializeError(err: unknown, depth = 0): SerializedError | { thrown: string } {
   if (!(err instanceof Error)) return { thrown: err === null ? 'null' : typeof err };
   const e = err as Error & Record<string, unknown>;
@@ -70,7 +90,7 @@ export function serializeError(err: unknown, depth = 0): SerializedError | { thr
     if (err.details) {
       const d: Record<string, string | number | boolean> = {};
       for (const [k, v] of Object.entries(err.details)) {
-        const p = plain(v);
+        const p = v instanceof LoggedPath ? safePath(v.value) : plain(v);
         if (p !== undefined && NAME_RE.test(k)) d[k] = p;
       }
       if (Object.keys(d).length) out.details = d;

@@ -240,7 +240,9 @@ An error's **message is not logged**, because messages can quote request bodies,
 payloads, SQL parameters or upstream responses. Examples are `JSON.parse` errors, Postgres
 `detail`, and body-parser errors. The exception is the gateway's own fixed-text errors (for
 example `audit key not found`), which are logged with their message and plain details such as
-a key ID. Configuration errors at start are logged the same way and never quote the rejected
+a key ID. A file path in those details (for example an unreadable `AGENT_TOKEN_FILE` or
+catalog) is logged in full, spaces included, cut to 512 characters, with control and invisible
+formatting characters replaced by `?`. Configuration errors at start are logged the same way and never quote the rejected
 value.
 
 Uncaught exceptions and unhandled promise rejections write one `fatal` line, and the gateway
@@ -279,8 +281,10 @@ the UI installs a guard on everything the server process prints:
 - An error is printed with its name, code, Next.js digest and stack frames, never its message.
   This includes failed requests, uncaught exceptions and unhandled rejections, which Next.js
   logs and then keeps serving.
-- `APPROVER_TOKEN`, `SESSION_PASSWORD`, any `Bearer <token>` and connection-string passwords
-  are replaced by `[Redacted]`.
+- `APPROVER_TOKEN`, `SESSION_PASSWORD`, the session cookie (`pactra_session=…`), any sealed
+  session value (`Fe26.2*…`), any `Bearer <token>` and connection-string passwords are replaced
+  by `[Redacted]`. This applies to plain text, printed objects and thrown values that aren't
+  errors.
 
 ### Tests that check this
 

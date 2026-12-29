@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canonicalize } from '../audit/canonical';
 import { ToolCatalog } from './registry';
 import type { ToolDef, ActionClass } from './registry';
-import { SafeMessageError } from '../logging/safeError';
+import { SafeMessageError, loggedPath } from '../logging/safeError';
 
 interface CatalogEntry {
   name: string;
@@ -42,16 +42,25 @@ const RESOURCE_SEGMENT_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
  * whitespace changes in the JSON source.
  */
 export function loadCatalog(filePath: string): LoadCatalogResult {
-  const raw = readFileSync(filePath, 'utf8');
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (e) {
+    // The fs error's message quotes the path unbounded; log it through loggedPath instead.
+    const code = (e as { code?: unknown }).code;
+    throw new SafeMessageError('loadCatalog: cannot read the catalog file', {
+      path: loggedPath(filePath), ...(typeof code === 'string' ? { code } : {}),
+    });
+  }
   let parsed: CatalogFile;
   try {
     parsed = JSON.parse(raw) as CatalogFile;
   } catch (e) {
-    throw new SafeMessageError('loadCatalog: the catalog file is not valid JSON', { path: filePath });
+    throw new SafeMessageError('loadCatalog: the catalog file is not valid JSON', { path: loggedPath(filePath) });
   }
 
   if (!parsed || !Array.isArray(parsed.tools) || parsed.tools.length === 0) {
-    throw new SafeMessageError("loadCatalog: the catalog must have a non-empty 'tools' array", { path: filePath });
+    throw new SafeMessageError("loadCatalog: the catalog must have a non-empty 'tools' array", { path: loggedPath(filePath) });
   }
 
   const catalog = new ToolCatalog();

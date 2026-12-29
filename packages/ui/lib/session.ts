@@ -20,6 +20,9 @@ export function checkSessionConfig(): void {
   }
 }
 
+/** The session cookie's name (also used by lib/serverConsole.ts to scrub it from logs). */
+export const SESSION_COOKIE_NAME = 'pactra_session';
+
 /** How long a sign-in lasts. */
 export const SESSION_TTL_SECONDS = 60 * 60 * 8;
 
@@ -32,7 +35,7 @@ export const SESSION_TTL_SECONDS = 60 * 60 * 8;
  */
 export const sessionOptions: SessionOptions = {
   password: process.env.SESSION_PASSWORD ?? DEV_FALLBACK_PASSWORD,
-  cookieName: 'pactra_session',
+  cookieName: SESSION_COOKIE_NAME,
   ttl: SESSION_TTL_SECONDS,
   cookieOptions: {
     secure: process.env.NODE_ENV === 'production',

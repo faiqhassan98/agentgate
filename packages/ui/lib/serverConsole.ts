@@ -1,4 +1,5 @@
 import { formatWithOptions } from 'node:util';
+import { SESSION_COOKIE_NAME } from './session';
 
 /**
  * Server-side console guard for the UI (Node.js runtime only; installed from
@@ -11,7 +12,11 @@ import { formatWithOptions } from 'node:util';
  * - an Error argument becomes its name, code, Next.js digest and stack frames,
  *   never its message (SafeMessage-style errors are not used in the UI);
  * - the finished text is scrubbed of the UI's secrets (APPROVER_TOKEN,
- *   SESSION_PASSWORD), any `Bearer <token>` and passwords in connection strings.
+ *   SESSION_PASSWORD), the session cookie (`pactra_session=<value>`) and any
+ *   sealed iron-session value (`Fe26.2*…`), any `Bearer <token>` and passwords
+ *   in connection strings. Scrubbing runs on the finished text, so it covers
+ *   plain strings, objects (as printed by util.inspect) and thrown values that
+ *   aren't Errors alike.
  * Direct writes to stdout/stderr are scrubbed the same way.
  */
 
@@ -28,6 +33,10 @@ const CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 // scheme://user:password@ — bounded, stops at whitespace, quotes, backslashes and '/'.
 const CONNECTION_STRING_RE = /([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/)([^\s:@/"'\\]{0,256}):([^\s@/"'\\]{1,256})@/g;
 const BEARER_RE = /\b(Bearer)[ \t]{1,8}[A-Za-z0-9._~+/=:-]{1,4096}/gi;
+// The session cookie's value up to the next separator, wherever the cookie appears.
+const SESSION_COOKIE_RE = new RegExp(`(${SESSION_COOKIE_NAME}=)[^\\s;,"'\\\\]{1,8192}`, 'g');
+// An iron-session seal: "Fe26.2*" then base64url, '*', '.', '~' (and '%' if URL-encoded).
+const SEALED_RE = /Fe26\.2\*[A-Za-z0-9_~*.%-]{0,8192}/g;
 
 let secrets: string[] = [];
 
@@ -48,6 +57,8 @@ export function scrub(text: string): string {
   for (const s of secrets) if (out.includes(s)) out = out.split(s).join(REDACTED);
   if (out.includes('://') && out.includes('@')) out = out.replace(CONNECTION_STRING_RE, `$1$2:${REDACTED}@`);
   if (out.includes('earer') || out.includes('EARER')) out = out.replace(BEARER_RE, `$1 ${REDACTED}`);
+  if (out.includes(SESSION_COOKIE_NAME)) out = out.replace(SESSION_COOKIE_RE, `$1${REDACTED}`);
+  if (out.includes('Fe26.2')) out = out.replace(SEALED_RE, REDACTED);
   return out;
 }
 

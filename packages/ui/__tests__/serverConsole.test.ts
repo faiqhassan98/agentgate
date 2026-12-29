@@ -6,6 +6,8 @@
 import {
   installServerConsole, formatArgs, describeError, scrub, setSecrets, REDACTED, MIN_LITERAL_SECRET_LENGTH,
 } from '@/lib/serverConsole';
+import { sealData } from 'iron-session';
+import { SESSION_COOKIE_NAME, sessionOptions } from '@/lib/session';
 
 const TOKEN = 'approver-token-canary-0123456789abcdef';
 const SESSION_PW = 'session-password-canary-0123456789abcdef';
@@ -60,6 +62,64 @@ describe('scrub', () => {
     setSecrets(['postgres']);
     expect('postgres'.length).toBeLessThan(MIN_LITERAL_SECRET_LENGTH);
     expect(scrub('connected to postgres')).toBe('connected to postgres');
+  });
+});
+
+describe('session cookie and sealed values', () => {
+  let seal = '';
+  beforeAll(async () => {
+    seal = await sealData({ authenticated: true }, { password: 'p'.repeat(32), ttl: 3600 });
+    expect(seal.startsWith('Fe26.2*')).toBe(true);
+  });
+
+  it('uses the session cookie name from lib/session', () => {
+    expect(sessionOptions.cookieName).toBe(SESSION_COOKIE_NAME);
+  });
+
+  it('scrubs the cookie in a plain string, a Cookie header and a Set-Cookie header', () => {
+    expect(scrub(`pactra_session=${seal}`)).toBe(`pactra_session=${REDACTED}`);
+    expect(scrub(`Cookie: theme=dark; pactra_session=${seal}; other=1`)).toBe(`Cookie: theme=dark; pactra_session=${REDACTED}; other=1`);
+    expect(scrub(`set-cookie: pactra_session=${seal}; Path=/; HttpOnly`)).toBe(`set-cookie: pactra_session=${REDACTED}; Path=/; HttpOnly`);
+    // Whatever the value looks like.
+    expect(scrub('pactra_session=not-a-seal-but-still-the-cookie')).toBe(`pactra_session=${REDACTED}`);
+  });
+
+  it('scrubs a sealed value on its own, raw or URL-encoded', () => {
+    expect(scrub(`sealed: ${seal} end`)).toBe(`sealed: ${REDACTED} end`);
+    expect(scrub(encodeURIComponent(seal))).not.toContain(seal.slice(7, 40));
+  });
+
+  it('scrubs cookies and seals inside objects, arrays and nested values', () => {
+    const out = formatArgs([{ headers: { cookie: `pactra_session=${seal}` }, list: [seal], deep: { a: { b: { s: seal } } } }]);
+    expect(out).not.toContain(seal);
+    expect(out).toContain(`pactra_session=${REDACTED}`);
+  });
+
+  it('scrubs thrown values that are not Errors', () => {
+    expect(formatArgs(['uncaughtException: ', `pactra_session=${seal}`])).not.toContain(seal);
+    expect(formatArgs(['unhandledRejection: ', { cookie: `pactra_session=${seal}`, seal }])).not.toContain(seal);
+    expect(formatArgs(['unhandledRejection: ', [seal]])).not.toContain(seal);
+  });
+
+  it('scrubs a seal inside an Error cause chain and in stream writes', () => {
+    const err = new Error('outer', { cause: `pactra_session=${seal}` });
+    expect(formatArgs([err])).not.toContain(seal);
+    const out: string[] = [];
+    const orig = process.stdout.write;
+    process.stdout.write = ((c: unknown) => { out.push(String(c)); return true; }) as typeof process.stdout.write;
+    const uninstall = installServerConsole({} as unknown as NodeJS.ProcessEnv);
+    try {
+      process.stdout.write(`raw ${seal}\n`);
+      console.log({ cookie: `pactra_session=${seal}` });
+    } finally {
+      uninstall();
+      process.stdout.write = orig;
+    }
+    expect(out.join('')).not.toContain(seal);
+  });
+
+  it('leaves text that only mentions the cookie name alone', () => {
+    expect(scrub('no pactra_session cookie')).toBe('no pactra_session cookie');
   });
 });
 

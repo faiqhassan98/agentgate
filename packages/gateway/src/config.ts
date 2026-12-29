@@ -2,7 +2,7 @@ import { timingSafeEqual, createHash, createPrivateKey, createPublicKey } from '
 import { readFileSync } from 'node:fs';
 import type { ReceiptKeyPair } from './receipt/signer';
 import { parseApproverMap } from './connectors/slack/mapping';
-import { SafeMessageError } from './logging/safeError';
+import { SafeMessageError, loggedPath } from './logging/safeError';
 import { registerSecretVar } from './logging/scrub';
 import { LOG_LEVELS } from './logging/logger';
 
@@ -70,7 +70,7 @@ function resolveSecretValue(name: string): string | undefined {
     } catch (e) {
       const code = (e as { code?: unknown }).code;
       throw new SafeMessageError(`${name}_FILE: cannot read the file`, {
-        path: filePath.trim(), ...(typeof code === 'string' ? { code } : {}),
+        path: loggedPath(filePath.trim()), ...(typeof code === 'string' ? { code } : {}),
       });
     }
   }

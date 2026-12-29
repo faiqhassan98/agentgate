@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -105,6 +105,7 @@ beforeAll(async () => {
       APP_URL: base, SESSION_PASSWORD: C.sessionPassword, APPROVER_TOKEN: C.approverToken,
       GATEWAY_URL: `http://127.0.0.1:${gw.port}`,
       NODE_OPTIONS: `--require ${JSON.stringify(TRIGGER)}` /* quoted: the path may contain spaces */, TRIGGER_CANARY: C.trigger,
+      TRIGGER_COOKIE_FILE: join(home, 'session-cookie.txt'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -153,6 +154,8 @@ describe('built UI server: output never contains secrets or payload text', () =>
   });
 
   it('uncaught exception, unhandled rejection and console.error with an Error', async () => {
+    // The real session cookie, for the trigger to throw and print (see fixtures/trigger.cjs).
+    writeFileSync(join(home, 'session-cookie.txt'), sessionCookie);
     child!.kill('SIGUSR2');
     await waitFor('trigger to finish', () => stdout.includes('TRIGGER_DONE'));
     await new Promise(r => setTimeout(r, 300));
@@ -162,11 +165,19 @@ describe('built UI server: output never contains secrets or payload text', () =>
     expect(out).toContain('unhandledRejection');
     expect(out.match(/\(message omitted\)/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
     expect(out).toContain('direct stderr write token=[Redacted]');
+    // The session cookie as a thrown string, inside a rejected object, and printed.
+    expect(out).toContain('thrown string with pactra_session=[Redacted]');
+    expect(out).toContain('plain string pactra_session=[Redacted]');
+    expect(out).toContain("cookie: 'theme=dark; pactra_session=[Redacted]'");
+    expect(out).toContain('bare seal [Redacted]');
   });
 
   it('no token, session password, cookie or payload text in any output', () => {
     const sealed = sessionCookie.split('=').slice(1).join('=');
-    expect(leaked(stdout + stderr, { sessionCookie: sealed })).toEqual([]);
+    expect(sealed.startsWith('Fe26.2*')).toBe(true);
+    // The whole seal, and any long piece of it.
+    expect(leaked(stdout + stderr, { sessionCookie: sealed, sealPart: sealed.slice(20, 60) })).toEqual([]);
+    expect(stdout + stderr).not.toMatch(/Fe26\.2\*[A-Za-z0-9]/);
     expect(stdout + stderr).not.toMatch(/Bearer (?!\[Redacted\])/);
   });
 });

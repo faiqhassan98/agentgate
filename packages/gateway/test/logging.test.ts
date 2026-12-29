@@ -6,8 +6,12 @@
 import express from 'express';
 import request from 'supertest';
 import { createLogger, logLevelFromEnv, REDACT_PATHS } from '../src/logging/logger';
-import { serializeError, plain } from '../src/logging/serializeError';
-import { SafeMessageError } from '../src/logging/safeError';
+import { serializeError, plain, safePath, MAX_PATH_LENGTH, PATH_TRUNCATED } from '../src/logging/serializeError';
+import { SafeMessageError, loggedPath } from '../src/logging/safeError';
+import { loadCatalog } from '../src/tools/catalog';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   scrub, registerSecret, registerSecretVar, registerSecretsFromEnv, clearSecretsForTests,
   REDACTED, MIN_LITERAL_SECRET_LENGTH,
@@ -129,6 +133,90 @@ describe('serializeError', () => {
     expect(plain('x'.repeat(257))).toBeUndefined();
     expect(plain(Number.NaN)).toBeUndefined();
     expect(plain({})).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('file paths in SafeMessageError details', () => {
+  const details = (e: unknown) => ser(e)['details'] as Record<string, unknown> | undefined;
+
+  it('keeps spaces and ordinary path characters in a wrapped path', () => {
+    const p = "/media/me/New Volume/My Projects (old)/pactra's tokens/agent token.txt";
+    expect(details(new SafeMessageError('cannot read', { path: loggedPath(p), code: 'ENOENT' })))
+      .toEqual({ path: p, code: 'ENOENT' });
+  });
+
+  it('replaces control and invisible formatting characters', () => {
+    const p = '/tmp/a\nb\rc\td\u0000e\u001bf\u007fg\u0085h\u200bi\u202ej\u2028k\ufeffl';
+    const out = safePath(p)!;
+    expect(out).toBe('/tmp/a?b?c?d?e?f?g?h?i?j?k?l');
+    // The serialized line has no raw or escaped control characters left.
+    expect(JSON.stringify(details(new SafeMessageError('x', { path: loggedPath(p) })))).not.toMatch(/\\u|\\n|\\r|\\t/);
+  });
+
+  it('bounds the length', () => {
+    const out = safePath('/' + 'd'.repeat(5000))!;
+    expect(out.length).toBe(MAX_PATH_LENGTH + PATH_TRUNCATED.length);
+    expect(out.endsWith(PATH_TRUNCATED)).toBe(true);
+    expect(safePath('/' + 'd'.repeat(MAX_PATH_LENGTH - 1))).toBe('/' + 'd'.repeat(MAX_PATH_LENGTH - 1));
+    expect(safePath('')).toBeUndefined();
+    expect(safePath(42)).toBeUndefined();
+  });
+
+  it('does not loosen the rule for any other detail value', () => {
+    const p = '/a path/with spaces';
+    // The same text as a bare string (not wrapped) is still dropped.
+    expect(details(new SafeMessageError('x', { path: p, tool: 'get_issue' }))).toEqual({ tool: 'get_issue' });
+    // A wrapper that merely looks like LoggedPath is not one.
+    expect(details(new SafeMessageError('x', { path: { value: p } } as never))).toBeUndefined();
+  });
+
+  it('a registered secret inside a path is still scrubbed from the line', () => {
+    const secret = 'path-secret-0123456789abcdef';
+    registerSecret(secret);
+    const { log, raw } = capture();
+    log.error({ err: new SafeMessageError('x', { path: loggedPath(`/run/${secret}/token`) }) }, 'm');
+    expect(raw()).not.toContain(secret);
+    expect(raw()).toContain('/run/[Redacted]/token');
+  });
+
+  describe('real call sites', () => {
+    let dir = '';
+    beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'pactra logs path ')); });
+    afterAll(() => { rmSync(dir, { recursive: true, force: true }); });
+
+    it('loadCatalog: unreadable, invalid JSON and empty catalogs log the path', () => {
+      const missing = join(dir, 'no such catalog.json');
+      let err: unknown;
+      try { loadCatalog(missing); } catch (e) { err = e; }
+      expect(ser(err)).toMatchObject({ name: 'SafeMessageError', message: 'loadCatalog: cannot read the catalog file', details: { path: missing, code: 'ENOENT' } });
+
+      const invalid = join(dir, 'bad catalog.json');
+      writeFileSync(invalid, `{ "tools": [ ${CANARY}`);
+      try { loadCatalog(invalid); } catch (e) { err = e; }
+      expect(ser(err)).toMatchObject({ details: { path: invalid } });
+      expect(JSON.stringify(ser(err))).not.toContain(CANARY);
+
+      const empty = join(dir, 'empty catalog.json');
+      writeFileSync(empty, '{ "tools": [] }');
+      try { loadCatalog(empty); } catch (e) { err = e; }
+      expect(ser(err)).toMatchObject({ details: { path: empty } });
+    });
+
+    it('loadConfig: an unreadable AGENT_TOKEN_FILE logs its path', () => {
+      const tokenFile = join(dir, 'agent token (missing).txt');
+      const saved = { AGENT_TOKEN: process.env['AGENT_TOKEN'], AGENT_TOKEN_FILE: process.env['AGENT_TOKEN_FILE'] };
+      delete process.env['AGENT_TOKEN'];
+      process.env['AGENT_TOKEN_FILE'] = tokenFile;
+      let err: unknown;
+      try { loadConfig(); } catch (e) { err = e; } finally {
+        for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+      expect(ser(err)).toMatchObject({
+        message: 'AGENT_TOKEN_FILE: cannot read the file',
+        details: { path: tokenFile, code: 'ENOENT' },
+      });
+    });
   });
 });
 
