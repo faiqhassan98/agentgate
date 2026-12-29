@@ -500,6 +500,34 @@ describe('decision panel', () => {
     expect(within(dialog).getByRole('alert')).toHaveTextContent('This run is no longer pending.');
   });
 
+  it('an approve that committed but was answered 503 shows the real outcome after a retry, not an error', async () => {
+    // The gateway applied the approval, then lost its database connection
+    // before answering. The retry finds the run no longer pending.
+    let calls = 0;
+    decide = async () => {
+      calls += 1;
+      return calls === 1 ? json(503, { error: 'UNAVAILABLE' }) : json(409, { error: 'INVALID_TRANSITION' });
+    };
+    audit['c-1'] = [...escalatedEvents('c-1'),
+      { seq_no: 3, event_type: 'approved', actor_id: 'approver-001', tool_name: 't', payload_redacted: null, metadata: {}, created_at: iso(0) }];
+    const user = userEvent.setup();
+    render(<Page><RunsTable /></Page>);
+    const dialog = await openRun(user, 1);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Couldn’t confirm the request.');
+    // The queue read still showed the run as pending, so the approver tries again.
+    await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    const notice = await within(dialog).findByText(/Approved by approver-001 at/);
+    expect(notice.closest('[data-decided-elsewhere]')).not.toBeNull();
+    expect(calls).toBe(2);
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+    expect(dialog).not.toHaveTextContent('This run is no longer pending.');
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Reject' })).toBeDisabled();
+  });
+
   it('an approve answered with APPROVAL_EXPIRED says so in plain words and disables both buttons', async () => {
     decide = async () => json(409, { error: 'APPROVAL_EXPIRED' });
     const user = userEvent.setup();

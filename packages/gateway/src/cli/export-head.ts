@@ -15,6 +15,7 @@
 import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Pool } from 'pg';
+import { withClient } from '../db/pool';
 import { exportChainHead } from '../audit/export';
 import type { KeyRing } from '../config';
 
@@ -75,17 +76,17 @@ export async function runExport(opts: RunExportOpts): Promise<RunExportResult> {
   }
 
   const pool = new Pool({ connectionString: opts.databaseUrl, max: 1 });
+  // A connection that dies while idle in the pool must not crash the CLI.
+  pool.on('error', () => { /* ignore */ });
 
   // Test connectivity first to distinguish config/connect failures (exit 2)
   // from runtime failures during the export operation (exit 3).
-  let client;
   try {
-    client = await pool.connect();
+    await withClient(pool, async () => undefined);
   } catch (err) {
     await pool.end().catch(() => { /* ignore */ });
     return { exitCode: 2, output: `Connection failed: ${(err as Error).message}` };
   }
-  client.release();
 
   try {
     const exported = await exportChainHead(pool, opts.auditHmacKeys, opts.outPath);
@@ -99,7 +100,7 @@ export async function runExport(opts: RunExportOpts): Promise<RunExportResult> {
   } catch (err) {
     return { exitCode: 3, output: `Error: ${(err as Error).message}` };
   } finally {
-    await pool.end();
+    await pool.end().catch(() => { /* ignore */ });
   }
 }
 

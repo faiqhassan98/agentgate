@@ -408,6 +408,14 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
     }
     // Timed out, connection dropped after sending, unreadable answer, gateway 5xx: it may have been applied.
     if (decisionUnconfirmed(status, code)) { handleUnconfirmed(verb, code); return; }
+    // A retry after an unconfirmed attempt, answered "no longer pending": most
+    // likely the first attempt was applied. Not an error: show what the run's
+    // history says happened instead (the "No longer pending" box).
+    if (unconfirmedVerb !== null && meansNoLongerPending(code)) {
+      setGoneByServer(true);
+      onQueueChanged?.();
+      return;
+    }
     setActionError({ text: actionErrorText(verb, code, status), code });
     if (meansNoLongerPending(code)) { setGoneByServer(true); onQueueChanged?.(); }
     else if (code !== null && STOPPING_CODES.has(code)) setStopped(true);

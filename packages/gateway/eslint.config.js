@@ -49,4 +49,17 @@ module.exports = [
       }],
     },
   },
+  // One checkout path (src/db/pool.ts withClient): it keeps an 'error' listener on the client and
+  // destroys broken ones. A bare pool.connect() / client.connect() crashes the process when
+  // Postgres drops the connection.
+  {
+    files: ['src/**/*.ts'],
+    ignores: ['src/db/pool.ts'],
+    rules: {
+      'no-restricted-properties': ['error', {
+        property: 'connect',
+        message: 'Check out database clients only with withClient() from src/db/pool.ts.',
+      }],
+    },
+  },
 ];

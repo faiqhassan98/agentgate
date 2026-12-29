@@ -13,6 +13,7 @@ import type { IdentityProvider } from './auth/identity';
 import { logger } from './logger';
 import { installProcessHandlers } from './logging/process';
 import { safePath } from './logging/serializeError';
+import { repairMissingReceipts } from './receipt/repair';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -34,7 +35,9 @@ export async function main(): Promise<void> {
 
   const pool = new Pool({ connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000 });
 
-  pool.on('error', err => logger.error({ err }, 'pg pool error'));
+  // An idle pooled connection died (Postgres restart, failover, admin terminate). pg-pool has
+  // already dropped it and opens a new one when needed; checked-out clients are covered by withClient.
+  pool.on('error', err => logger.warn({ err }, 'idle database connection lost'));
 
   // statement_timeout and lock_timeout are set at role level via migration 007_role_timeouts.sql;
   // no per-session SET hook needed.
@@ -69,6 +72,20 @@ export async function main(): Promise<void> {
     logger.fatal({ err }, 'could not record catalog version');
     process.exit(1);
     return;
+  }
+
+  // Approve/reject decisions whose receipt was never written (the database or the gateway went
+  // away right after the decision committed). Safe on any number of instances at once.
+  try {
+    let repaired = 0;
+    for (let i = 0; i < 20; i++) {
+      const n = await repairMissingReceipts(pool, config.receiptSigningKeys, config.sweeperBatchSize);
+      repaired += n;
+      if (n < config.sweeperBatchSize) break;
+    }
+    if (repaired > 0) logger.info({ step: 'receipt_repair', repaired }, 'missing approval receipts created');
+  } catch (err) {
+    logger.warn({ step: 'receipt_repair', err }, 'could not create missing approval receipts at startup; the sweeper retries');
   }
 
   const sweeper = createSweeper(pool, config);

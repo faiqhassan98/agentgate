@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
 import { plain } from '../logging/serializeError';
 import { logger } from '../logger';
-import { connectFromPool } from '../db/pool';
+import { isUnavailableError, withClient } from '../db/pool';
 import { canonicalize, bindingHash } from '../audit/canonical';
 import { encryptPayload, makeAad } from '../crypto/payload';
 import { appendAuditEvent } from '../audit/writer';
@@ -86,105 +86,104 @@ async function propose(
     return { kind: 'rate_limited' };
   }
 
-  const client = await connectFromPool(pool);
-  try {
-    await client.query('BEGIN');
+  return withClient(pool, async client => {
+    try {
+      await client.query('BEGIN');
 
-    const quorumThreshold = toolDef.riskTier === 3 ? config.tier3ApprovalQuorum : 1;
-    const { rows: inserted } = await client.query<{
-      id: string; correlation_id: string; current_state: string;
-      ttl_expires_at: Date; payload_hash: string;
-    }>(
-      `INSERT INTO action_runs
-         (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9,
-               ${coalesceNow('$10')} + ${intervalSecs('$11')}, $12, $13)
-       ON CONFLICT (actor_id, idempotency_key) DO NOTHING
-       RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
-      [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
-       hash, encrypted, payloadKeyId, toolDef.riskTier, clockOverride, config.defaultTtlSeconds, catalogVersion, quorumThreshold],
-    );
+      const quorumThreshold = toolDef.riskTier === 3 ? config.tier3ApprovalQuorum : 1;
+      const { rows: inserted } = await client.query<{
+        id: string; correlation_id: string; current_state: string;
+        ttl_expires_at: Date; payload_hash: string;
+      }>(
+        `INSERT INTO action_runs
+           (idempotency_key, correlation_id, tool_name, action_class, actor_id,
+            payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9,
+                 ${coalesceNow('$10')} + ${intervalSecs('$11')}, $12, $13)
+         ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+         RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
+        [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
+         hash, encrypted, payloadKeyId, toolDef.riskTier, clockOverride, config.defaultTtlSeconds, catalogVersion, quorumThreshold],
+      );
 
-    if (inserted.length === 0) {
-      // Reuse the same client — no second pool acquire while one client is held.
-      return await handleIdempotentConflict(client, config, actorId, idempotencyKey, payload, toolName, clockOverride, clock);
-    }
-
-    const run = inserted[0]!;
-    const txAudit = new TxAudit(clock);
-
-    // Collect 'proposed' event — will be flushed just before COMMIT.
-    txAudit.collect({
-      actionRunId: run.id,
-      eventType: 'proposed',
-      actorId,
-      toolName,
-      payloadHash: hash,
-      payloadRedacted: redactPayload(payload, toolDef, config.redactionHmacKey),
-      metadata: {
-        idempotency_key: idempotencyKey,
-        action_class: toolDef.actionClass,
-        risk_tier: toolDef.riskTier,
-        ...(catalogVersion !== null ? { catalog_version: catalogVersion } : {}),
-      },
-    });
-
-    // Policy evaluation (advisory lock taken here) + state transition.
-    // Audit events from applyEventTx are also collected via txAudit.
-    const policyOutput = await policy({
-      toolName,
-      actionClass: toolDef.actionClass,
-      riskTier: toolDef.riskTier,
-      actorId,
-      idempotencyKey,
-      payload,
-      advisorySignal,
-      clockOverride,
-    }, client);
-
-    const result = await applyEventTx(
-      client, run.id, policyOutput.event, config,
-      { policy: policyOutput.verdicts },
-      txAudit,
-    );
-
-    if (!result.ok) {
-      await client.query('ROLLBACK');
-      // txAudit collected events are discarded on ROLLBACK — no chain gap.
-      return { kind: 'conflict', reason: result.reason };
-    }
-
-    // Flush all collected audit events just before COMMIT.
-    // The chain-head FOR UPDATE lock is held only during this flush.
-    await txAudit.flush(client, config.auditHmacKeys);
-    await client.query('COMMIT');
-
-    if (result.state === 'pending_approval') {
-      if (config.slack) {
-        const slackNotifyCfg = { botToken: config.slack.botToken, channelId: config.slack.notificationChannelId };
-        postPendingRun(slackNotifyCfg, {
-          correlationId: run.correlation_id,
-          toolName,
-          actorId,
-          actionClass: toolDef.actionClass,
-          ttlExpiresAt: run.ttl_expires_at,
-        }, config.publicUiUrl).catch((err: unknown) => {
-          logger.error({ err: err, correlationId: run.correlation_id }, 'slack: postPendingRun unexpected error');
-        });
+      if (inserted.length === 0) {
+        // Reuse the same client — no second pool acquire while one client is held.
+        return await handleIdempotentConflict(client, config, actorId, idempotencyKey, payload, toolName, clockOverride, clock);
       }
-      return { kind: 'pending_approval', correlationId: run.correlation_id, ttlExpiresAt: run.ttl_expires_at };
+
+      const run = inserted[0]!;
+      const txAudit = new TxAudit(clock);
+
+      // Collect 'proposed' event — will be flushed just before COMMIT.
+      txAudit.collect({
+        actionRunId: run.id,
+        eventType: 'proposed',
+        actorId,
+        toolName,
+        payloadHash: hash,
+        payloadRedacted: redactPayload(payload, toolDef, config.redactionHmacKey),
+        metadata: {
+          idempotency_key: idempotencyKey,
+          action_class: toolDef.actionClass,
+          risk_tier: toolDef.riskTier,
+          ...(catalogVersion !== null ? { catalog_version: catalogVersion } : {}),
+        },
+      });
+
+      // Policy evaluation (advisory lock taken here) + state transition.
+      // Audit events from applyEventTx are also collected via txAudit.
+      const policyOutput = await policy({
+        toolName,
+        actionClass: toolDef.actionClass,
+        riskTier: toolDef.riskTier,
+        actorId,
+        idempotencyKey,
+        payload,
+        advisorySignal,
+        clockOverride,
+      }, client);
+
+      const result = await applyEventTx(
+        client, run.id, policyOutput.event, config,
+        { policy: policyOutput.verdicts },
+        txAudit,
+      );
+
+      if (!result.ok) {
+        await client.query('ROLLBACK');
+        // txAudit collected events are discarded on ROLLBACK — no chain gap.
+        return { kind: 'conflict', reason: result.reason };
+      }
+
+      // Flush all collected audit events just before COMMIT.
+      // The chain-head FOR UPDATE lock is held only during this flush.
+      await txAudit.flush(client, config.auditHmacKeys);
+      await client.query('COMMIT');
+
+      if (result.state === 'pending_approval') {
+        if (config.slack) {
+          const slackNotifyCfg = { botToken: config.slack.botToken, channelId: config.slack.notificationChannelId };
+          postPendingRun(slackNotifyCfg, {
+            correlationId: run.correlation_id,
+            toolName,
+            actorId,
+            actionClass: toolDef.actionClass,
+            ttlExpiresAt: run.ttl_expires_at,
+          }, config.publicUiUrl).catch((err: unknown) => {
+            logger.error({ err: err, correlationId: run.correlation_id }, 'slack: postPendingRun unexpected error');
+          });
+        }
+        return { kind: 'pending_approval', correlationId: run.correlation_id, ttlExpiresAt: run.ttl_expires_at };
+      }
+      if (result.state === 'blocked') {
+        return { kind: 'blocked', correlationId: run.correlation_id, reason: result.reason! };
+      }
+      return { kind: 'auto', state: result.state as State, correlationId: run.correlation_id };
+    } catch (e) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore if already committed/rolled back */ }
+      throw e;
     }
-    if (result.state === 'blocked') {
-      return { kind: 'blocked', correlationId: run.correlation_id, reason: result.reason! };
-    }
-    return { kind: 'auto', state: result.state as State, correlationId: run.correlation_id };
-  } catch (e) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore if already committed/rolled back */ }
-    throw e;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 // Namespace constant for advisory locks used by the idempotency mismatch cap.
@@ -274,6 +273,8 @@ async function handleIdempotentConflict(
             metadata: { reason: ReasonCode.IDEMPOTENCY_MISMATCH_CAP },
           }, config.auditHmacKeys, clock);
         } catch (auditErr) {
+          // Database gone: answer 503 so the agent retries and the event is written then.
+          if (isUnavailableError(auditErr)) throw auditErr;
           logger.error({ err: auditErr }, 'idempotency_mismatch_capped audit write failed');
         }
       }
@@ -299,6 +300,8 @@ async function handleIdempotentConflict(
       }, config.auditHmacKeys, clock);
       await client.query('COMMIT');
     } catch (auditErr) {
+      // Database gone: answer 503 so the agent retries and the event is written then.
+      if (isUnavailableError(auditErr)) throw auditErr;
       logger.error({ err: auditErr }, 'idempotency_mismatch audit write failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     }

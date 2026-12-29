@@ -1,6 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
 import { createPublicKey, createPrivateKey, sign } from 'node:crypto';
-import { logger } from '../logger';
 import type { GatewayConfig, KeyRing } from '../config';
 import type { StoredReceipt, ApprovalReceipt } from '../receipt/types';
 import type { ReceiptKeyPair } from '../receipt/signer';
@@ -8,6 +7,7 @@ import { batchFlush } from '../audit/writer';
 import { TERMINAL_STATES } from '../state-machine/machine';
 import { canonicalize } from '../audit/canonical';
 import { SafeMessageError } from '../logging/safeError';
+import { ServiceUnavailableError, withClient } from '../db/pool';
 
 // ---------------------------------------------------------------------------
 // Bundle types (exported for CLI and route use)
@@ -351,6 +351,11 @@ function buildEvidenceRun(
   return base;
 }
 
+/**
+ * Writes the evidence_exported audit events for one export. Fails closed: if
+ * they can't be written, the export is refused with ServiceUnavailableError
+ * (503 + Retry-After) and no bundle leaves the gateway unrecorded.
+ */
 async function appendEvidenceExportedEvents(
   pool: Pool,
   config: GatewayConfig,
@@ -359,27 +364,30 @@ async function appendEvidenceExportedEvents(
   exporterId: string,
 ): Promise<void> {
   if (runs.length === 0) return;
-  const client: PoolClient = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await batchFlush(
-      client,
-      runs.map(run => ({
-        actionRunId: run.id,
-        eventType: 'evidence_exported',
-        actorId: exporterId,
-        toolName: run.tool_name,
-        payloadHash: run.payload_hash,
-        metadata: { bundle_kind: bundleKind, run_count: runs.length },
-      })),
-      config.auditHmacKeys,
-    );
-    await client.query('COMMIT');
+    await withClient(pool, async (client: PoolClient) => {
+      try {
+        await client.query('BEGIN');
+        await batchFlush(
+          client,
+          runs.map(run => ({
+            actionRunId: run.id,
+            eventType: 'evidence_exported',
+            actorId: exporterId,
+            toolName: run.tool_name,
+            payloadHash: run.payload_hash,
+            metadata: { bundle_kind: bundleKind, run_count: runs.length },
+          })),
+          config.auditHmacKeys,
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        throw err;
+      }
+    });
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    logger.error({ err: err }, 'appendEvidenceExportedEvents: failed');
-  } finally {
-    client.release();
+    throw new ServiceUnavailableError('evidence export refused: the evidence_exported audit write failed', err);
   }
 }
 
@@ -429,9 +437,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         );
       }
 
-      appendEvidenceExportedEvents(pool, config, [run], 'single_run', exporterId).catch((err: unknown) => {
-        logger.error({ correlationId, err: err }, 'evidence export audit: unexpected error');
-      });
+      await appendEvidenceExportedEvents(pool, config, [run], 'single_run', exporterId);
 
       return bundle;
     },
@@ -482,9 +488,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         );
       }
 
-      appendEvidenceExportedEvents(pool, config, rows, 'agent_range', exporterId).catch((err: unknown) => {
-        logger.error({ actorId, err: err }, 'evidence export audit: unexpected error');
-      });
+      await appendEvidenceExportedEvents(pool, config, rows, 'agent_range', exporterId);
 
       return bundle;
     },

@@ -1,8 +1,9 @@
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '@gateway/config';
 import type { ToolCatalog } from '@gateway/tools/registry';
-import type { GitHubConnector } from '@gateway/connectors/types';
-import { connectFromPool } from '@gateway/db/pool';
+import type { ConnectorResult, GitHubConnector } from '@gateway/connectors/types';
+import { isUnavailableError, withClient } from '@gateway/db/pool';
+import { SafeMessageError } from '@gateway/logging/safeError';
 import { makeAad, makeResultAad, decryptPayload, encryptPayload, rehashStoredPayload } from '@gateway/crypto/payload';
 import { canonicalize } from '@gateway/audit/canonical';
 import { RESULT_MAX_BYTES } from '@gateway/policy/limits';
@@ -99,35 +100,198 @@ async function isBreakerTripped(pool: Pool, toolName: string): Promise<boolean> 
   return rows[0]?.tripped === true;
 }
 
-async function failRun(
+/**
+ * An outcome the executor knows but has not recorded yet, because the database
+ * went away. Every record is tied to one claim: it applies only while the run
+ * still carries exactly the execution_claimed_at this executor wrote, so it can
+ * never touch a run another executor claimed.
+ *
+ *  - result:       the connector call returned. Recorded as executed / failed /
+ *                  outcome_unknown, from 'executing' or (a late result) from
+ *                  'outcome_unknown'.
+ *  - not_executed: the connector was never called (the claim's COMMIT outcome
+ *                  was unknown, or the breaker could not be checked or had
+ *                  tripped). Recorded as failed, only from 'executing'.
+ *
+ * The connector is never called again for a queued outcome: the queue holds
+ * results, not calls.
+ */
+export type PendingOutcome =
+  | { kind: 'result'; run: ClaimedRun; claimedAt: string; result: ConnectorResult }
+  | { kind: 'not_executed'; runId: string; claimedAt: string; reason: ReasonCode; error: string };
+
+const runIdOf = (o: PendingOutcome): string => (o.kind === 'result' ? o.run.id : o.runId);
+
+/** Outcomes waiting for the database, recorded in order. */
+export class OutcomeQueue {
+  private items: PendingOutcome[] = [];
+  private flushing: Promise<boolean> | null = null;
+
+  get size(): number { return this.items.length; }
+  runIds(): string[] { return this.items.map(runIdOf); }
+  push(o: PendingOutcome): void {
+    this.items.push(o);
+    logger.warn({ step: 'executor_outcome_queued', runId: runIdOf(o), kind: o.kind },
+      'executor: could not record the outcome; it will be recorded when the database is back');
+  }
+
+  /**
+   * Records queued outcomes until one fails because the database is still
+   * unavailable (it stays queued). An outcome that fails for any other reason
+   * is dropped and logged; the stale sweeper then ends its run as
+   * outcome_unknown. Returns true if the queue is empty afterwards.
+   * Concurrent calls share one pass.
+   */
+  flush(pool: Pool, config: ExecutorConfig, catalog: ToolCatalog): Promise<boolean> {
+    this.flushing ??= this.flushOnce(pool, config, catalog).finally(() => { this.flushing = null; });
+    return this.flushing;
+  }
+
+  private async flushOnce(pool: Pool, config: ExecutorConfig, catalog: ToolCatalog): Promise<boolean> {
+    while (this.items.length > 0) {
+      const o = this.items[0]!;
+      try {
+        const applied = await recordOutcome(pool, config, catalog, o);
+        logger.info({ step: 'executor_outcome_recorded', runId: runIdOf(o), kind: o.kind, applied },
+          applied ? 'executor: queued outcome recorded' : 'executor: queued outcome no longer applies to the run; nothing written');
+      } catch (err) {
+        if (isUnavailableError(err)) return false;
+        logger.error({ step: 'executor_outcome_dropped', runId: runIdOf(o), err },
+          'executor: could not record a queued outcome; the stale sweeper will mark the run outcome_unknown');
+      }
+      this.items.shift();
+    }
+    return true;
+  }
+}
+
+/**
+ * Records one outcome in its own transaction. Returns false (writes nothing)
+ * when the run no longer carries this claim or is past the state the outcome
+ * applies to: e.g. a retry after a COMMIT that did land, or a run another
+ * executor claimed after this claim's COMMIT never landed.
+ */
+async function recordOutcome(
   pool: Pool,
-  runId: string,
   config: ExecutorConfig,
-  error: string,
-  reasonOverride: ReasonCode,
+  catalog: ToolCatalog,
+  o: PendingOutcome,
+): Promise<boolean> {
+  const runId = runIdOf(o);
+  return withClient(pool, async c => {
+    try {
+      await c.query('BEGIN');
+      const { rows } = await c.query<{ current_state: string }>(
+        `SELECT current_state FROM action_runs
+          WHERE id = $1 AND execution_claimed_at = $2::timestamptz
+          FOR UPDATE`,
+        [runId, o.claimedAt],
+      );
+      const state = rows[0]?.current_state;
+      const applies = o.kind === 'not_executed'
+        ? state === 'executing'
+        : state === 'executing' || state === 'outcome_unknown';
+      if (!applies) {
+        await c.query('ROLLBACK');
+        return false;
+      }
+
+      if (o.kind === 'not_executed') {
+        await applyEventTx(
+          c, runId,
+          { type: 'execution_failed', error: o.error },
+          config,
+          { source: 'executor', reason: o.reason },
+          undefined, undefined,
+          o.reason,
+        );
+      } else {
+        await recordResultTx(c, config, catalog, o.run, o.result);
+      }
+      await c.query('COMMIT');
+      return true;
+    } catch (err) {
+      try { await c.query('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  });
+}
+
+/** The connector's result, inside the caller's transaction. Each write happens only if the transition applied. */
+async function recordResultTx(
+  c: PoolClient,
+  config: ExecutorConfig,
+  catalog: ToolCatalog,
+  run: ClaimedRun,
+  result: ConnectorResult,
 ): Promise<void> {
-  const c = await connectFromPool(pool);
-  try {
-    await c.query('BEGIN');
-    await applyEventTx(
-      c, runId,
-      { type: 'execution_failed', error },
+  if (result.ok) {
+    const applied = await applyEventTx(
+      c, run.id,
+      { type: 'execution_succeeded' },
       config,
-      { source: 'executor', reason: reasonOverride },
-      undefined, undefined,
-      reasonOverride,
+      { source: 'executor' },
     );
-    await c.query('COMMIT');
-  } catch {
-    try { await c.query('ROLLBACK'); } catch { /* ignore */ }
-  } finally {
-    c.release();
+    if (!applied.ok) return;
+    const redacted = redactPayload(result.data, catalog.lookup(run.toolName), config.redactionHmacKey);
+    await c.query(
+      `UPDATE action_runs SET execution_result = $1 WHERE id = $2`,
+      [JSON.stringify(redacted), run.id],
+    );
+    await storeOutput(c, config, run, result.data);
+    return;
+  }
+
+  const auditMeta = {
+    source: 'executor',
+    transient: result.transient,
+    ...(result.statusCode !== undefined ? { status_code: result.statusCode } : {}),
+  };
+  // A side-effecting call that timed out or got a 5xx may still have taken effect.
+  const indeterminate = result.transient && run.actionClass !== 'read';
+  const applied = indeterminate
+    ? await applyEventTx(c, run.id, { type: 'execution_outcome_unknown' }, config, auditMeta)
+    : await applyEventTx(
+      c, run.id,
+      { type: 'execution_failed', error: result.message },
+      config, auditMeta,
+      undefined, undefined,
+      ReasonCode.EXECUTION_FAILED,
+    );
+  if (!applied.ok) return;
+  await c.query(
+    `UPDATE action_runs SET failure_status = $1, failure_message = $2 WHERE id = $3`,
+    [result.statusCode ?? null, sanitizeFailureMessage(result.message) || 'Connector call failed', run.id],
+  );
+  // Only record a breaker failure for server-side outages (5xx, network errors).
+  // Client errors (4xx) mean the target resource is missing/forbidden, not that
+  // the connector is down — they must not trip the breaker globally.
+  if (result.transient) {
+    await recordConnectorFailure(c, run.toolName, config.circuitBreakerResetSecs);
+  }
+}
+
+/** Records an outcome now; if the database is unavailable, queues it and rethrows. */
+async function recordOrQueue(
+  pool: Pool,
+  config: ExecutorConfig,
+  catalog: ToolCatalog,
+  queue: OutcomeQueue,
+  o: PendingOutcome,
+): Promise<void> {
+  try {
+    await recordOutcome(pool, config, catalog, o);
+  } catch (err) {
+    if (isUnavailableError(err)) queue.push(o);
+    throw err;
   }
 }
 
 /**
  * Claims and runs one action run.
  * Returns true if a run was found and processed, false if the queue was empty.
+ * Outcomes that could not be recorded because the database went away are put
+ * on `queue` (and the error is rethrown); the executor loop records them later.
  * Exported for direct use in tests.
  */
 export async function claimAndRun(
@@ -136,197 +300,178 @@ export async function claimAndRun(
   catalog: ToolCatalog,
   connector: GitHubConnector,
   failedIds: string[] = [],
+  queue: OutcomeQueue = new OutcomeQueue(),
 ): Promise<boolean> {
   // --- Phase 1: claim ---
-  const client = await connectFromPool(pool);
-  let run: ClaimedRun | null = null;
-  let decryptedPayload: unknown = null;
-
-  try {
-    await client.query('BEGIN');
-
-    // Try approved first, then unclaimed executing.
-    run = await findOne(client, 'approved', '', failedIds)
-       ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds);
-
-    if (!run) {
-      await client.query('ROLLBACK');
-      return false;
-    }
-
-    const aad = makeAad(run.actorId, run.idempotencyKey, run.toolName, run.catalogVersion);
-
-    // Decrypt payload (throws if GCM auth tag fails — ciphertext tampered).
-    let plaintext: string;
+  const claimed = await withClient(pool, async (client): Promise<{ run: ClaimedRun; payload: unknown; claimedAt: string } | 'done' | 'empty'> => {
     try {
-      plaintext = decryptPayload(config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad);
-    } catch {
-      await applyEventTx(
-        client, run.id,
-        { type: 'execution_failed', error: 'ciphertext integrity check failed' },
-        config,
-        { source: 'executor', reason: ReasonCode.PAYLOAD_HASH_MISMATCH },
-        undefined, undefined,
-        ReasonCode.PAYLOAD_HASH_MISMATCH,
-      );
-      await client.query('COMMIT');
-      return true;
-    }
-    decryptedPayload = JSON.parse(plaintext);
+      await client.query('BEGIN');
 
-    // Recompute binding hash to verify payload was not tampered after encryption.
-    const rehashed = rehashStoredPayload(
-      config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad,
-      run.toolName, run.catalogVersion,
-    );
+      // Try approved first, then unclaimed executing.
+      const run = await findOne(client, 'approved', '', failedIds)
+         ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds);
 
-    // For approved runs: start_execution event (state machine verifies payloadHash).
-    if (run.currentState === 'approved') {
-      // Defense in depth: re-validate quorum is still met before execution begins.
-      if (run.quorumThreshold > 1) {
-        const { rows: voteRows } = await client.query<{ cnt: string }>(
-          `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
-          [run.id],
-        );
-        const voteCount = Number(voteRows[0]!.cnt);
-        if (voteCount < run.quorumThreshold) {
-          await applyEventTx(
-            client, run.id,
-            { type: 'execution_failed', error: 'quorum not met at execution time' },
-            config,
-            { source: 'executor', reason: ReasonCode.QUORUM_NOT_MET },
-            undefined, undefined,
-            ReasonCode.QUORUM_NOT_MET,
-          );
-          await client.query('COMMIT');
-          return true;
-        }
+      if (!run) {
+        await client.query('ROLLBACK');
+        return 'empty';
       }
 
-      const startRes = await applyEventTx(
-        client, run.id,
-        { type: 'start_execution', payloadHash: rehashed },
-        config,
-        { source: 'executor' },
-      );
-      if (!startRes.ok) {
-        // Hash mismatch or concurrency conflict — state machine already handled it.
-        await client.query('COMMIT');
-        return true;
-      }
-    } else {
-      // executing (auto-allow path): verify rehash matches stored payloadHash.
-      if (rehashed !== run.payloadHash) {
+      const aad = makeAad(run.actorId, run.idempotencyKey, run.toolName, run.catalogVersion);
+
+      // Decrypt payload (throws if GCM auth tag fails — ciphertext tampered).
+      let plaintext: string;
+      try {
+        plaintext = decryptPayload(config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad);
+      } catch {
         await applyEventTx(
           client, run.id,
-          { type: 'execution_failed', error: 'payload hash mismatch after rehash' },
+          { type: 'execution_failed', error: 'ciphertext integrity check failed' },
           config,
           { source: 'executor', reason: ReasonCode.PAYLOAD_HASH_MISMATCH },
           undefined, undefined,
           ReasonCode.PAYLOAD_HASH_MISMATCH,
         );
         await client.query('COMMIT');
-        return true;
+        return 'done';
       }
-    }
+      const payload: unknown = JSON.parse(plaintext);
 
-    // Re-check resourceAllowlist against current catalog (may have changed since approval).
-    const verdict = resourceAllowlistRule(run.toolName, decryptedPayload, catalog);
-    if (verdict.outcome === 'block') {
-      const blockReason = (verdict.reason as ReasonCode | undefined) ?? ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED;
-      await applyEventTx(
-        client, run.id,
-        { type: 'execution_failed', error: 'resource not allowed at execution time' },
-        config,
-        { source: 'executor', reason: blockReason },
-        undefined, undefined,
-        blockReason,
+      // Recompute binding hash to verify payload was not tampered after encryption.
+      const rehashed = rehashStoredPayload(
+        config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad,
+        run.toolName, run.catalogVersion,
       );
-      await client.query('COMMIT');
-      return true;
+
+      // For approved runs: start_execution event (state machine verifies payloadHash).
+      if (run.currentState === 'approved') {
+        // Defense in depth: re-validate quorum is still met before execution begins.
+        if (run.quorumThreshold > 1) {
+          const { rows: voteRows } = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
+            [run.id],
+          );
+          const voteCount = Number(voteRows[0]!.cnt);
+          if (voteCount < run.quorumThreshold) {
+            await applyEventTx(
+              client, run.id,
+              { type: 'execution_failed', error: 'quorum not met at execution time' },
+              config,
+              { source: 'executor', reason: ReasonCode.QUORUM_NOT_MET },
+              undefined, undefined,
+              ReasonCode.QUORUM_NOT_MET,
+            );
+            await client.query('COMMIT');
+            return 'done';
+          }
+        }
+
+        const startRes = await applyEventTx(
+          client, run.id,
+          { type: 'start_execution', payloadHash: rehashed },
+          config,
+          { source: 'executor' },
+        );
+        if (!startRes.ok) {
+          // Hash mismatch or concurrency conflict — state machine already handled it.
+          await client.query('COMMIT');
+          return 'done';
+        }
+      } else {
+        // executing (auto-allow path): verify rehash matches stored payloadHash.
+        if (rehashed !== run.payloadHash) {
+          await applyEventTx(
+            client, run.id,
+            { type: 'execution_failed', error: 'payload hash mismatch after rehash' },
+            config,
+            { source: 'executor', reason: ReasonCode.PAYLOAD_HASH_MISMATCH },
+            undefined, undefined,
+            ReasonCode.PAYLOAD_HASH_MISMATCH,
+          );
+          await client.query('COMMIT');
+          return 'done';
+        }
+      }
+
+      // Re-check resourceAllowlist against current catalog (may have changed since approval).
+      const verdict = resourceAllowlistRule(run.toolName, payload, catalog);
+      if (verdict.outcome === 'block') {
+        const blockReason = (verdict.reason as ReasonCode | undefined) ?? ReasonCode.BLOCKED_RESOURCE_NOT_ALLOWED;
+        await applyEventTx(
+          client, run.id,
+          { type: 'execution_failed', error: 'resource not allowed at execution time' },
+          config,
+          { source: 'executor', reason: blockReason },
+          undefined, undefined,
+          blockReason,
+        );
+        await client.query('COMMIT');
+        return 'done';
+      }
+
+      // Set execution_claimed_at atomically with the state transition. updated_at restarts the
+      // stale timer, so time spent waiting in the queue can't make an in-flight call look stuck.
+      // The claim time is read back at full precision (ISO 8601, microseconds, UTC): it identifies
+      // this claim if the COMMIT outcome turns out to be unknown.
+      const { rows: claimRows } = await client.query<{ claimed_at: string }>(
+        `UPDATE action_runs SET execution_claimed_at = clock_timestamp(), updated_at = clock_timestamp()
+         WHERE id = $1
+         RETURNING to_char(execution_claimed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS claimed_at`,
+        [run.id],
+      );
+      const claimedAt = claimRows[0]?.claimed_at;
+      if (!claimedAt) throw new SafeMessageError('executor: claim update matched no row');
+
+      try {
+        await client.query('COMMIT');
+      } catch (err) {
+        // We can't tell whether the claim committed. The connector is not called. If it did
+        // commit, the run is executing under this claim and nobody else will call it: record
+        // that it was not executed, for exactly this claim. If it didn't, the record finds no
+        // run with this claim time and writes nothing; the run is claimed again as usual.
+        queue.push({
+          kind: 'not_executed', runId: run.id, claimedAt,
+          reason: ReasonCode.NOT_EXECUTED, error: 'claim commit outcome unknown; connector not called',
+        });
+        throw err;
+      }
+      return { run, payload, claimedAt };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
     }
-
-    // Set execution_claimed_at atomically with the state transition. updated_at restarts the
-    // stale timer, so time spent waiting in the queue can't make an in-flight call look stuck.
-    await client.query(
-      `UPDATE action_runs SET execution_claimed_at = clock_timestamp(), updated_at = clock_timestamp()
-       WHERE id = $1`,
-      [run.id],
-    );
-
-    await client.query('COMMIT');
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
+  if (claimed === 'empty') return false;
+  if (claimed === 'done') return true;
+  const { run, payload, claimedAt } = claimed;
 
   // --- Between phases: re-check breaker (may have tripped after claim committed) ---
-  if (await isBreakerTripped(pool, run.toolName)) {
+  let tripped: boolean;
+  try {
+    tripped = await isBreakerTripped(pool, run.toolName);
+  } catch (err) {
+    // Fail closed: no call without a breaker check.
+    if (isUnavailableError(err)) {
+      queue.push({
+        kind: 'not_executed', runId: run.id, claimedAt,
+        reason: ReasonCode.NOT_EXECUTED, error: 'circuit breaker could not be checked; connector not called',
+      });
+    }
+    throw err;
+  }
+  if (tripped) {
     // Don't count this as a new connector error. Fail the run with BLOCKED_CIRCUIT_OPEN.
-    await failRun(pool, run.id, config, 'circuit breaker tripped after claim', ReasonCode.BLOCKED_CIRCUIT_OPEN);
+    await recordOrQueue(pool, config, catalog, queue, {
+      kind: 'not_executed', runId: run.id, claimedAt,
+      reason: ReasonCode.BLOCKED_CIRCUIT_OPEN, error: 'circuit breaker tripped after claim',
+    });
     return true;
   }
 
-  // --- Phase 2: call connector ---
-  const result = await connector.call(run.toolName, decryptedPayload);
+  // --- Phase 2: call connector (no database connection is held) ---
+  const result = await connector.call(run.toolName, payload);
 
   // --- Phase 3: record outcome ---
-  const c2 = await connectFromPool(pool);
-  try {
-    await c2.query('BEGIN');
-    if (result.ok) {
-      const applied = await applyEventTx(
-        c2, run.id,
-        { type: 'execution_succeeded' },
-        config,
-        { source: 'executor' },
-      );
-      const redacted = redactPayload(result.data, catalog.lookup(run.toolName), config.redactionHmacKey);
-      await c2.query(
-        `UPDATE action_runs SET execution_result = $1 WHERE id = $2`,
-        [JSON.stringify(redacted), run.id],
-      );
-      if (applied.ok) await storeOutput(c2, config, run, result.data);
-    } else {
-      const auditMeta = {
-        source: 'executor',
-        transient: result.transient,
-        ...(result.statusCode !== undefined ? { status_code: result.statusCode } : {}),
-      };
-      // A side-effecting call that timed out or got a 5xx may still have taken effect.
-      const indeterminate = result.transient && run.actionClass !== 'read';
-      const applied = indeterminate
-        ? await applyEventTx(c2, run.id, { type: 'execution_outcome_unknown' }, config, auditMeta)
-        : await applyEventTx(
-          c2, run.id,
-          { type: 'execution_failed', error: result.message },
-          config, auditMeta,
-          undefined, undefined,
-          ReasonCode.EXECUTION_FAILED,
-        );
-      if (applied.ok) {
-        await c2.query(
-          `UPDATE action_runs SET failure_status = $1, failure_message = $2 WHERE id = $3`,
-          [result.statusCode ?? null, sanitizeFailureMessage(result.message) || 'Connector call failed', run.id],
-        );
-      }
-      // Only record a breaker failure for server-side outages (5xx, network errors).
-      // Client errors (4xx) mean the target resource is missing/forbidden, not that
-      // the connector is down — they must not trip the breaker globally.
-      if (result.transient) {
-        await recordConnectorFailure(c2, run.toolName, config.circuitBreakerResetSecs);
-      }
-    }
-    await c2.query('COMMIT');
-  } catch (err) {
-    try { await c2.query('ROLLBACK'); } catch { /* ignore */ }
-    c2.release();
-    throw err;
-  }
-  c2.release();
-
+  await recordOrQueue(pool, config, catalog, queue, { kind: 'result', run, claimedAt, result });
   return true;
 }
 

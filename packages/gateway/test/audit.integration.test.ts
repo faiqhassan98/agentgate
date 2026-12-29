@@ -8,7 +8,7 @@ import { loadConfig, GatewayConfig } from '../src/config';
 import { loadCatalog } from '../src/tools/catalog';
 import { ToolCatalog } from '../src/tools/registry';
 import { appendAuditEvent } from '../src/audit/writer';
-import { connectFromPool } from '../src/db/pool';
+import { withClient } from '../src/db/pool';
 import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -37,24 +37,23 @@ async function seedAuditEvent(opts: {
   toolName?: string;
   actionRunId?: string;
 }): Promise<number> {
-  const client = await connectFromPool(pool);
-  try {
-    await client.query('BEGIN');
-    const ev = await appendAuditEvent(client, {
-      actionRunId: opts.actionRunId ?? randomUUID(),
-      eventType:   opts.eventType,
-      actorId:     opts.actorId  ?? AGENT_ID,
-      toolName:    opts.toolName ?? 'test_write',
-      payloadHash: '0'.repeat(64),
-    }, config.auditHmacKeys);
-    await client.query('COMMIT');
-    return ev.seqNo;
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw err;
-  } finally {
-    client.release();
-  }
+  return withClient(pool, async client => {
+    try {
+      await client.query('BEGIN');
+      const ev = await appendAuditEvent(client, {
+        actionRunId: opts.actionRunId ?? randomUUID(),
+        eventType:   opts.eventType,
+        actorId:     opts.actorId  ?? AGENT_ID,
+        toolName:    opts.toolName ?? 'test_write',
+        payloadHash: '0'.repeat(64),
+      }, config.auditHmacKeys);
+      await client.query('COMMIT');
+      return ev.seqNo;
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  });
 }
 
 beforeAll(async () => {

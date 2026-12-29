@@ -10,7 +10,7 @@ import { createApp } from '../src/app';
 import { loadConfig } from '../src/config';
 import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
-import { PoolTimeoutError, connectFromPool, isUnavailableError } from '../src/db/pool';
+import { PoolTimeoutError, withClient, isUnavailableError } from '../src/db/pool';
 import { testDatabaseUrl } from './helpers/testDb';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -46,13 +46,13 @@ beforeAll(async () => {
 afterAll(async () => { await pool.end(); });
 
 // ---------------------------------------------------------------------------
-// connectFromPool timeout: max:1 pool, hold the connection, then try another
+// withClient timeout: max:1 pool, hold the connection, then try another
 // ---------------------------------------------------------------------------
-test('connectFromPool throws PoolTimeoutError when pool is exhausted', async () => {
+test('withClient throws PoolTimeoutError when pool is exhausted', async () => {
   const tinyPool = new Pool({ connectionString: DB_URL, max: 1, connectionTimeoutMillis: 100 });
   const held = await tinyPool.connect(); // occupy the only slot
   try {
-    await expect(connectFromPool(tinyPool)).rejects.toBeInstanceOf(PoolTimeoutError);
+    await expect(withClient(tinyPool, async () => undefined)).rejects.toBeInstanceOf(PoolTimeoutError);
   } finally {
     held.release();
     await tinyPool.end();
@@ -103,7 +103,7 @@ test('POST /actions returns 503 when the pool is exhausted', async () => {
 }, 10000);
 
 // ---------------------------------------------------------------------------
-// pool.query() timeout (bypasses connectFromPool) → 503 via isUnavailableError
+// pool.query() timeout (bypasses withClient) → 503 via isUnavailableError
 // ---------------------------------------------------------------------------
 test('GET /approval/:id returns 503 when pool.query() times out', async () => {
   const { randomUUID } = await import('node:crypto');

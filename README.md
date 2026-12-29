@@ -449,7 +449,7 @@ Never delete old entries from `RECEIPT_SIGNING_KEYS`. To rotate, generate a new 
 
 ### Receipt write failures
 
-If the DB insert or signing step fails after a successful approve/reject, the approval is **not** rolled back. The failure is logged and recorded as a `receipt_write_failed` audit event in the tamper-evident chain.
+If the DB insert or signing step fails after a successful approve/reject, the approval is **not** rolled back. The failure is logged and recorded as a `receipt_write_failed` audit event in the tamper-evident chain. The gateway creates missing receipts for decisions from the last 7 days by itself, at startup and on every sweeper cycle, from the recorded decision event and votes (see "Database outages" in `docs/operations.md`).
 
 ## Auditor Button — evidence packs
 
@@ -462,7 +462,7 @@ GET /actions/:correlationId/evidence     (approver token required)
 GET /agents/:agentId/evidence?from=&to=  (approver token; ISO-8601 timestamps; max 30 days / 500 runs)
 ```
 
-Returns an `EvidenceBundle` JSON object. Save it to disk for archival or offline verification.
+Returns an `EvidenceBundle` JSON object. Save it to disk for archival or offline verification. Each export is recorded as an `evidence_exported` audit event first; if that can't be written (for example during a database outage) the endpoint answers `503` with `Retry-After` and returns no bundle.
 
 ### Offline verification
 

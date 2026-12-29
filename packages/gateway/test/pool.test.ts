@@ -1,7 +1,8 @@
 import request from 'supertest';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import { PoolTimeoutError, isUnavailableError, connectFromPool } from '../src/db/pool';
+import { EventEmitter } from 'node:events';
+import { PoolTimeoutError, ServiceUnavailableError, isUnavailableError, withClient } from '../src/db/pool';
 import type { Pool } from 'pg';
 
 // ---------------------------------------------------------------------------
@@ -78,14 +79,14 @@ describe('isUnavailableError', () => {
 });
 
 // ---------------------------------------------------------------------------
-// connectFromPool — pool timeout re-wrapping
+// withClient — the only checkout path: timeouts, error listener, broken clients
 // ---------------------------------------------------------------------------
-describe('connectFromPool', () => {
+describe('withClient', () => {
   it('re-throws pool timeout as PoolTimeoutError', async () => {
     const fakePool = {
       connect: jest.fn().mockRejectedValue(new Error('timeout exceeded when trying to connect')),
     } as unknown as Pool;
-    await expect(connectFromPool(fakePool)).rejects.toBeInstanceOf(PoolTimeoutError);
+    await expect(withClient(fakePool, async () => 1)).rejects.toBeInstanceOf(PoolTimeoutError);
   });
 
   it('re-throws pool terminated timeout as PoolTimeoutError', async () => {
@@ -94,7 +95,7 @@ describe('connectFromPool', () => {
         new Error('Connection terminated due to connection timeout'),
       ),
     } as unknown as Pool;
-    await expect(connectFromPool(fakePool)).rejects.toBeInstanceOf(PoolTimeoutError);
+    await expect(withClient(fakePool, async () => 1)).rejects.toBeInstanceOf(PoolTimeoutError);
   });
 
   it('passes through non-timeout errors unchanged', async () => {
@@ -102,16 +103,65 @@ describe('connectFromPool', () => {
     const fakePool = {
       connect: jest.fn().mockRejectedValue(original),
     } as unknown as Pool;
-    await expect(connectFromPool(fakePool)).rejects.toBe(original);
+    await expect(withClient(fakePool, async () => 1)).rejects.toBe(original);
   });
 
-  it('resolves with the PoolClient on success', async () => {
-    const fakeClient = { release: jest.fn() };
-    const fakePool = {
-      connect: jest.fn().mockResolvedValue(fakeClient),
-    } as unknown as Pool;
-    const client = await connectFromPool(fakePool);
-    expect(client).toBe(fakeClient);
+  /** A pg-like client: an EventEmitter with release() and pg's internal connection emitter. */
+  function fakeClient() {
+    const client = Object.assign(new EventEmitter(), {
+      release: jest.fn(),
+      connection: new EventEmitter(),
+    });
+    const pool = { connect: jest.fn().mockResolvedValue(client) } as unknown as Pool;
+    return { client, pool };
+  }
+
+  it('returns fn\'s result and releases a healthy client back to the pool (no error)', async () => {
+    const { client, pool } = fakeClient();
+    await expect(withClient(pool, async c => { expect(c).toBe(client); return 42; })).resolves.toBe(42);
+    expect(client.release).toHaveBeenCalledTimes(1);
+    expect(client.release).toHaveBeenCalledWith(undefined);
+    expect(client.listenerCount('error')).toBe(0);
+    expect(client.connection.listenerCount('readyForQuery')).toBe(0);
+  });
+
+  it('listens for client errors during the checkout, so a dropped connection is not an uncaught exception', async () => {
+    const { client, pool } = fakeClient();
+    await withClient(pool, async () => {
+      expect(client.listenerCount('error')).toBe(1);
+      // Without a listener, emit('error') throws synchronously.
+      expect(() => client.emit('error', new Error('Connection terminated unexpectedly'))).not.toThrow();
+    });
+    // Reported error → released with an error, so pg-pool destroys the client.
+    expect(client.release).toHaveBeenCalledWith(expect.objectContaining({ message: 'Connection terminated unexpectedly' }));
+    expect(client.listenerCount('error')).toBe(0);
+  });
+
+  it('destroys the client when fn throws, and rethrows the original error', async () => {
+    const { client, pool } = fakeClient();
+    const boom = new Error('boom');
+    await expect(withClient(pool, async () => { throw boom; })).rejects.toBe(boom);
+    expect(client.release).toHaveBeenCalledWith(boom);
+  });
+
+  it('destroys a client returned inside a transaction (Postgres last said T or E)', async () => {
+    for (const status of ['T', 'E']) {
+      const { client, pool } = fakeClient();
+      await withClient(pool, async () => { client.connection.emit('readyForQuery', { name: 'readyForQuery', status }); });
+      expect(client.release).toHaveBeenCalledWith(expect.any(Error));
+    }
+    const { client, pool } = fakeClient();
+    await withClient(pool, async () => {
+      client.connection.emit('readyForQuery', { status: 'T' });
+      client.connection.emit('readyForQuery', { status: 'I' });
+    });
+    expect(client.release).toHaveBeenCalledWith(undefined);
+  });
+});
+
+describe('ServiceUnavailableError', () => {
+  it('counts as unavailable (503)', () => {
+    expect(isUnavailableError(new ServiceUnavailableError('x'))).toBe(true);
   });
 });
 

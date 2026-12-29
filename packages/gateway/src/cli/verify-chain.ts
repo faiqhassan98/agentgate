@@ -13,6 +13,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { Pool } from 'pg';
+import { withClient } from '../db/pool';
 import { createChainVerifier, GENESIS_HASH } from '../audit/chain';
 import type { ChainedEvent } from '../audit/chain';
 import { reconcileRunsWithChain } from '../audit/reconcile';
@@ -160,132 +161,135 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
   }
 
   const pool = new Pool({ connectionString: databaseUrl, max: 1 });
-  let clientConn;
+  // A connection that dies while idle in the pool must not crash the CLI; it is finishing anyway.
+  pool.on('error', () => { /* ignore */ });
+  let connected = false;
   try {
-    clientConn = await pool.connect();
+    return await withClient(pool, async client => {
+      connected = true;
+      try {
+        await client.query(`BEGIN ISOLATION LEVEL ${isolationLevel} READ ONLY`);
+
+        const verifier = createChainVerifier(keyRing);
+        let lastSeq = 0;
+        let totalCount = 0;
+        let pageNo = 0;
+
+        while (true) {
+          const { rows } = await client.query<{
+            seq_no: string; action_run_id: string; event_type: string; actor_id: string;
+            tool_name: string; payload_hash: string; payload_redacted: unknown;
+            metadata: unknown; prev_event_hash: string; event_hash: string;
+            hmac_key_id: string; created_at: Date; hash_version: number;
+          }>(
+            `SELECT seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
+                    payload_redacted, metadata, prev_event_hash, event_hash,
+                    hmac_key_id, created_at, hash_version
+             FROM audit_events
+             WHERE seq_no > $1
+             ORDER BY seq_no
+             LIMIT $2`,
+            [lastSeq, batch],
+          );
+          if (rows.length === 0) break;
+
+          const page: ChainedEvent[] = rows.map(r => ({
+            seqNo: Number(r.seq_no),
+            actionRunId: r.action_run_id,
+            eventType: r.event_type,
+            actorId: r.actor_id,
+            toolName: r.tool_name,
+            payloadHash: r.payload_hash,
+            payloadRedacted: r.payload_redacted ?? undefined,
+            metadata: r.metadata ?? undefined,
+            prevEventHash: r.prev_event_hash,
+            eventHash: r.event_hash,
+            hmacKeyId: r.hmac_key_id,
+            createdAt: new Date(r.created_at).toISOString(),
+            hashVersion: r.hash_version,
+          }));
+
+          const feedResult = verifier.feed(page);
+          if (feedResult && !feedResult.valid) {
+            await client.query('ROLLBACK');
+            return { exitCode: 1, output: JSON.stringify({ ok: false, brokenAtSeq: feedResult.brokenAtSeq, reason: feedResult.why }) };
+          }
+
+          lastSeq = page[page.length - 1]!.seqNo;
+          totalCount += page.length;
+          pageNo += 1;
+          if (onPageFetched) await onPageFetched(pageNo);
+        }
+
+        const chainResult = verifier.finish();
+        if (!chainResult.valid) {
+          await client.query('ROLLBACK');
+          return { exitCode: 1, output: JSON.stringify({ ok: false, brokenAtSeq: chainResult.brokenAtSeq, reason: chainResult.why }) };
+        }
+
+        // Compare with audit_chain_head.
+        const { rows: headRows } = await client.query<{ seq_no: string; event_hash: string }>(
+          'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1',
+        );
+        if (!headRows[0]) {
+          await client.query('ROLLBACK');
+          return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'audit_chain_head missing' }) };
+        }
+        const dbHead = { seqNo: Number(headRows[0].seq_no), eventHash: headRows[0].event_hash };
+
+        if (dbHead.seqNo !== lastSeq) {
+          await client.query('ROLLBACK');
+          return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `audit_chain_head seq_no ${dbHead.seqNo} does not match last event seq_no ${lastSeq}` }) };
+        }
+        if (dbHead.eventHash !== chainResult.head) {
+          await client.query('ROLLBACK');
+          return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'audit_chain_head event_hash does not match computed chain head' }) };
+        }
+
+        // Check exported head file (if provided).
+        if (exportedHead) {
+          if (dbHead.seqNo < exportedHead.seq_no) {
+            await client.query('ROLLBACK');
+            return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `DB head seq_no ${dbHead.seqNo} is behind exported head seq_no ${exportedHead.seq_no} — tail truncated?` }) };
+          }
+
+          // Re-read the event at the exported seq_no to compare hashes.
+          const { rows: exportedRows } = await client.query<{ event_hash: string }>(
+            'SELECT event_hash FROM audit_events WHERE seq_no = $1',
+            [exportedHead.seq_no],
+          );
+          if (!exportedRows[0]) {
+            await client.query('ROLLBACK');
+            return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `event at exported seq_no ${exportedHead.seq_no} not found — tail truncated` }) };
+          }
+          if (exportedRows[0].event_hash !== exportedHead.event_hash) {
+            await client.query('ROLLBACK');
+            return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `event_hash at seq_no ${exportedHead.seq_no} does not match exported head — chain was replaced` }) };
+          }
+        }
+
+        // Reconcile runs with chain.
+        const mismatches = await reconcileRunsWithChain(client);
+        await client.query('ROLLBACK'); // read-only, rollback to release the transaction
+
+        if (mismatches.length > 0) {
+          return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'run/state mismatch detected', mismatches }) };
+        }
+
+        return { exitCode: 0, output: JSON.stringify({ ok: true, count: totalCount }) };
+      } catch (err) {
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        // exitCode 3: could not complete after connecting (e.g. query error, terminated mid-run)
+        return { exitCode: 3, output: `Error: ${(err as Error).message}` };
+      }
+    });
   } catch (err) {
-    await pool.end().catch(() => { /* ignore */ });
-    return { exitCode: 2, output: `Connection failed: ${(err as Error).message}` };
-  }
-  const client = clientConn;
-
-  try {
-    await client.query(`BEGIN ISOLATION LEVEL ${isolationLevel} READ ONLY`);
-
-    const verifier = createChainVerifier(keyRing);
-    let lastSeq = 0;
-    let totalCount = 0;
-    let pageNo = 0;
-
-    while (true) {
-      const { rows } = await client.query<{
-        seq_no: string; action_run_id: string; event_type: string; actor_id: string;
-        tool_name: string; payload_hash: string; payload_redacted: unknown;
-        metadata: unknown; prev_event_hash: string; event_hash: string;
-        hmac_key_id: string; created_at: Date; hash_version: number;
-      }>(
-        `SELECT seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
-                payload_redacted, metadata, prev_event_hash, event_hash,
-                hmac_key_id, created_at, hash_version
-         FROM audit_events
-         WHERE seq_no > $1
-         ORDER BY seq_no
-         LIMIT $2`,
-        [lastSeq, batch],
-      );
-      if (rows.length === 0) break;
-
-      const page: ChainedEvent[] = rows.map(r => ({
-        seqNo: Number(r.seq_no),
-        actionRunId: r.action_run_id,
-        eventType: r.event_type,
-        actorId: r.actor_id,
-        toolName: r.tool_name,
-        payloadHash: r.payload_hash,
-        payloadRedacted: r.payload_redacted ?? undefined,
-        metadata: r.metadata ?? undefined,
-        prevEventHash: r.prev_event_hash,
-        eventHash: r.event_hash,
-        hmacKeyId: r.hmac_key_id,
-        createdAt: new Date(r.created_at).toISOString(),
-        hashVersion: r.hash_version,
-      }));
-
-      const feedResult = verifier.feed(page);
-      if (feedResult && !feedResult.valid) {
-        await client.query('ROLLBACK');
-        return { exitCode: 1, output: JSON.stringify({ ok: false, brokenAtSeq: feedResult.brokenAtSeq, reason: feedResult.why }) };
-      }
-
-      lastSeq = page[page.length - 1]!.seqNo;
-      totalCount += page.length;
-      pageNo += 1;
-      if (onPageFetched) await onPageFetched(pageNo);
-    }
-
-    const chainResult = verifier.finish();
-    if (!chainResult.valid) {
-      await client.query('ROLLBACK');
-      return { exitCode: 1, output: JSON.stringify({ ok: false, brokenAtSeq: chainResult.brokenAtSeq, reason: chainResult.why }) };
-    }
-
-    // Compare with audit_chain_head.
-    const { rows: headRows } = await client.query<{ seq_no: string; event_hash: string }>(
-      'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1',
-    );
-    if (!headRows[0]) {
-      await client.query('ROLLBACK');
-      return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'audit_chain_head missing' }) };
-    }
-    const dbHead = { seqNo: Number(headRows[0].seq_no), eventHash: headRows[0].event_hash };
-
-    if (dbHead.seqNo !== lastSeq) {
-      await client.query('ROLLBACK');
-      return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `audit_chain_head seq_no ${dbHead.seqNo} does not match last event seq_no ${lastSeq}` }) };
-    }
-    if (dbHead.eventHash !== chainResult.head) {
-      await client.query('ROLLBACK');
-      return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'audit_chain_head event_hash does not match computed chain head' }) };
-    }
-
-    // Check exported head file (if provided).
-    if (exportedHead) {
-      if (dbHead.seqNo < exportedHead.seq_no) {
-        await client.query('ROLLBACK');
-        return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `DB head seq_no ${dbHead.seqNo} is behind exported head seq_no ${exportedHead.seq_no} — tail truncated?` }) };
-      }
-
-      // Re-read the event at the exported seq_no to compare hashes.
-      const { rows: exportedRows } = await client.query<{ event_hash: string }>(
-        'SELECT event_hash FROM audit_events WHERE seq_no = $1',
-        [exportedHead.seq_no],
-      );
-      if (!exportedRows[0]) {
-        await client.query('ROLLBACK');
-        return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `event at exported seq_no ${exportedHead.seq_no} not found — tail truncated` }) };
-      }
-      if (exportedRows[0].event_hash !== exportedHead.event_hash) {
-        await client.query('ROLLBACK');
-        return { exitCode: 1, output: JSON.stringify({ ok: false, reason: `event_hash at seq_no ${exportedHead.seq_no} does not match exported head — chain was replaced` }) };
-      }
-    }
-
-    // Reconcile runs with chain.
-    const mismatches = await reconcileRunsWithChain(client);
-    await client.query('ROLLBACK'); // read-only, rollback to release the transaction
-
-    if (mismatches.length > 0) {
-      return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'run/state mismatch detected', mismatches }) };
-    }
-
-    return { exitCode: 0, output: JSON.stringify({ ok: true, count: totalCount }) };
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    // exitCode 3: could not complete after connecting (e.g. query error, terminated mid-run)
-    return { exitCode: 3, output: `Error: ${(err as Error).message}` };
+    // 2: could not connect. 3: lost after connecting. Never 0 or 1 (a verdict on the chain).
+    return connected
+      ? { exitCode: 3, output: `Error: ${(err as Error).message}` }
+      : { exitCode: 2, output: `Connection failed: ${(err as Error).message}` };
   } finally {
-    client.release();
-    await pool.end();
+    await pool.end().catch(() => { /* ignore */ });
   }
 }
 

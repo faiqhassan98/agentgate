@@ -87,13 +87,20 @@ function makeMockClient(runRow: Record<string, unknown> | null, queryLog: MockQu
       if (/FROM action_runs ar/.test(t)) return { rows: runRow ? [runRow] : [], rowCount: runRow ? 1 : 0 };
       if (/FROM audit_chain_head/.test(t)) return chainHeadLock;
       if (/INSERT INTO audit_events/.test(t)) return auditRows;
+      // recordOutcome: lock the run under this claim.
+      if (/execution_claimed_at = \$2::timestamptz/.test(t)) return { rows: [{ current_state: 'executing' }], rowCount: 1 };
       if (/FROM action_runs WHERE id/.test(t)) return { rows: applySelectRow ? [applySelectRow] : [], rowCount: applySelectRow ? 1 : 0 };
       if (/INSERT INTO circuit_breaker/.test(t)) return { rows: [{ error_count: 1, tripped: false }], rowCount: 1 };
       if (/UPDATE circuit_breaker/.test(t)) return { rows: [{ tripped: false, error_count: 1 }], rowCount: 1 };
+      // The claim reads back its execution_claimed_at.
+      if (/RETURNING to_char\(execution_claimed_at/.test(t)) return { rows: [{ claimed_at: '2026-01-01T00:00:00.000001Z' }], rowCount: 1 };
       if (/UPDATE action_runs/.test(t)) return applyResult;
       return updateResult;
     }),
     release: jest.fn(),
+    // withClient listens for connection errors during the checkout.
+    on: jest.fn(),
+    removeListener: jest.fn(),
   };
 }
 

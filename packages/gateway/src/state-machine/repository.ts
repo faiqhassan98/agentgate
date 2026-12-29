@@ -3,7 +3,7 @@ import type { KeyRing } from '../config';
 import { ReasonCode } from '../errors/codes';
 import { appendAuditEvent } from '../audit/writer';
 import type { TxAudit } from '../audit/TxAudit';
-import { connectFromPool } from '../db/pool';
+import { withClient } from '../db/pool';
 import { Event, RepositoryEvent, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
 import type { Clock } from '../clock';
 import { SafeMessageError } from '../logging/safeError';
@@ -130,22 +130,22 @@ export async function applyEvent(
   clock?: Clock,
   extraMetadata?: Record<string, unknown>,
 ): Promise<ApplyResult> {
-  const client = await connectFromPool(pool);
-  try {
-    await client.query('BEGIN');
-    const result = await applyEventTx(client, runId, ev, repoConfig, extraMetadata, undefined, clock);
-    if (result.ok) {
-      await client.query('COMMIT');
-    } else {
-      await client.query('ROLLBACK');
+  return withClient(pool, async client => {
+    try {
+      await client.query('BEGIN');
+      const result = await applyEventTx(client, runId, ev, repoConfig, extraMetadata, undefined, clock);
+      if (result.ok) {
+        await client.query('COMMIT');
+      } else {
+        await client.query('ROLLBACK');
+      }
+      return result;
+    } catch (e) {
+      // Keep the original error: on a dead connection ROLLBACK fails too.
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      throw e;
     }
-    return result;
-  } catch (e) {
-    await client.query('ROLLBACK');
-    throw e;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 function actorFor(ev: RepositoryEvent, runActor: string): string {

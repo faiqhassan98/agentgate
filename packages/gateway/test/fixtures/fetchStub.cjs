@@ -11,12 +11,44 @@
  *
  * Each call is appended to FETCH_STUB_LOG (one JSON line: host, method, path)
  * so the test knows the path really ran. Nothing is written to stdout/stderr.
+ *
+ * Outage tests (dbOutage.integration.test.ts) also set:
+ *  - FETCH_STUB_NAME: which gateway process made the call (recorded as `name`);
+ *  - FETCH_STUB_RECORD_TITLE=1: record the request body's `title` (the test
+ *    puts the run's idempotency key there, to count calls per run);
+ *  - FETCH_STUB_HOLD_DIR: while the file <dir>/hold exists, a GitHub call is
+ *    recorded, writes <dir>/held-<name>, and then waits until <dir>/release
+ *    exists (or the caller aborts it, as real fetch would).
  */
 'use strict';
-const { appendFileSync } = require('node:fs');
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
 
 const canary = process.env.FETCH_STUB_CANARY || 'fetch-stub-canary';
 const callLog = process.env.FETCH_STUB_LOG;
+const stubName = process.env.FETCH_STUB_NAME || '';
+const recordTitle = process.env.FETCH_STUB_RECORD_TITLE === '1';
+const holdDir = process.env.FETCH_STUB_HOLD_DIR;
+
+function titleOf(init) {
+  try { const b = JSON.parse(init && init.body); return typeof b.title === 'string' ? b.title : undefined; }
+  catch { return undefined; }
+}
+
+/** Waits while <holdDir>/hold exists and <holdDir>/release doesn't. */
+function hold(signal) {
+  if (!holdDir || !existsSync(join(holdDir, 'hold'))) return Promise.resolve();
+  writeFileSync(join(holdDir, `held-${stubName}`), '');
+  return new Promise((resolve, reject) => {
+    const t = setInterval(() => {
+      if (existsSync(join(holdDir, 'release'))) { clearInterval(t); resolve(); }
+    }, 25);
+    if (signal) signal.addEventListener('abort', () => {
+      clearInterval(t);
+      const e = new Error('This operation was aborted'); e.name = 'AbortError'; reject(e);
+    }, { once: true });
+  });
+}
 
 function record(entry) {
   if (callLog) appendFileSync(callLog, JSON.stringify(entry) + '\n');
@@ -35,9 +67,13 @@ globalThis.fetch = async function fetchStub(input, init) {
   const url = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url);
   const method = (init && init.method) || 'GET';
   const auth = headerOf(init, 'authorization');
-  record({ host: url.hostname, method, path: url.pathname });
+  const entry = { host: url.hostname, method, path: url.pathname };
+  if (stubName) entry.name = stubName;
+  if (recordTitle) entry.title = titleOf(init);
+  record(entry);
 
   if (url.hostname === 'api.github.com') {
+    await hold(init && init.signal);
     // /repos/octo/ok/...   → success, with the canary in the returned data
     // anything else         → 422 whose message quotes the canary and the token
     if (url.pathname.startsWith('/repos/octo/ok/')) {

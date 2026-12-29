@@ -3,6 +3,12 @@ import { createSweeper, sweepExpiredApprovals, sweepStaleExecuting, type Sweeper
 import type { RepoConfig } from '../src/state-machine/repository';
 import { makeKeyRing } from '../src/config';
 import { PoolTimeoutError } from '../src/db/pool';
+import { clearLogs, logs } from './helpers/logCapture';
+
+jest.mock('../src/logger', () => ({
+  ...jest.requireActual('../src/logger'),
+  logger: jest.requireActual('./helpers/logCapture').captureLogger,
+}));
 
 const LOOP_CFG: SweeperConfig & RepoConfig = {
   sweeperIntervalMs: 1000,
@@ -11,6 +17,9 @@ const LOOP_CFG: SweeperConfig & RepoConfig = {
   auditHmacKeys: makeKeyRing('loop-test-audit-key-32-chars!!!!!'),
   retentionDays: 30,
 };
+
+/** withClient listens for client errors during a checkout. */
+const LISTENERS = { on() { return this; }, removeListener() { return this; } } as unknown as Pick<PoolClient, 'on' | 'removeListener'>;
 
 function fakeQueryResult(rows: Record<string, unknown>[] = []) {
   return { rows, rowCount: rows.length, command: 'SELECT', oid: 0, fields: [] };
@@ -30,6 +39,7 @@ function makeInstrumentedPool(opts: { failConnect?: boolean } = {}): Instrumente
       const client: Partial<PoolClient> = {
         query: () => Promise.resolve(fakeQueryResult()),
         release: () => {},
+        ...LISTENERS,
       };
       return Promise.resolve(client as PoolClient);
     },
@@ -142,6 +152,7 @@ test('delay resets to base interval after a successful cycle', async () => {
       return Promise.resolve({
         query: () => Promise.resolve(fakeQueryResult()),
         release: () => {},
+        ...LISTENERS,
       } as unknown as PoolClient);
     },
     query: () => Promise.resolve(fakeQueryResult([{ cnt: '0' }])),
@@ -174,6 +185,7 @@ test('stop() waits for an in-flight cycle before resolving', async () => {
   const fakeClient: Partial<PoolClient> = {
     query: () => Promise.resolve(fakeQueryResult()),
     release: () => {},
+    ...LISTENERS,
   };
   const pool = {
     connect: () => new Promise<PoolClient>(res => { resolveConnect = res; }),
@@ -199,7 +211,7 @@ test('stop() waits for an in-flight cycle before resolving', async () => {
 
   // Let pool.connect resolve so cycle 1 can complete.
   resolveConnect(fakeClient as PoolClient);
-  for (let i = 0; i < 10; i++) await Promise.resolve();
+  for (let i = 0; i < 50; i++) await Promise.resolve();
 
   expect(stopResolved).toBe(true);
 });
@@ -246,6 +258,7 @@ test('sweepExpiredApprovals: isStopping() mid-loop breaks immediately', async ()
       return Promise.resolve(fakeQueryResult(sql.includes('SKIP LOCKED') ? [{ id: 'run-1' }] : []));
     },
     release: () => {},
+    ...LISTENERS,
   };
 
   const pool = {
@@ -265,10 +278,11 @@ test('sweepExpiredApprovals: isStopping() mid-loop breaks immediately', async ()
 });
 
 // ---------------------------------------------------------------------------
-// (9) isUnavailableError causes loop to break
+// (9) isUnavailableError stops the loop and is reported to the cycle
+//     (rethrown, so the cycle counts an error and backs off), with no per-row error log
 // ---------------------------------------------------------------------------
 
-test('sweepExpiredApprovals: isUnavailableError breaks loop, does not logStep', async () => {
+test('sweepExpiredApprovals: isUnavailableError stops the loop and is rethrown, without a per-row error log', async () => {
   const unavailErr = new PoolTimeoutError(new Error('simulated timeout'));
 
   let connectCallCount = 0;
@@ -281,26 +295,15 @@ test('sweepExpiredApprovals: isUnavailableError breaks loop, does not logStep', 
     end: () => Promise.resolve(),
   } as unknown as Pool;
 
-  const errorLines: string[] = [];
-  jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
-    if (typeof args[0] === 'string') errorLines.push(args[0]);
-  });
+  clearLogs();
+  await expect(sweepExpiredApprovals(pool, { ...LOOP_CFG, sweeperBatchSize: 10 })).rejects.toBe(unavailErr);
 
-  const result = await sweepExpiredApprovals(pool, { ...LOOP_CFG, sweeperBatchSize: 10 });
-
-  jest.restoreAllMocks();
-
-  // Should break on first unavailable error — only 1 connect attempt
+  // Stops on the first unavailable error — only 1 connect attempt
   expect(connectCallCount).toBe(1);
-  expect(result).toBe(0);
-  // isUnavailableError breaks before logStep; no error log line emitted
-  const errorLogLines = errorLines.filter(l => {
-    try { return JSON.parse(l).level === 'error'; } catch { return false; }
-  });
-  expect(errorLogLines).toHaveLength(0);
+  expect(logs().filter(l => Number(l['level']) >= 50)).toHaveLength(0);
 });
 
-test('sweepStaleExecuting: isUnavailableError breaks loop', async () => {
+test('sweepStaleExecuting: isUnavailableError stops the loop and is rethrown', async () => {
   const unavailErr = new PoolTimeoutError(new Error('simulated timeout'));
 
   let connectCallCount = 0;
@@ -313,9 +316,43 @@ test('sweepStaleExecuting: isUnavailableError breaks loop', async () => {
     end: () => Promise.resolve(),
   } as unknown as Pool;
 
-  const result = await sweepStaleExecuting(pool, { ...LOOP_CFG, sweeperBatchSize: 10 });
+  await expect(sweepStaleExecuting(pool, { ...LOOP_CFG, sweeperBatchSize: 10 })).rejects.toBe(unavailErr);
   expect(connectCallCount).toBe(1);
-  expect(result).toBe(0);
+});
+
+test('database unavailable: the cycle stops at the first step, logs one warning, and backs off', async () => {
+  jest.useFakeTimers();
+  jest.spyOn(Math, 'random').mockReturnValue(0);
+  const scheduledDelays: number[] = [];
+  const realFakeSetTimeout = global.setTimeout;
+  jest.spyOn(global, 'setTimeout').mockImplementation(
+    (fn: Parameters<typeof setTimeout>[0], delay?: number) => {
+      if (typeof delay === 'number') scheduledDelays.push(delay);
+      return realFakeSetTimeout(fn as () => void, delay);
+    },
+  );
+  clearLogs();
+
+  let connects = 0;
+  let queries = 0;
+  const pool = {
+    connect: () => { connects++; return Promise.reject(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })); },
+    query: () => { queries++; return Promise.reject(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })); },
+    end: () => Promise.resolve(),
+  } as unknown as Pool;
+
+  const sweeper = createSweeper(pool, { ...LOOP_CFG, sweeperIntervalMs: 1000 });
+  sweeper.start();
+  await jest.advanceTimersByTimeAsync(10);
+  await sweeper.stop();
+  jest.restoreAllMocks();
+
+  expect(connects).toBe(1); // the first step only
+  expect(queries).toBe(0);  // later steps (receipts, purges) skipped
+  expect(scheduledDelays.at(-1)).toBe(2000);
+  const warns = logs().filter(l => l['msg'] === 'sweeper step failed: database unavailable; skipping the rest of this cycle');
+  expect(warns).toEqual([expect.objectContaining({ level: 40, step: 'sweepExpiredApprovals' })]);
+  expect(logs().filter(l => Number(l['level']) >= 50)).toHaveLength(0);
 });
 
 test('failed cycle emits no unhandledRejection', async () => {

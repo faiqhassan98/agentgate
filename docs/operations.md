@@ -48,8 +48,10 @@ bash scripts/audit-anchor.sh verify /var/lib/agentgate/anchors/audit-head-202601
 **Exit codes:**
 - `0` — chain is valid and matches the head file
 - `1` — chain or head mismatch (possible tampering or truncation)
-- `2` — config error (missing `DATABASE_URL_VERIFIER` or `GATEWAY_DIR`)
-- `3` — could not complete (DB unreachable, terminated mid-run, or other execution failure)
+- `2` — config error (missing `DATABASE_URL_VERIFIER` or `GATEWAY_DIR`), or the database
+  couldn't be reached at all
+- `3` — could not complete after connecting (the connection was lost mid-run, or another
+  failure). Run it again; this is not a chain mismatch.
 
 ### Security note
 
@@ -198,6 +200,106 @@ logs for executor and sweeper errors, the UI's System health page for tripped ci
 breakers, and History → Outcome unknown for calls that may or may not have taken effect.
 Runs in `outcome_unknown` are never resolved or purged automatically; check the target
 system and decide by hand.
+
+## Database outages
+
+A Postgres restart, a failover or an administrator ending connections
+(`pg_terminate_backend`) doesn't stop the gateway. It keeps running, refuses what it can't do
+safely, and picks up again on its own once the database is back. No restart is needed.
+
+**Starting without a database is different:** if the database can't be reached at startup,
+the gateway logs `fatal` and exits with status 1, as before. Let your process manager restart
+it.
+
+### While the database is down
+
+- **API requests** that need the database get `503 {"error":"UNAVAILABLE"}` with
+  `Retry-After: 1`. The connection pool reconnects by itself; there is nothing to reset.
+- **`GET /ready`** answers `503 db_unavailable`; `GET /health` still answers `{"ok":true}`.
+  Take the instance out of rotation on `/ready`, not `/health`.
+- **The executor** stops claiming runs. It logs `executor: database unavailable; backing off`
+  once (`warn`), retries after its poll interval (`EXECUTOR_POLL_MS`), doubling the wait each
+  time up to 30 seconds, and logs `executor: database available again` (`info`, with
+  `unavailable_ms`) when it gets through.
+- **The sweeper** logs `sweeper step failed: database unavailable; skipping the rest of this
+  cycle` (`warn`) and skips the rest of that cycle. After a failed cycle it waits twice as
+  long as before (from `EXPIRY_SWEEP_INTERVAL_MS`, up to 60 seconds), and goes back to the
+  normal interval after a clean one. Other step errors are logged at `error` as
+  `sweeper step failed`.
+- **Approvals.** If an approve or reject commits but the connection drops before the gateway
+  answers, the caller gets a 503 even though the decision was applied. A retry then gets
+  `409 INVALID_TRANSITION`. The web UI treats that answer, after a request it couldn't
+  confirm, as "already decided" and shows the run's real outcome from its audit history
+  instead of an error. API clients should check `GET /approval/:id` before deciding again.
+- **Idempotency key mismatches** (same key, different payload) answer 503 instead of 409 if
+  the `idempotency_mismatch` audit event can't be written. Retry the request.
+- **Evidence export fails closed.** Both evidence endpoints write an `evidence_exported`
+  audit event before returning the bundle. If that write fails, they answer 503 with
+  `Retry-After` and return no bundle, so no export goes unrecorded. Retry later.
+
+### What happens to a run that was executing
+
+The executor never runs an external action twice, and a result it can't confirm ends as
+`outcome_unknown`, never as a silent retry.
+
+- **Claiming a run.** The executor moves a run from `approved` to `executing` and records the
+  exact claim time (`execution_claimed_at`). If the connection drops while that change is
+  being committed, the executor can't know whether the claim was saved, so it doesn't call
+  the tool. Instead it queues a `failed` / `NOT_EXECUTED` result for that claim. Nothing was
+  sent to the target system.
+- **After the call.** If the result (executed, or failed with the connector's error) can't be
+  written, the executor queues it in memory and stops claiming new runs until every queued
+  result is written. It retries each time the backoff allows.
+- **The claim guard.** A queued result is applied only if the run still has exactly the claim
+  time it was queued for. A `NOT_EXECUTED` result applies only while the run is still
+  `executing` under that claim. A tool result also applies to an `outcome_unknown` run under
+  that claim (a late result). A run that another executor has claimed since, or that has
+  already been decided, is left as it is, and the log says `executor: queued outcome no
+  longer applies to the run; nothing written`.
+- **Shutdown.** On `SIGTERM` or `SIGINT` the executor waits for in-flight calls, then tries
+  to write queued results for up to 5 seconds. Anything still unwritten is logged once at
+  `warn` (`step: "executor_shutdown"`) with the affected `run_ids`. Those runs stay
+  `executing` until the stale sweeper marks them `outcome_unknown`.
+- **A gateway that dies mid-call** (crash, `kill -9`, power loss) leaves the run `executing`.
+  After `EXECUTING_STALE_SECONDS` (default 300) the sweeper marks it `outcome_unknown`.
+
+### Missing approval receipts
+
+With receipt signing on, the receipt is written just after the decision commits. If the
+database or the gateway goes away in between, the decision stands but has no receipt. The
+gateway repairs this by itself, at startup and on every sweeper cycle:
+
+- It looks for runs approved or rejected by an approver in the last 7 days that have no
+  receipt, and builds the receipt from the recorded `approved` or `rejected` audit event and
+  the quorum votes. The fields are the same as those of a receipt written at decision time,
+  signed with the current active key.
+- It never creates a decision. Runs rejected for other reasons (a third wrong binding hash,
+  expiry, policy) get no receipt, as before.
+- Several instances can run it at once; each receipt is written only once.
+- With receipt signing off, it does nothing and doesn't query the database.
+- Repairs are logged at startup as `missing approval receipts created` (with `repaired`) and
+  counted in each `sweep cycle` line as `receiptsRepaired`.
+
+Turning receipt signing on for the first time also creates receipts for decisions made in
+the last 7 days, signed with the new key.
+
+### After an outage
+
+1. Check that `/ready` answers `{"ok":true}` on every instance.
+2. Run `verify` (see [Ad-hoc verification](#ad-hoc-verification)). It should exit 0. If the
+   connection drops while it runs, it exits 3 ("could not complete"), not 1, so run it again.
+3. Look at History → Outcome unknown for runs that were mid-call during the outage, and check
+   each one against the target system.
+4. Search the logs for `executor_shutdown` and `executor_outcome_dropped` lines. They list the
+   runs whose results couldn't be written.
+
+### Keeping it this way
+
+Every database checkout goes through `withClient()` in `packages/gateway/src/db/pool.ts`. It
+keeps an error listener on the connection for as long as it's checked out, and destroys a
+broken connection instead of returning it to the pool. Before this, a connection that dropped
+mid-query could crash the gateway with an uncaught `Connection terminated unexpectedly`. An
+ESLint rule (`npm run lint`) rejects any other `.connect()` call under `src/`.
 
 ## Logging
 

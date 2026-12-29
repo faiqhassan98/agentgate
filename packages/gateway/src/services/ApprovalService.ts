@@ -6,11 +6,11 @@ import { bindingHash } from '../audit/canonical';
 import { appendAuditEvent } from '../audit/writer';
 import { applyEvent, applyEventTx } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
-import { connectFromPool } from '../db/pool';
+import { withClient } from '../db/pool';
 import type { Clock } from '../clock';
 import { signReceipt } from '../receipt/signer';
 import type { ApprovalReceipt, StoredReceipt } from '../receipt/types';
-import { CURRENT_HASH_VERSION } from '../audit/chain';
+import { buildReceipt, fetchApproverIds, insertReceipt } from '../receipt/repair';
 import type {
   ApproveInput, ApproveResult,
   GetDetailInput, GetDetailResult,
@@ -113,108 +113,107 @@ type DetailTxResult =
   | Exclude<GetDetailResult, { kind: 'found' }>;
 
 async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<DetailTxResult> {
-  const client: PoolClient = await connectFromPool(pool);
-  try {
-    await client.query('BEGIN');
-
-    // Lock the run row for the duration of the flood check + audit write.
-    const { rows } = await client.query<{
-      id: string; actor_id: string; idempotency_key: string;
-      payload_encrypted: Buffer | null;
-      payload_hash: string; payload_key_id: string | null;
-      tool_name: string; action_class: string; catalog_version: string | null;
-      ttl_expires_at: Date | null; current_state: string;
-      quorum_threshold: number;
-    }>(
-      `SELECT id, actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
-              tool_name, action_class, catalog_version, ttl_expires_at, current_state,
-              quorum_threshold
-       FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
-      [input.correlationId],
-    );
-    if (!rows[0]) {
-      await client.query('ROLLBACK');
-      return { kind: 'not_found' };
-    }
-    const r = rows[0];
-
-    if (r.current_state !== 'pending_approval') {
-      await client.query('ROLLBACK');
-      return { kind: 'not_found' };
-    }
-    if (!r.payload_encrypted) {
-      await client.query('ROLLBACK');
-      return { kind: 'not_found' };
-    }
-
-    // Known scaling boundary: the FOR UPDATE lock on the action_runs row is held across
-    // the appendAuditEvent call, which acquires the audit_chain_head lock.  Under heavy
-    // approver-detail load, all concurrent reads for the same run serialise here and also
-    // contend with every other chain append.  Mitigation: shard the chain or batch appends.
-    // Write detail_viewed on every detail view. Fail closed: if this throws, no payload is returned.
+  return withClient(pool, async (client: PoolClient) => {
     try {
-      await appendAuditEvent(client, {
-        actionRunId: r.id,
-        eventType: 'detail_viewed',
-        actorId: input.approverId,
+      await client.query('BEGIN');
+
+      // Lock the run row for the duration of the flood check + audit write.
+      const { rows } = await client.query<{
+        id: string; actor_id: string; idempotency_key: string;
+        payload_encrypted: Buffer | null;
+        payload_hash: string; payload_key_id: string | null;
+        tool_name: string; action_class: string; catalog_version: string | null;
+        ttl_expires_at: Date | null; current_state: string;
+        quorum_threshold: number;
+      }>(
+        `SELECT id, actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
+                tool_name, action_class, catalog_version, ttl_expires_at, current_state,
+                quorum_threshold
+         FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
+        [input.correlationId],
+      );
+      if (!rows[0]) {
+        await client.query('ROLLBACK');
+        return { kind: 'not_found' };
+      }
+      const r = rows[0];
+
+      if (r.current_state !== 'pending_approval') {
+        await client.query('ROLLBACK');
+        return { kind: 'not_found' };
+      }
+      if (!r.payload_encrypted) {
+        await client.query('ROLLBACK');
+        return { kind: 'not_found' };
+      }
+
+      // Known scaling boundary: the FOR UPDATE lock on the action_runs row is held across
+      // the appendAuditEvent call, which acquires the audit_chain_head lock.  Under heavy
+      // approver-detail load, all concurrent reads for the same run serialise here and also
+      // contend with every other chain append.  Mitigation: shard the chain or batch appends.
+      // Write detail_viewed on every detail view. Fail closed: if this throws, no payload is returned.
+      try {
+        await appendAuditEvent(client, {
+          actionRunId: r.id,
+          eventType: 'detail_viewed',
+          actorId: input.approverId,
+          toolName: r.tool_name,
+          // No payload is exposed by this event; use all-zeros as a neutral sentinel
+          // that satisfies the '^[0-9a-f]{64}$' DB constraint.
+          payloadHash: '0'.repeat(64),
+          metadata: { approver_id: input.approverId },
+        }, config.auditHmacKeys);
+      } catch (auditErr) {
+        logger.error({ correlationId: input.correlationId, err: auditErr }, 'detail_viewed audit write failed');
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        return { kind: 'audit_error' };
+      }
+
+      const catalogVersion = r.catalog_version ?? null;
+      let plaintext: string;
+      try {
+        const aad = makeAad(r.actor_id, r.idempotency_key, r.tool_name, catalogVersion);
+        const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
+        plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
+      } catch (err) {
+        logger.error({ correlationId: input.correlationId, err: err }, 'decryptPayload failed');
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        return { kind: 'decrypt_error' };
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(plaintext);
+      } catch (err) {
+        logger.error({ correlationId: input.correlationId, err: err }, 'JSON.parse failed');
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        return { kind: 'decrypt_error' };
+      }
+
+      if (bindingHash(r.tool_name, catalogVersion, payload) !== r.payload_hash) {
+        logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED');
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        return { kind: 'integrity_failed' };
+      }
+
+      await client.query('COMMIT');
+      return {
+        kind: 'found',
+        _runId: r.id,
+        payload,
+        bindingHash: r.payload_hash,
+        catalogVersion,
         toolName: r.tool_name,
-        // No payload is exposed by this event; use all-zeros as a neutral sentinel
-        // that satisfies the '^[0-9a-f]{64}$' DB constraint.
-        payloadHash: '0'.repeat(64),
-        metadata: { approver_id: input.approverId },
-      }, config.auditHmacKeys);
-    } catch (auditErr) {
-      logger.error({ correlationId: input.correlationId, err: auditErr }, 'detail_viewed audit write failed');
-      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-      return { kind: 'audit_error' };
-    }
-
-    const catalogVersion = r.catalog_version ?? null;
-    let plaintext: string;
-    try {
-      const aad = makeAad(r.actor_id, r.idempotency_key, r.tool_name, catalogVersion);
-      const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
-      plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
+        actionClass: r.action_class,
+        actorId: r.actor_id,
+        ttlExpiresAt: r.ttl_expires_at,
+        ...(r.quorum_threshold > 1 ? { quorumThreshold: r.quorum_threshold } : {}),
+      };
     } catch (err) {
-      logger.error({ correlationId: input.correlationId, err: err }, 'decryptPayload failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-      return { kind: 'decrypt_error' };
+      throw err;
     }
-
-    let payload: unknown;
-    try {
-      payload = JSON.parse(plaintext);
-    } catch (err) {
-      logger.error({ correlationId: input.correlationId, err: err }, 'JSON.parse failed');
-      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-      return { kind: 'decrypt_error' };
-    }
-
-    if (bindingHash(r.tool_name, catalogVersion, payload) !== r.payload_hash) {
-      logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED');
-      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-      return { kind: 'integrity_failed' };
-    }
-
-    await client.query('COMMIT');
-    return {
-      kind: 'found',
-      _runId: r.id,
-      payload,
-      bindingHash: r.payload_hash,
-      catalogVersion,
-      toolName: r.tool_name,
-      actionClass: r.action_class,
-      actorId: r.actor_id,
-      ttlExpiresAt: r.ttl_expires_at,
-      ...(r.quorum_threshold > 1 ? { quorumThreshold: r.quorum_threshold } : {}),
-    };
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: ApproveInput): Promise<ApproveResult> {
@@ -314,78 +313,77 @@ async function handleHashMismatch(
   run: RunRow,
   input: ApproveInput,
 ): Promise<ApproveResult> {
-  const client: PoolClient = await connectFromPool(pool);
-  try {
-    await client.query('BEGIN');
+  return withClient(pool, async (client: PoolClient) => {
+    try {
+      await client.query('BEGIN');
 
-    // Re-lock the row; re-verify state and TTL under the lock.
-    const { rows: lockRows } = await client.query<{
-      current_state: string; ttl_expires_at: Date | null; db_now: Date;
-    }>(
-      `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
-       FROM action_runs WHERE id = $1 FOR UPDATE`,
-      [run.id],
-    );
-    if (!lockRows[0]) {
-      await client.query('ROLLBACK');
-      return { kind: 'not_found' };
-    }
-    const locked = lockRows[0];
-
-    if (locked.current_state !== 'pending_approval') {
-      await client.query('ROLLBACK');
-      if (locked.current_state === 'expired') return { kind: 'approval_expired' };
-      return { kind: 'payload_hash_mismatch' };
-    }
-    if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
-      await client.query('ROLLBACK');
-      await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
-      return { kind: 'approval_expired' };
-    }
-
-    // Append the mismatch event inside this transaction.
-    await appendAuditEvent(client, {
-      actionRunId: run.id,
-      eventType: 'approval_hash_mismatch',
-      actorId: input.approverId,
-      toolName: run.tool_name,
-      payloadHash: run.payload_hash,
-      metadata: { approver_id: input.approverId },
-    }, config.auditHmacKeys, clock);
-
-    // Count strikes, including the one just written.
-    const { rows: countRows } = await client.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM audit_events
-       WHERE action_run_id = $1 AND event_type = 'approval_hash_mismatch'`,
-      [run.id],
-    );
-    const strikes = Number(countRows[0]!.cnt);
-
-    if (strikes >= 3) {
-      // Third strike: apply reject with PAYLOAD_HASH_MISMATCH reason in the same tx.
-      // applyEventTx does its own SELECT FOR UPDATE; re-locking the same row in the
-      // same transaction is safe in PostgreSQL (idempotent row lock).
-      // A failed reject self-heals on the next attempt — the strike count persists
-      // and the fourth attempt will re-reject. A correct hash can still approve.
-      await applyEventTx(
-        client, run.id,
-        { type: 'reject', approverId: input.approverId },
-        config,
-        { strikes },
-        undefined,
-        clock,
-        ReasonCode.PAYLOAD_HASH_MISMATCH,
+      // Re-lock the row; re-verify state and TTL under the lock.
+      const { rows: lockRows } = await client.query<{
+        current_state: string; ttl_expires_at: Date | null; db_now: Date;
+      }>(
+        `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
+         FROM action_runs WHERE id = $1 FOR UPDATE`,
+        [run.id],
       );
-    }
+      if (!lockRows[0]) {
+        await client.query('ROLLBACK');
+        return { kind: 'not_found' };
+      }
+      const locked = lockRows[0];
 
-    await client.query('COMMIT');
-    return { kind: 'payload_hash_mismatch' };
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw err;
-  } finally {
-    client.release();
-  }
+      if (locked.current_state !== 'pending_approval') {
+        await client.query('ROLLBACK');
+        if (locked.current_state === 'expired') return { kind: 'approval_expired' };
+        return { kind: 'payload_hash_mismatch' };
+      }
+      if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
+        await client.query('ROLLBACK');
+        await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
+        return { kind: 'approval_expired' };
+      }
+
+      // Append the mismatch event inside this transaction.
+      await appendAuditEvent(client, {
+        actionRunId: run.id,
+        eventType: 'approval_hash_mismatch',
+        actorId: input.approverId,
+        toolName: run.tool_name,
+        payloadHash: run.payload_hash,
+        metadata: { approver_id: input.approverId },
+      }, config.auditHmacKeys, clock);
+
+      // Count strikes, including the one just written.
+      const { rows: countRows } = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM audit_events
+         WHERE action_run_id = $1 AND event_type = 'approval_hash_mismatch'`,
+        [run.id],
+      );
+      const strikes = Number(countRows[0]!.cnt);
+
+      if (strikes >= 3) {
+        // Third strike: apply reject with PAYLOAD_HASH_MISMATCH reason in the same tx.
+        // applyEventTx does its own SELECT FOR UPDATE; re-locking the same row in the
+        // same transaction is safe in PostgreSQL (idempotent row lock).
+        // A failed reject self-heals on the next attempt — the strike count persists
+        // and the fourth attempt will re-reject. A correct hash can still approve.
+        await applyEventTx(
+          client, run.id,
+          { type: 'reject', approverId: input.approverId },
+          config,
+          { strikes },
+          undefined,
+          clock,
+          ReasonCode.PAYLOAD_HASH_MISMATCH,
+        );
+      }
+
+      await client.query('COMMIT');
+      return { kind: 'payload_hash_mismatch' };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  });
 }
 
 async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Promise<RejectResult> {
@@ -480,34 +478,22 @@ async function writeReceipt(
   }
   const ev = evRows[0];
 
-  let approverIds: string[] | undefined;
-  if (run.quorum_threshold > 1) {
-    const { rows: voteRows } = await pool.query<{ approver_id: string }>(
-      `SELECT approver_id FROM quorum_votes WHERE action_run_id = $1 ORDER BY voted_at ASC`,
-      [run.id],
-    );
-    approverIds = voteRows.map(r => r.approver_id);
-  }
-
-  const receipt: ApprovalReceipt = {
-    v: 1,
-    correlation_id: run.correlation_id,
-    tool_name: run.tool_name,
-    catalog_version: run.catalog_version,
-    binding_hash: run.payload_hash,
-    decision,
-    approver_id: approverId,
-    decided_at: new Date(ev.created_at).toISOString(),
-    ttl_expires_at: run.ttl_expires_at ? run.ttl_expires_at.toISOString() : null,
-    audit_seq_no: Number(ev.seq_no),
-    audit_event_hash: ev.event_hash,
-    hash_version: CURRENT_HASH_VERSION,
-    key_id: config.receiptSigningKeys.activeKeyId,
-    ...(run.quorum_threshold > 1 ? { approver_ids: approverIds, quorum_threshold: run.quorum_threshold } : {}),
-  };
+  const approverIds = run.quorum_threshold > 1 ? await fetchApproverIds(pool, run.id) : undefined;
 
   let stored: StoredReceipt;
   try {
+    const receipt = buildReceipt({
+      correlationId: run.correlation_id,
+      toolName: run.tool_name,
+      catalogVersion: run.catalog_version,
+      payloadHash: run.payload_hash,
+      ttlExpiresAt: run.ttl_expires_at,
+      quorumThreshold: run.quorum_threshold,
+      decision,
+      approverId,
+      event: { seqNo: Number(ev.seq_no), eventHash: ev.event_hash, createdAt: ev.created_at },
+      ...(approverIds ? { approverIds } : {}),
+    }, config.receiptSigningKeys.activeKeyId);
     stored = signReceipt(receipt, config.receiptSigningKeys);
   } catch (err) {
     logger.error({ runId: run.id, err: err }, 'writeReceipt: sign failed');
@@ -516,12 +502,7 @@ async function writeReceipt(
   }
 
   try {
-    await pool.query(
-      `INSERT INTO approval_receipts (correlation_id, decision, receipt_json, signature, key_id)
-       VALUES ($1, $2, $3::jsonb, $4, $5)
-       ON CONFLICT DO NOTHING`,
-      [run.correlation_id, decision, JSON.stringify(stored.receipt), stored.signature, receipt.key_id],
-    );
+    await insertReceipt(pool, stored);
   } catch (err) {
     logger.error({ runId: run.id, err: err }, 'writeReceipt: DB insert failed');
     await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
@@ -535,105 +516,104 @@ async function castQuorumVote(
   run: RunRow,
   input: ApproveInput,
 ): Promise<ApproveResult> {
-  const client: PoolClient = await connectFromPool(pool);
-  try {
-    await client.query('BEGIN');
+  return withClient(pool, async (client: PoolClient) => {
+    try {
+      await client.query('BEGIN');
 
-    // Lock the run row to serialise concurrent votes and prevent TOCTOU on state/TTL.
-    const { rows: lockRows } = await client.query<{
-      current_state: string; ttl_expires_at: Date | null; db_now: Date;
-    }>(
-      `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
-       FROM action_runs WHERE id = $1 FOR UPDATE`,
-      [run.id],
-    );
-    if (!lockRows[0]) {
-      await client.query('ROLLBACK');
-      return { kind: 'not_found' };
-    }
-    const locked = lockRows[0];
-
-    if (locked.current_state !== 'pending_approval') {
-      await client.query('ROLLBACK');
-      if (locked.current_state === 'expired') return { kind: 'approval_expired' };
-      return { kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION };
-    }
-    if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
-      await client.query('ROLLBACK');
-      await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
-      return { kind: 'approval_expired' };
-    }
-
-    // Self-approval check (service-layer fast-fail before touching quorum_votes).
-    if (run.actor_id === input.approverId) {
-      await client.query('ROLLBACK');
-      return { kind: 'self_approval_forbidden' };
-    }
-
-    // Insert vote; ON CONFLICT DO NOTHING detects duplicate votes.
-    const insertResult = await client.query(
-      `INSERT INTO quorum_votes (action_run_id, approver_id, via, payload_hash)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (action_run_id, approver_id) DO NOTHING`,
-      [run.id, input.approverId, input.via ?? null, input.bindingHash],
-    );
-    if (insertResult.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return { kind: 'duplicate_vote' };
-    }
-
-    // Append quorum_vote audit event inside the same transaction.
-    await appendAuditEvent(client, {
-      actionRunId: run.id,
-      eventType: 'quorum_vote',
-      actorId: input.approverId,
-      toolName: run.tool_name,
-      payloadHash: run.payload_hash,
-      metadata: { approver_id: input.approverId, ...(input.via ? { via: input.via } : {}) },
-    }, config.auditHmacKeys, clock);
-
-    // Count votes so far (includes the one just inserted).
-    const { rows: countRows } = await client.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
-      [run.id],
-    );
-    const votesSoFar = Number(countRows[0]!.cnt);
-
-    if (votesSoFar >= run.quorum_threshold) {
-      // Threshold met: apply the approve event in the same transaction.
-      // applyEventTx does its own SELECT; re-locking the same row in the same
-      // transaction is safe in PostgreSQL (idempotent row lock).
-      const applyResult = await applyEventTx(
-        client, run.id,
-        { type: 'approve', approverId: input.approverId, payloadHash: input.bindingHash },
-        config,
-        {},
-        undefined,
-        clock,
+      // Lock the run row to serialise concurrent votes and prevent TOCTOU on state/TTL.
+      const { rows: lockRows } = await client.query<{
+        current_state: string; ttl_expires_at: Date | null; db_now: Date;
+      }>(
+        `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
+         FROM action_runs WHERE id = $1 FOR UPDATE`,
+        [run.id],
       );
-      if (!applyResult.ok) {
-        if (applyResult.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) {
-          await client.query('ROLLBACK');
-          return { kind: 'self_approval_forbidden' };
-        }
+      if (!lockRows[0]) {
         await client.query('ROLLBACK');
-        return { kind: 'conflict', reason: applyResult.reason };
+        return { kind: 'not_found' };
       }
-      await client.query('COMMIT');
-      writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
-        logger.error({ correlationId: run.correlation_id, err: err }, 'writeReceipt: unexpected error');
-      });
-      return { kind: 'approved' };
-    }
+      const locked = lockRows[0];
 
-    await client.query('COMMIT');
-    return { kind: 'vote_recorded', votesSoFar, quorumThreshold: run.quorum_threshold };
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw err;
-  } finally {
-    client.release();
-  }
+      if (locked.current_state !== 'pending_approval') {
+        await client.query('ROLLBACK');
+        if (locked.current_state === 'expired') return { kind: 'approval_expired' };
+        return { kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION };
+      }
+      if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
+        await client.query('ROLLBACK');
+        await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
+        return { kind: 'approval_expired' };
+      }
+
+      // Self-approval check (service-layer fast-fail before touching quorum_votes).
+      if (run.actor_id === input.approverId) {
+        await client.query('ROLLBACK');
+        return { kind: 'self_approval_forbidden' };
+      }
+
+      // Insert vote; ON CONFLICT DO NOTHING detects duplicate votes.
+      const insertResult = await client.query(
+        `INSERT INTO quorum_votes (action_run_id, approver_id, via, payload_hash)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (action_run_id, approver_id) DO NOTHING`,
+        [run.id, input.approverId, input.via ?? null, input.bindingHash],
+      );
+      if (insertResult.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return { kind: 'duplicate_vote' };
+      }
+
+      // Append quorum_vote audit event inside the same transaction.
+      await appendAuditEvent(client, {
+        actionRunId: run.id,
+        eventType: 'quorum_vote',
+        actorId: input.approverId,
+        toolName: run.tool_name,
+        payloadHash: run.payload_hash,
+        metadata: { approver_id: input.approverId, ...(input.via ? { via: input.via } : {}) },
+      }, config.auditHmacKeys, clock);
+
+      // Count votes so far (includes the one just inserted).
+      const { rows: countRows } = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
+        [run.id],
+      );
+      const votesSoFar = Number(countRows[0]!.cnt);
+
+      if (votesSoFar >= run.quorum_threshold) {
+        // Threshold met: apply the approve event in the same transaction.
+        // applyEventTx does its own SELECT; re-locking the same row in the same
+        // transaction is safe in PostgreSQL (idempotent row lock).
+        const applyResult = await applyEventTx(
+          client, run.id,
+          { type: 'approve', approverId: input.approverId, payloadHash: input.bindingHash },
+          config,
+          {},
+          undefined,
+          clock,
+        );
+        if (!applyResult.ok) {
+          if (applyResult.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) {
+            await client.query('ROLLBACK');
+            return { kind: 'self_approval_forbidden' };
+          }
+          await client.query('ROLLBACK');
+          return { kind: 'conflict', reason: applyResult.reason };
+        }
+        await client.query('COMMIT');
+        writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
+          logger.error({ correlationId: run.correlation_id, err: err }, 'writeReceipt: unexpected error');
+        });
+        return { kind: 'approved' };
+      }
+
+      await client.query('COMMIT');
+      return { kind: 'vote_recorded', votesSoFar, quorumThreshold: run.quorum_threshold };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  });
 }
 
 async function getRunResult(
@@ -721,22 +701,21 @@ async function appendReceiptFailedEvent(
   approverId: string,
   errorMessage: string,
 ): Promise<void> {
-  const client: PoolClient = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await appendAuditEvent(client, {
-      actionRunId: run.id,
-      eventType: 'receipt_write_failed',
-      actorId: approverId,
-      toolName: run.tool_name,
-      payloadHash: run.payload_hash,
-      metadata: { error: errorMessage },
-    }, config.auditHmacKeys);
-    await client.query('COMMIT');
-  } catch (auditErr) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    logger.error({ runId: run.id, err: auditErr }, 'appendReceiptFailedEvent: audit write also failed');
-  } finally {
-    client.release();
-  }
+  return withClient(pool, async (client: PoolClient) => {
+    try {
+      await client.query('BEGIN');
+      await appendAuditEvent(client, {
+        actionRunId: run.id,
+        eventType: 'receipt_write_failed',
+        actorId: approverId,
+        toolName: run.tool_name,
+        payloadHash: run.payload_hash,
+        metadata: { error: errorMessage },
+      }, config.auditHmacKeys);
+      await client.query('COMMIT');
+    } catch (auditErr) {
+      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      logger.error({ runId: run.id, err: auditErr }, 'appendReceiptFailedEvent: audit write also failed');
+    }
+  });
 }

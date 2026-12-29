@@ -1,7 +1,8 @@
+import { performance } from 'node:perf_hooks';
 import type { Pool } from 'pg';
 import type { ToolCatalog } from '@gateway/tools/registry';
 import type { GitHubConnector } from '@gateway/connectors/types';
-import { claimAndRun, type ExecutorConfig } from './worker';
+import { claimAndRun, OutcomeQueue, type ExecutorConfig } from './worker';
 import { isUnavailableError } from '@gateway/db/pool';
 import { logger } from '@gateway/logger';
 
@@ -15,41 +16,95 @@ export interface ExecutorCreateConfig extends ExecutorConfig {
   executorBatchSize: number;
 }
 
+/** Longest wait between polls while the database is unavailable. */
+export const EXECUTOR_MAX_BACKOFF_MS = 30_000;
+/** On shutdown, how long to keep trying to record queued outcomes. */
+export const EXECUTOR_SHUTDOWN_FLUSH_MS = 5_000;
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
 export function createExecutor(
   pool: Pool,
   config: ExecutorCreateConfig,
   catalog: ToolCatalog,
   connector: GitHubConnector,
+  opts: { shutdownFlushMs?: number } = {},
 ): Executor {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopping = false;
   let inFlight: Promise<void> | null = null;
+  let delay = config.executorPollMs;
+  let unavailableSince: number | null = null;
+  const queue = new OutcomeQueue();
+
+  /** Backs off while the database is unavailable; one log line when that starts and one when it ends. */
+  function noteDatabase(available: boolean): void {
+    if (available) {
+      if (unavailableSince !== null) {
+        logger.info({ step: 'executor', unavailable_ms: Math.round(performance.now() - unavailableSince) }, 'executor: database available again');
+        unavailableSince = null;
+      }
+      delay = config.executorPollMs;
+      return;
+    }
+    if (unavailableSince === null) {
+      unavailableSince = performance.now();
+      logger.warn({ step: 'executor' }, 'executor: database unavailable; backing off');
+    }
+    delay = Math.min(delay * 2, EXECUTOR_MAX_BACKOFF_MS);
+  }
 
   async function runOnce(): Promise<void> {
+    // Outcomes we already know come first. No new claims while any is unrecorded:
+    // the database is unavailable, and the queue stays small.
+    if (queue.size > 0 && !(await queue.flush(pool, config, catalog))) {
+      noteDatabase(false);
+      return;
+    }
+
     // Process up to batchSize runs per poll cycle, sequentially to bound DB load.
     const failedIds: string[] = [];
+    let available = true;
     for (let i = 0; i < config.executorBatchSize; i++) {
       if (stopping) break;
       try {
-        const found = await claimAndRun(pool, config, catalog, connector, failedIds);
+        const found = await claimAndRun(pool, config, catalog, connector, failedIds, queue);
         if (!found) break;
       } catch (err) {
-        if (isUnavailableError(err)) break;
+        if (isUnavailableError(err)) { available = false; break; }
         logger.error({ step: 'executor_claim_run', err }, 'executor: claim and run failed');
       }
     }
+    noteDatabase(available && queue.size === 0);
   }
 
   function scheduleNext(): void {
     if (stopping) return;
     timer = setTimeout(() => {
       timer = null;
-      inFlight = runOnce().finally(() => {
-        inFlight = null;
-        scheduleNext();
-      });
-    }, config.executorPollMs);
+      inFlight = runOnce()
+        .catch((err: unknown) => { logger.error({ step: 'executor', err }, 'executor: poll failed'); })
+        .finally(() => {
+          inFlight = null;
+          scheduleNext();
+        });
+    }, delay);
     if (timer.unref) timer.unref();
+  }
+
+  /** Shutdown: keep trying to record queued outcomes for a bounded time, then name what is left. */
+  async function flushOnShutdown(): Promise<void> {
+    const deadline = performance.now() + (opts.shutdownFlushMs ?? EXECUTOR_SHUTDOWN_FLUSH_MS);
+    while (queue.size > 0) {
+      const left = deadline - performance.now();
+      if (left <= 0) break;
+      const done = await Promise.race([queue.flush(pool, config, catalog), sleep(left).then(() => false)]);
+      if (!done && queue.size > 0) await sleep(Math.min(250, Math.max(0, deadline - performance.now())));
+    }
+    if (queue.size > 0) {
+      logger.warn({ step: 'executor_shutdown', run_ids: queue.runIds() },
+        'executor: shutting down with outcomes not recorded; runs still executing under these claims will be marked outcome_unknown by the stale sweeper');
+    }
   }
 
   return {
@@ -57,13 +112,14 @@ export function createExecutor(
       scheduleNext();
     },
 
-    stop(): Promise<void> {
+    async stop(): Promise<void> {
       stopping = true;
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
-      return inFlight ?? Promise.resolve();
+      if (inFlight) await inFlight;
+      await flushOnShutdown();
     },
   };
 }

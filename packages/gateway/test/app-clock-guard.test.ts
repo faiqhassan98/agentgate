@@ -27,7 +27,7 @@ const ALLOWLIST: ReadonlyArray<string> = [
 
   // Receipt writer — converting the DB-returned created_at timestamp to ISO 8601.
   // This is I/O parsing (pg returns a Date from TIMESTAMPTZ), not an app-clock call.
-  'services/ApprovalService.ts:new Date(ev.created_at)',
+  'receipt/repair.ts:new Date(src.event.createdAt)',
 
   // EvidenceService — parsing DB-returned audit event created_at to ISO 8601 (I/O parsing).
   'services/EvidenceService.ts:new Date(r.created_at)',

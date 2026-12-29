@@ -23,6 +23,7 @@ import { openSync, writeSync, closeSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
+import { isUnavailableError, withClient } from '../db/pool';
 import type { KeyRing } from '../config';
 import { GENESIS_HASH } from '../audit/chain';
 import { appendAuditEvent } from '../audit/writer';
@@ -414,50 +415,50 @@ async function main(): Promise<void> {
   }
 
   const pool = new Pool({ connectionString: dbUrl, max: 1 });
-  let client: PoolClient;
+  // A connection that dies while idle in the pool must not crash the CLI.
+  pool.on('error', () => { /* ignore */ });
+  let connected = false;
   try {
-    client = await pool.connect();
+    await withClient(pool, async (client: PoolClient) => {
+      connected = true;
+      switch (parsed.cmd) {
+        case 'create':
+          await cmdCreate(client, parsed.id, parsed.role, pepper!, keyRing!, parsed.displayName, parsed.tokenFile);
+          break;
+        case 'rotate':
+          await cmdRotate(client, parsed.id, pepper!, keyRing!, parsed.tokenFile);
+          break;
+        case 'commit':
+          await cmdCommit(client, parsed.id, keyRing!);
+          break;
+        case 'disable':
+          await cmdDisable(client, parsed.id, keyRing!);
+          break;
+        case 'list':
+          await cmdList(client);
+          break;
+      }
+    });
   } catch (err) {
-    process.stderr.write(`Connection failed: ${(err as Error).message}\n`);
     await pool.end().catch(() => { /* ignore */ });
-    process.exit(2);
-    return;
-  }
-
-  try {
-    switch (parsed.cmd) {
-      case 'create':
-        await cmdCreate(client, parsed.id, parsed.role, pepper!, keyRing!, parsed.displayName, parsed.tokenFile);
-        break;
-      case 'rotate':
-        await cmdRotate(client, parsed.id, pepper!, keyRing!, parsed.tokenFile);
-        break;
-      case 'commit':
-        await cmdCommit(client, parsed.id, keyRing!);
-        break;
-      case 'disable':
-        await cmdDisable(client, parsed.id, keyRing!);
-        break;
-      case 'list':
-        await cmdList(client);
-        break;
+    if (!connected) {
+      process.stderr.write(`Connection failed: ${(err as Error).message}\n`);
+      process.exit(2);
+      return;
     }
-  } catch (err) {
     if (err instanceof IdentityOpError || isConstraintError(err)) {
       process.stderr.write((err as Error).message + '\n');
-      client.release();
-      await pool.end().catch(() => { /* ignore */ });
       process.exit(1);
       return;
     }
     process.stderr.write(`Error: ${(err as Error).message}\n`);
-    client.release();
-    await pool.end().catch(() => { /* ignore */ });
+    if (isUnavailableError(err)) {
+      process.stderr.write('The database connection was lost, so the change may or may not have been applied. Run "list" to check.\n');
+    }
     process.exit(2);
     return;
   }
 
-  client.release();
   await pool.end();
 }
 
