@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, beforeEach, afterEach } from 'vitest';
 import { SWRConfig } from 'swr';
@@ -239,6 +239,46 @@ describe('verify receipt', () => {
     expect(scope).toHaveTextContent(/doesn’t show the gateway is honest: the key, the receipt and the audit trail all come from this gateway/);
     await waitFor(() => expect(sec.querySelector('[data-receipt-key-fingerprint]')).toHaveTextContent(/^SHA-256 [0-9a-f]{4}/));
     expect(within(sec).getByRole('link', { name: 'System health' })).toHaveAttribute('href', '/system');
+  });
+
+  it('a normal receipt says it was signed at decision time, and lists nothing as unverified', async () => {
+    const { sec } = await verify();
+    await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'verified'));
+    expect(sec.querySelector('[data-receipt-origin]')).toHaveAttribute('data-receipt-origin', 'decision');
+    expect(sec.querySelector('[data-receipt-unverified]')).toBeNull();
+  });
+
+  it('a receipt signed later by receipt repair: still verified, and says so (repaired_at is signed content)', async () => {
+    const r = V('repaired');
+    receiptRes = () => json(200, { receipt: r.receipt, signature: r.signature });
+    const { sec } = await verify();
+    await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'verified'));
+    const o = sec.querySelector('[data-receipt-origin]');
+    expect(o).toHaveAttribute('data-receipt-origin', 'repaired');
+    expect(o).toHaveTextContent(/^Later, by receipt repair, at /);
+    expect(o?.querySelector('time')).toHaveAttribute('dateTime', '2026-12-26T12:30:00.000Z');
+    expect(sec.querySelector('[data-receipt-unverified]')).toBeNull();
+  });
+
+  it('a backfilled receipt: verified, repaired, and names the fields it could not prove', async () => {
+    const r = V('repaired_backfill');
+    receiptRes = () => json(200, { receipt: r.receipt, signature: r.signature });
+    const { sec } = await verify();
+    await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'verified'));
+    expect(sec.querySelector('[data-receipt-origin]')).toHaveAttribute('data-receipt-origin', 'repaired');
+    const u = sec.querySelector('[data-receipt-unverified]');
+    expect(u).toHaveTextContent('quorum threshold, time limit (TTL)');
+  });
+
+  it('the repair mark or the unverified list removed: the signature fails', async () => {
+    for (const name of ['tampered_repair_mark_removed', 'tampered_unverified_removed']) {
+      const t = V(name);
+      receiptRes = () => json(200, { receipt: t.receipt, signature: t.signature });
+      const { sec } = await verify();
+      await waitFor(() => expect(result(sec)).toHaveAttribute('data-receipt-result', 'failed'));
+      expect(checkStatus(sec)['signature']).toBe('fail');
+      cleanup();
+    }
   });
 
   it('M2: signed with a key the gateway doesn’t publish: says it can’t be checked, never that the gateway publishes it', async () => {

@@ -17,6 +17,7 @@
  * uncaught exception, and verify-chain passes.
  */
 import { spawn } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,6 +30,7 @@ import { DIST_DIR, startGateway, waitFor, type GatewayProcess } from './helpers/
 import { runVerify } from '../src/cli/verify-chain';
 import { makeKeyRing } from '../src/config';
 import { verifyReceiptSig } from '../src/receipt/signer';
+import { repairMissingReceipts, type RepairContext } from '../src/receipt/repair';
 import type { ApprovalReceipt } from '../src/receipt/types';
 
 jest.setTimeout(90_000);
@@ -54,6 +56,8 @@ const gateways = new Map<string, GatewayProcess>();
 const gatewayEnv = new Map<string, NodeJS.ProcessEnv>();
 const proxies = new Map<string, PgProxy>();
 const faults = new FaultSwitch();
+/** Appended to the gateways' DATABASE_URL (the stall tests set a short statement_timeout). */
+let appUrlQuery = '';
 
 function baseEnv(): NodeJS.ProcessEnv {
   return {
@@ -78,7 +82,7 @@ async function startInstance(name: string, env: NodeJS.ProcessEnv = {}): Promise
     proxies.set(name, proxy);
   }
   const u = new URL(DB_URL);
-  const appUrl = proxy.url(`postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`);
+  const appUrl = proxy.url(`postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}${appUrlQuery}`);
   const gw = await startGateway(name, { ...baseEnv(), DATABASE_URL: appUrl, ...env });
   gateways.set(name, gw);
   gatewayEnv.set(name, env);
@@ -120,7 +124,12 @@ async function databaseDown(): Promise<void> {
 }
 
 function databaseUp(): void {
-  for (const p of proxies.values()) p.restore();
+  for (const p of proxies.values()) { p.restore(); p.unstall(); }
+}
+
+/** A silent network stall: nothing is forwarded either way, nothing is closed. */
+function networkStall(): void {
+  for (const p of proxies.values()) p.stall();
 }
 
 /** Holds the audit chain-head row lock, so any transaction that writes an audit event waits. */
@@ -505,8 +514,121 @@ describe('executor: two instances against one database', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+describe('silent network stall: the proxy stops forwarding but closes nothing', () => {
+  // statement_timeout 1 s for the gateways' sessions: their client-side query
+  // timeout is then 6 s (statement_timeout + 5 s), so a stall is noticed quickly.
+  beforeAll(async () => {
+    appUrlQuery = `?options=${encodeURIComponent('-c statement_timeout=1000')}`;
+    await freshWorld(['A', 'B'], { TTL_DEFAULT_SECONDS: '6' });
+  });
+  afterAll(() => { appUrlQuery = ''; });
+
+  it('the gateways derive the client-side query timeout from the session statement_timeout', () => {
+    for (const gw of gateways.values()) {
+      expect(gw.stdout()).toContain('"statement_timeout_ms":1000,"query_timeout_ms":6000');
+    }
+  });
+
+  it('a request stalled mid-transaction gets 503 + Retry-After after the query timeout; a retry makes exactly one run', async () => {
+    const A = gateways.get('A')!;
+    const fired = faults.arm({ kind: 'marker', marker: 'INSERT INTO action_runs', stall: true });
+    const t0 = performance.now();
+    const r = await propose(A, 'stall-req');
+    const took = performance.now() - t0;
+    await fired;
+    expect(r.status).toBe(503);
+    expect(r.retryAfter).toBe('1');
+    expect(took).toBeGreaterThan(5_000);
+    expect(took).toBeLessThan(15_000);
+    expect(A.exit()).toBeNull();
+
+    const retry = await propose(A, 'stall-req');
+    expect(retry.status).toBe(202);
+    const { rows } = await admin.query('SELECT 1 FROM action_runs WHERE idempotency_key = $1', ['stall-req']);
+    expect(rows).toHaveLength(1);
+    await waitState(retry.json['correlation_id'] as string, 'expired'); // TTL 6 s
+    await expectHealthyAfterwards();
+  });
+
+  it('claim COMMIT stalled before it reaches Postgres: the claim is rolled back, the run is claimed again and called exactly once', async () => {
+    const fired = faults.arm({ kind: 'commit', landed: false, marker: 'execution_claimed_at = clock_timestamp()', stall: true });
+    const id = await proposeApproved(gateways.get('A')!, 'stall-claim-not-landed');
+    await fired;
+    await waitState(id, 'executed');
+    expect(githubCalls('stall-claim-not-landed')).toHaveLength(1);
+    expect(await eventCount(id, 'executing')).toBe(1);
+    await expectHealthyAfterwards();
+  });
+
+  it('claim COMMIT lands but the reply stalls: never called; recorded as failed NOT_EXECUTED', async () => {
+    const fired = faults.arm({ kind: 'commit', landed: true, marker: 'execution_claimed_at = clock_timestamp()', stall: true });
+    const id = await proposeApproved(gateways.get('B')!, 'stall-claim-landed');
+    await fired;
+    await waitState(id, 'failed');
+    expect(await lastReason(id)).toBe('NOT_EXECUTED');
+    await sleep(1_500);
+    expect(githubCalls('stall-claim-landed')).toHaveLength(0);
+    expect(await eventCount(id, 'failed')).toBe(1);
+    await expectHealthyAfterwards();
+  });
+
+  it('result COMMIT lands but the reply stalls: one executed event, nothing written twice', async () => {
+    const fired = faults.arm({ kind: 'commit', landed: true, marker: 'SET execution_result', stall: true });
+    const id = await proposeApproved(gateways.get('B')!, 'stall-record-landed');
+    await fired;
+    await waitState(id, 'executed');
+    await sleep(8_000); // the stalled COMMIT times out (6 s); the retry must change nothing
+    expect(githubCalls('stall-record-landed')).toHaveLength(1);
+    expect(await eventCount(id, 'executed')).toBe(1);
+    await expectHealthyAfterwards();
+  });
+
+  it('result COMMIT stalled before it reaches Postgres: the result is recorded by the retry', async () => {
+    const fired = faults.arm({ kind: 'commit', landed: false, marker: 'SET execution_result', stall: true });
+    const id = await proposeApproved(gateways.get('A')!, 'stall-record-not-landed');
+    await fired;
+    await waitState(id, 'executed');
+    expect(githubCalls('stall-record-not-landed')).toHaveLength(1);
+    expect(await eventCount(id, 'executed')).toBe(1);
+    await expectHealthyAfterwards();
+  });
+
+  it('whole network stalled (executor, sweeper, requests): 503s, no crash; it recovers and expires the run once', async () => {
+    const A = gateways.get('A')!;
+    const p = await propose(A, 'stall-all');
+    expect(p.status).toBe(202);
+    const id = p.json['correlation_id'] as string;
+    networkStall();
+    const t0 = performance.now();
+    const during = await call(A, 'GET', '/audit', APPROVER_TOKEN);
+    expect(during.status).toBe(503);
+    expect(performance.now() - t0).toBeLessThan(15_000);
+    expect((await call(A, 'GET', '/health')).status).toBe(200);
+    await sleep(8_000); // TTL (6 s) passes while stalled: the sweeper's expiry can't get through
+    for (const gw of gateways.values()) expect(gw.exit()).toBeNull();
+    expect(await stateOf(id)).toBe('pending_approval');
+
+    databaseUp();
+    await waitState(id, 'expired', 45_000);
+    expect(await eventCount(id, 'expired')).toBe(1);
+    await waitFor('/ready', async () => (await call(A, 'GET', '/ready')).status === 200, 30_000);
+    await expectHealthyAfterwards();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 describe('approval receipts', () => {
   beforeAll(async () => { await freshWorld(['A', 'B']); });
+
+  /** The gateways' repair context, for in-process repair with the minimum age off. */
+  function repairCtx(): RepairContext {
+    return {
+      auditKeys: makeKeyRing(AUDIT_KEY, 'k1'),
+      receiptKeys: makeKeyRing({ privateKey: RECEIPT_PRIV, publicKey: RECEIPT_PUB }, 'rk1'),
+      payloadKeys: makeKeyRing(Buffer.from('d'.repeat(64), 'hex'), 'k1'),
+      identityMode: 'env', approverId: APPROVER_ID,
+    };
+  }
 
   async function receipts(id: string): Promise<Array<{ receipt_json: ApprovalReceipt; signature: string }>> {
     const { rows } = await admin.query<{ receipt_json: ApprovalReceipt; signature: string }>(
@@ -514,7 +636,7 @@ describe('approval receipts', () => {
     return rows;
   }
 
-  it('approval commits but the reply is 503: a retry answers INVALID_TRANSITION, the run is approved, and the receipt is repaired once', async () => {
+  it('approval commits but the reply is 503: a retry answers INVALID_TRANSITION, the run is approved; the fresh gap is left alone, then repaired once', async () => {
     const A = gateways.get('A')!;
     // A normal approval, for comparison.
     const normalId = await proposeApproved(A, 'receipt-normal');
@@ -533,12 +655,27 @@ describe('approval receipts', () => {
     expect(retry.json).toEqual({ error: 'INVALID_TRANSITION' });
     await waitState(run.id, 'executed');
 
-    // Both instances' sweepers race to repair it: exactly one receipt.
-    await waitFor('repaired receipt', async () => (await receipts(run.id)).length === 1, 20_000);
-    await sleep(2_500);
+    // The decision is fresh: both instances' sweepers (1 s interval) leave it to the
+    // normal path for RECEIPT_REPAIR_MIN_AGE_SECONDS, so they never race it.
+    await sleep(3_000);
+    expect(await receipts(run.id)).toHaveLength(0);
+
+    // Past the minimum age (here: switched off in process), repairs racing from two pools store it once.
+    const ctx = repairCtx();
+    const other = new Pool({ connectionString: DB_URL, max: 2 });
+    try {
+      const stats = await Promise.all([
+        repairMissingReceipts(admin, ctx, 100, { minAgeSeconds: 0 }),
+        repairMissingReceipts(other, ctx, 100, { minAgeSeconds: 0 }),
+      ]);
+      expect(stats.reduce((n, x) => n + x.stored, 0)).toBe(1);
+    } finally {
+      await other.end();
+    }
+    expect(await receipts(run.id)).toHaveLength(1);
     const [repaired] = await receipts(run.id);
     const [normal] = await receipts(normalId);
-    expect(Object.keys(repaired!.receipt_json).sort()).toEqual(Object.keys(normal!.receipt_json).sort());
+    expect(Object.keys(repaired!.receipt_json).sort()).toEqual([...Object.keys(normal!.receipt_json), 'repaired_at'].sort());
     expect(verifyReceiptSig(repaired!.receipt_json, repaired!.signature, RECEIPT_PUB)).toBe(true);
 
     const { rows: ev } = await admin.query<{ seq_no: string; event_hash: string; actor_id: string }>(
@@ -552,8 +689,8 @@ describe('approval receipts', () => {
     await expectHealthyAfterwards();
   });
 
-  it('two instances starting at once repair a missing receipt exactly once', async () => {
-    // A decision with no receipt: made by an instance without receipt signing.
+  it('decisions made while signing was off are not repaired by instances that start with signing on', async () => {
+    // A decision with no receipt: made by an instance without receipt signing (no receipt marker).
     await stopAll();
     await startInstance('C', { RECEIPT_SIGNING_KEYS: '', RECEIPT_SIGNING_ACTIVE_KEY_ID: '', EXECUTOR_ENABLED: 'false' });
     const C = gateways.get('C')!;
@@ -565,14 +702,19 @@ describe('approval receipts', () => {
     await C.stop('SIGTERM');
     gateways.delete('C');
 
-    // Long sweep interval: only the startup step can create them.
-    await Promise.all(['D', 'E'].map(n => startInstance(n, { EXPIRY_SWEEP_INTERVAL_MS: '3600000' })));
-    await waitFor('receipts', async () => (await receipts(id)).length === 1 && (await receipts(rejected.id)).length === 1);
-    await sleep(1_000);
-    expect(await receipts(id)).toHaveLength(1);
-    const [rej] = await receipts(rejected.id);
-    expect(rej!.receipt_json).toMatchObject({ decision: 'rejected', approver_id: APPROVER_ID });
+    // Two instances with signing on start at once. Their startup repair and sweepers
+    // leave unmarked decisions alone: only the repair-receipts CLI backfills those.
+    await Promise.all(['D', 'E'].map(n => startInstance(n)));
     await waitState(id, 'executed');
+    await sleep(3_000);
+    expect(await receipts(id)).toHaveLength(0);
+    expect(await receipts(rejected.id)).toHaveLength(0);
+    for (const n of ['D', 'E']) {
+      expect(gateways.get(n)!.stdout()).not.toContain('receipt_repair');
+    }
+    // Not because they are fresh: with the minimum age off they are still left alone.
+    expect(await repairMissingReceipts(admin, repairCtx(), 100, { minAgeSeconds: 0 })).toEqual({ examined: 0, stored: 0 });
+    expect(await receipts(id)).toHaveLength(0);
     await expectHealthyAfterwards();
   });
 });

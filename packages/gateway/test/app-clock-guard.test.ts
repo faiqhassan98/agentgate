@@ -17,17 +17,18 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // systemClock definition — the clock abstraction itself must be allowed to call new Date().
   'clock/index.ts:new Date()',
 
-  // Row-parsing in audit/writer.ts loadChain — parsing a DB timestamp string to Date
-  // so it can be re-serialised as ISO 8601. This is I/O parsing, not an app-clock call.
-  'audit/writer.ts:new Date(r.created_at)',
-
-  // Same pattern in the verify-chain CLI — pg returns created_at as a Date object;
-  // converting it to ISO 8601 is I/O parsing, not an app-clock call.
-  'cli/verify-chain.ts:new Date(r.created_at)',
+  // Row-parsing in audit/chain.ts chainedEventFromRow (used by writer.ts loadChain, the
+  // verify-chain CLI and receipt repair) — pg returns created_at as a Date object; converting
+  // it to ISO 8601 is I/O parsing, not an app-clock call.
+  'audit/chain.ts:new Date(r.created_at)',
 
   // Receipt writer — converting the DB-returned created_at timestamp to ISO 8601.
   // This is I/O parsing (pg returns a Date from TIMESTAMPTZ), not an app-clock call.
   'receipt/repair.ts:new Date(src.event.createdAt)',
+  // Parses the decision event's stored created_at (a DB timestamp), not "now".
+  'receipt/repair.ts:new Date(d.createdAt)',
+  // Parses an operator's --since/--until argument, not "now".
+  'cli/repair-receipts.ts:new Date(v)',
 
   // EvidenceService — parsing DB-returned audit event created_at to ISO 8601 (I/O parsing).
   'services/EvidenceService.ts:new Date(r.created_at)',

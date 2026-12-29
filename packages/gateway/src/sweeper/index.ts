@@ -5,17 +5,15 @@ import { applyEventTx, type ApplyResult } from '../state-machine/repository';
 import type { RepoConfig } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
 import { logger } from '../logger';
-import type { KeyRing } from '../config';
-import type { ReceiptKeyPair } from '../receipt/signer';
-import { repairMissingReceipts } from '../receipt/repair';
+import { repairMissingReceipts, type RepairContext } from '../receipt/repair';
 
 export interface SweeperConfig {
   sweeperIntervalMs: number;
   sweeperBatchSize: number;
   executingStaleSeconds: number;
   retentionDays: number;
-  /** When set, each cycle also creates approval receipts missing for recorded decisions. */
-  receiptSigningKeys?: KeyRing<ReceiptKeyPair>;
+  /** When set (receipt signing on), each cycle also signs the receipts missing for provable decisions. */
+  receiptRepair?: RepairContext;
 }
 
 export interface Sweeper {
@@ -57,7 +55,7 @@ export function createSweeper(
       ['sweepExpiredApprovals', async () => { stats.expired = await sweepExpiredApprovals(pool, config, isStopping); }],
       ['sweepNeverClaimed', async () => { stats.notExecuted = await sweepNeverClaimed(pool, config, isStopping); }],
       ['sweepStaleExecuting', async () => { stats.staled = await sweepStaleExecuting(pool, config, isStopping); }],
-      ['repairMissingReceipts', async () => { stats.receiptsRepaired = await repairMissingReceipts(pool, config.receiptSigningKeys, config.sweeperBatchSize); }],
+      ['repairMissingReceipts', async () => { stats.receiptsRepaired = (await repairMissingReceipts(pool, config.receiptRepair, config.sweeperBatchSize)).stored; }],
       ['purgeExpiredOutputs', async () => { stats.outputsPurged = await purgeExpiredOutputs(pool, config.sweeperBatchSize, isStopping); }],
       ['purgeRateCap', async () => { stats.rateCapPurged = await purgeRateCap(pool, config.sweeperBatchSize, isStopping); }],
       ['purgeTerminalRuns', async () => { stats.runsPurged = await purgeTerminalRuns(pool, config.retentionDays, config.sweeperBatchSize, isStopping); }],

@@ -13,7 +13,8 @@ import type { IdentityProvider } from './auth/identity';
 import { logger } from './logger';
 import { installProcessHandlers } from './logging/process';
 import { safePath } from './logging/serializeError';
-import { repairMissingReceipts } from './receipt/repair';
+import { repairContext, repairMissingReceipts } from './receipt/repair';
+import { gatewayPoolOptions } from './db/pool';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -33,25 +34,27 @@ export async function main(): Promise<void> {
   logger.info({ catalog_version: catalog.version.slice(0, 12), path: safePath(catalogPath) }, 'tool catalog loaded');
   catalog.catalog.warnIfMissingAllowlist();
 
-  const pool = new Pool({ connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000 });
-
-  // An idle pooled connection died (Postgres restart, failover, admin terminate). pg-pool has
-  // already dropped it and opens a new one when needed; checked-out clients are covered by withClient.
-  pool.on('error', err => logger.warn({ err }, 'idle database connection lost'));
-
   // statement_timeout and lock_timeout are set at role level via migration 007_role_timeouts.sql;
-  // no per-session SET hook needed.
-
+  // no per-session SET hook needed. The role (and its statement_timeout) is read once, on a
+  // short-lived probe pool: the gateway pool's client-side query timeout is derived from it.
   let rolsuper: boolean;
+  let statementTimeoutMs: number;
+  const probe = new Pool({ connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 5000 });
+  probe.on('error', () => { /* reported by the query below */ });
   try {
-    const { rows } = await pool.query<{ rolsuper: boolean }>(
-      'SELECT rolsuper FROM pg_roles WHERE rolname = current_user',
+    const { rows } = await probe.query<{ rolsuper: boolean; statement_timeout_ms: string | null }>(
+      `SELECT rolsuper,
+              (SELECT setting FROM pg_settings WHERE name = 'statement_timeout') AS statement_timeout_ms
+         FROM pg_roles WHERE rolname = current_user`,
     );
     rolsuper = rows[0]?.rolsuper ?? false;
+    statementTimeoutMs = Number(rows[0]?.statement_timeout_ms ?? 0);
   } catch (err) {
     logger.fatal({ err }, 'could not verify DB role');
     process.exit(1);
     return; // unreachable; keeps TypeScript happy
+  } finally {
+    await probe.end().catch(() => { /* ignore */ });
   }
 
   if (rolsuper) {
@@ -59,6 +62,24 @@ export async function main(): Promise<void> {
     process.exit(1);
     return; // unreachable
   }
+
+  let netOptions: ReturnType<typeof gatewayPoolOptions>;
+  try {
+    netOptions = gatewayPoolOptions(statementTimeoutMs);
+  } catch (err) {
+    logger.fatal({ err }, 'database role is not safe to run with');
+    process.exit(1);
+    return; // unreachable
+  }
+
+  const pool = new Pool({
+    connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000, ...netOptions,
+  });
+  logger.info({ statement_timeout_ms: statementTimeoutMs, query_timeout_ms: netOptions.query_timeout }, 'database pool ready');
+
+  // An idle pooled connection died (Postgres restart, failover, admin terminate). pg-pool has
+  // already dropped it and opens a new one when needed; checked-out clients are covered by withClient.
+  pool.on('error', err => logger.warn({ err }, 'idle database connection lost'));
 
   // Record this catalog version if it's new. ON CONFLICT DO NOTHING is safe
   // because tool_catalogs is append-only and version is the PK.
@@ -76,19 +97,20 @@ export async function main(): Promise<void> {
 
   // Approve/reject decisions whose receipt was never written (the database or the gateway went
   // away right after the decision committed). Safe on any number of instances at once.
+  const receiptRepair = repairContext(config);
   try {
     let repaired = 0;
     for (let i = 0; i < 20; i++) {
-      const n = await repairMissingReceipts(pool, config.receiptSigningKeys, config.sweeperBatchSize);
-      repaired += n;
-      if (n < config.sweeperBatchSize) break;
+      const { examined, stored } = await repairMissingReceipts(pool, receiptRepair, config.sweeperBatchSize);
+      repaired += stored;
+      if (examined < config.sweeperBatchSize) break; // no more (refused ones are left out of the next call)
     }
     if (repaired > 0) logger.info({ step: 'receipt_repair', repaired }, 'missing approval receipts created');
   } catch (err) {
     logger.warn({ step: 'receipt_repair', err }, 'could not create missing approval receipts at startup; the sweeper retries');
   }
 
-  const sweeper = createSweeper(pool, config);
+  const sweeper = createSweeper(pool, { ...config, receiptRepair });
   sweeper.start();
 
   let executor: Executor | undefined;

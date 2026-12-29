@@ -4,8 +4,14 @@
  *  - cut():     destroys every open connection and refuses new ones, like a
  *               Postgres restart or failover in progress;
  *  - restore(): accepts connections again.
+ *  - stall():   a silent network stall: stops forwarding in both directions
+ *               but closes nothing; new connections are accepted and then
+ *               get no bytes either. Only the client's own timeouts notice.
+ *  - unstall(): new connections work again. Stalled ones stay stalled (dead
+ *               to the client, which must time them out itself).
  *  - faults:    one-shot faults that fire on a COMMIT (or on a marker), so a
  *               test can lose the connection exactly before or after COMMIT.
+ *               With stall: true the connection is frozen instead of closed.
  *
  * Several proxies can share one FaultSwitch: a fault then fires once, on
  * whichever proxied connection reaches it first.
@@ -20,9 +26,9 @@ import { createServer, connect, type Server, type Socket } from 'node:net';
 export type Fault =
   /** Lose the connection at COMMIT. landed=true: Postgres commits, the client never hears back.
    *  landed=false: the COMMIT never reaches Postgres, which rolls the transaction back. */
-  | { kind: 'commit'; landed: boolean; marker?: string }
-  /** Drop the connection as soon as the client sends SQL containing marker. */
-  | { kind: 'marker'; marker: string };
+  | { kind: 'commit'; landed: boolean; marker?: string; stall?: boolean }
+  /** Drop the connection as soon as the client sends SQL containing marker (it never reaches Postgres). */
+  | { kind: 'marker'; marker: string; stall?: boolean };
 
 export class FaultSwitch {
   private fault: Fault | null = null;
@@ -52,12 +58,13 @@ export class FaultSwitch {
 const COMMIT = Buffer.from('COMMIT\0');
 const ROLLBACK = Buffer.from('ROLLBACK\0');
 
-interface Pair { client: Socket; upstream: Socket; sql: string; killOnReply: boolean }
+interface Pair { client: Socket; upstream: Socket | null; sql: string; killOnReply: boolean; frozen: boolean }
 
 export class PgProxy {
   private server: Server | null = null;
   private readonly pairs = new Set<Pair>();
   private down = false;
+  private stalled = false;
   port = 0;
   /** Connections accepted so far (a reconnect shows up as a new one). */
   accepted = 0;
@@ -91,6 +98,16 @@ export class PgProxy {
 
   restore(): void { this.down = false; }
 
+  stall(): void {
+    this.stalled = true;
+    for (const p of this.pairs) p.frozen = true;
+  }
+
+  unstall(): void { this.stalled = false; }
+
+  /** Connections frozen by stall() or a stall fault that the client has not closed yet. */
+  get frozen(): number { return [...this.pairs].filter(p => p.frozen).length; }
+
   get open(): number { return this.pairs.size; }
 
   async close(): Promise<void> {
@@ -101,20 +118,27 @@ export class PgProxy {
   private drop(p: Pair): void {
     this.pairs.delete(p);
     p.client.destroy();
-    p.upstream.destroy();
+    p.upstream?.destroy();
   }
 
   private onConnection(client: Socket): void {
     client.on('error', () => { /* the gateway side went away */ });
     if (this.down) { client.destroy(); return; }
     this.accepted++;
+    if (this.stalled) {
+      // Accepted, then silence: the startup packet is never answered.
+      const p: Pair = { client, upstream: null, sql: '', killOnReply: false, frozen: true };
+      this.pairs.add(p);
+      client.on('close', () => { if (this.pairs.has(p)) this.drop(p); });
+      return;
+    }
     const upstream = connect(this.target.port, this.target.host);
     upstream.on('error', () => { /* Postgres side went away */ });
-    const p: Pair = { client, upstream, sql: '', killOnReply: false };
+    const p: Pair = { client, upstream, sql: '', killOnReply: false, frozen: false };
     this.pairs.add(p);
 
     client.on('data', (chunk: Buffer) => {
-      if (!this.pairs.has(p)) return;
+      if (!this.pairs.has(p) || p.frozen) return;
       const isCommit = chunk.includes(COMMIT);
       const text = chunk.toString('latin1');
       const f = this.faults.take(fault =>
@@ -122,14 +146,25 @@ export class PgProxy {
           ? text.includes(fault.marker)
           : isCommit && (fault.marker === undefined || p.sql.includes(fault.marker)),
       );
-      if (f?.kind === 'marker' || (f?.kind === 'commit' && !f.landed)) { this.drop(p); return; }
+      const lost = f?.kind === 'marker' || (f?.kind === 'commit' && !f.landed);
+      if (lost) {
+        // The chunk never reaches Postgres.
+        if (f!.stall) p.frozen = true; else this.drop(p);
+        return;
+      }
       if (f?.kind === 'commit' && f.landed) p.killOnReply = true;
+      if (f?.kind === 'commit' && f.landed && f.stall) {
+        // Postgres gets the COMMIT; the client never hears anything again.
+        upstream.write(chunk);
+        p.frozen = true;
+        return;
+      }
       upstream.write(chunk);
       if (isCommit || chunk.includes(ROLLBACK)) p.sql = '';
       else if (p.sql.length < 65_536) p.sql += text;
     });
     upstream.on('data', (chunk: Buffer) => {
-      if (!this.pairs.has(p)) return;
+      if (!this.pairs.has(p) || p.frozen) return;
       // Postgres answered the COMMIT: it has committed. The client never sees the answer.
       if (p.killOnReply) { this.drop(p); return; }
       client.write(chunk);

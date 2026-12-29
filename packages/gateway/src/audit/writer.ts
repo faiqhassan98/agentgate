@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import type { KeyRing } from '../config';
 import type { Clock } from '../clock';
-import { AuditEventInput, ChainedEvent, chainEvent } from './chain';
+import { AuditEventInput, ChainedEvent, chainEvent, chainedEventFromRow } from './chain';
 import { assertJsonbSafe } from './jsonbSafe';
 import { SafeMessageError } from '../logging/safeError';
 
@@ -110,13 +110,5 @@ export async function appendAuditEvent(
 
 export async function loadChain(client: PoolClient): Promise<ChainedEvent[]> {
   const { rows } = await client.query('SELECT * FROM audit_events ORDER BY seq_no');
-  return rows.map(r => ({
-    seqNo: Number(r.seq_no), actionRunId: r.action_run_id, eventType: r.event_type,
-    actorId: r.actor_id, toolName: r.tool_name, payloadHash: r.payload_hash,
-    payloadRedacted: r.payload_redacted ?? undefined, metadata: r.metadata ?? undefined,
-    prevEventHash: r.prev_event_hash, eventHash: r.event_hash,
-    hmacKeyId: r.hmac_key_id,
-    createdAt: new Date(r.created_at).toISOString(),
-    hashVersion: r.hash_version,
-  }));
+  return rows.map(chainedEventFromRow);
 }

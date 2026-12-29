@@ -441,7 +441,7 @@ npm run verify-receipt -- --receipt /path/to/receipt.json --public-key /path/to/
 
 **Exit codes**: 0 = valid, 1 = invalid/tampered, 2 = usage/file error.
 
-The verifier reads no database and needs no credentials — only the receipt JSON and the public key file (PEM or base64url DER).
+The verifier reads no database and needs no credentials — only the receipt JSON and the public key file (PEM or base64url DER). On success it prints `{"ok":true,"repaired":…,"repaired_at":…,"unverified":[…],"receipt":…}`: `repaired` is true for a receipt signed later by receipt repair, and `unverified` lists fields a backfilled receipt could not prove.
 
 ### Key rotation
 
@@ -449,7 +449,9 @@ Never delete old entries from `RECEIPT_SIGNING_KEYS`. To rotate, generate a new 
 
 ### Receipt write failures
 
-If the DB insert or signing step fails after a successful approve/reject, the approval is **not** rolled back. The failure is logged and recorded as a `receipt_write_failed` audit event in the tamper-evident chain. The gateway creates missing receipts for decisions from the last 7 days by itself, at startup and on every sweeper cycle, from the recorded decision event and votes (see "Database outages" in `docs/operations.md`).
+If the DB insert or signing step fails after a successful approve/reject, the approval is **not** rolled back. The failure is logged and recorded as a `receipt_write_failed` audit event in the tamper-evident chain. The gateway creates missing receipts by itself, at startup and on every sweeper cycle. It covers decisions from the last 7 days that are at least 2 minutes old, and signs only what it can prove from the HMAC-chained audit log: the decision, the proposal, the votes, the approver's identity, and the TTL and quorum threshold recorded in the decision event. Anything it can't prove is refused and logged as a security error (`receipt_repair_refused`). A repaired receipt carries `repaired_at` inside its signed content, and `verify-receipt`, `verify-evidence`, the API and the UI all show it.
+
+Decisions made while signing was off are never repaired automatically. An operator can backfill them with `npm run repair-receipts -- --dry-run --since <time> --include-unmarked`, then the same command with `--confirm` instead of `--dry-run`. Such receipts list the fields the audit log can't prove in a signed `unverified` field. See "Missing approval receipts" in `docs/operations.md`, including what repair can't detect.
 
 ## Auditor Button — evidence packs
 

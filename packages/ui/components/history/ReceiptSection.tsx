@@ -11,9 +11,11 @@ import { cn } from '@/lib/cn';
 import { focusEl, focusIsLost } from '@/lib/focus';
 import { isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { keyFingerprint } from '@/lib/keyFingerprint';
-import { isStoredReceipt, verifyReceipt, type CheckStatus, type Overall, type RunFacts, type StoredReceipt, type VerifyResult } from '@/lib/receiptVerify';
+import { UNVERIFIED_FIELD_LABEL, isStoredReceipt, receiptOrigin, verifyReceipt, type CheckStatus, type Overall, type RunFacts, type StoredReceipt, type VerifyResult } from '@/lib/receiptVerify';
 import type { RunAuditEvent } from '@/lib/runAudit';
 import type { ReceiptKey } from '@/lib/system';
+
+const origin = (stored: StoredReceipt) => receiptOrigin(stored.receipt);
 
 /**
  * Receipts are only written for a human approve or reject (not for a
@@ -214,7 +216,20 @@ export function ReceiptSection({ run, receiptWriteFailed, auditEvents, sectionLa
                 </dd>
                 <dt className="text-fg-muted">Audit event</dt>
                 <dd className="tabular-nums">#{s.stored.receipt.audit_seq_no}</dd>
+                <dt className="text-fg-muted">Signed</dt>
+                <dd data-receipt-origin={origin(s.stored).repairedAt ? 'repaired' : 'decision'}>
+                  {origin(s.stored).repairedAt
+                    ? <>Later, by receipt repair, at <time dateTime={origin(s.stored).repairedAt!}>{formatDateTime(origin(s.stored).repairedAt!)}</time>. The receipt wasn’t written at decision time; repair signed it after checking the decision against the audit log.</>
+                    : 'At decision time'}
+                </dd>
               </dl>
+              {origin(s.stored).unverified.length > 0 && (
+                <p data-receipt-unverified className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-fg">
+                  Backfilled by an operator for a decision made while receipt signing was off. These fields were copied from the run’s record and
+                  aren’t proven by the audit log:{' '}
+                  <SafeText text={origin(s.stored).unverified.map(f => UNVERIFIED_FIELD_LABEL[f] ?? f).join(', ')} />.
+                </p>
+              )}
               {!s.result.key ? (
                 // Nothing here was checked against a published key, so the "what a pass shows" text doesn't apply.
                 <p data-receipt-scope="no-key" className="text-fg-muted">

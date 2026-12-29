@@ -209,7 +209,38 @@ safely, and picks up again on its own once the database is back. No restart is n
 
 **Starting without a database is different:** if the database can't be reached at startup,
 the gateway logs `fatal` and exits with status 1, as before. Let your process manager restart
-it.
+it. It also exits 1 (`database role is not safe to run with`) if its database role has no
+`statement_timeout` (0). Migration 007 sets 5 s for `agentgate_app`.
+
+### What counts as "unavailable"
+
+These errors mean the database can't be used right now. They give a 503 (or the executor and
+sweeper back off), never a 500:
+
+- the pool couldn't hand out a connection in time;
+- SQLSTATE `57014` (statement timeout), `55P03` (lock timeout), `57P01`/`57P02`/`57P03`
+  (shutdown, crash, starting up), `25006` (read-only transaction: connected to a standby,
+  for example mid-failover), any class `08` (connection exception) or class `53` (out of
+  disk, memory or connections);
+- network errors: `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EPIPE`, `ENOTFOUND`, `EAI_AGAIN`,
+  `EHOSTUNREACH`, `ENETUNREACH`, `ENETDOWN`, `ECONNABORTED` (and Node's dual-stack
+  `AggregateError` when every attempt failed with one of these);
+- a connection that died (`Connection terminated unexpectedly`) or stopped answering
+  (`Query read timeout`, see below).
+
+**Silent network stalls.** A connection whose network path stops forwarding packets, without
+closing, gives no error by itself. Two client-side limits notice it:
+
+- **Query timeout.** The gateway's pool gives up on a query after the role's
+  `statement_timeout` plus 5 s. It reads the role's `statement_timeout` from `pg_settings`
+  at startup and logs both values in `database pool ready`. Postgres cancels a slow query
+  first (`57014`), so this limit only fires when the connection itself stopped answering. The
+  gateway then destroys that connection. Postgres sees it close and rolls back whatever it
+  was doing. The CLIs use a fixed 60 s query timeout.
+- **TCP keepalive.** Probes start after 10 s of idle time, so a dead peer is found while
+  connections sit in the pool.
+
+New connections time out after 5 s (`connectionTimeoutMillis`).
 
 ### While the database is down
 
@@ -247,9 +278,20 @@ The executor never runs an external action twice, and a result it can't confirm 
   being committed, the executor can't know whether the claim was saved, so it doesn't call
   the tool. Instead it queues a `failed` / `NOT_EXECUTED` result for that claim. Nothing was
   sent to the target system.
+- **The circuit breaker check.** Between claiming a run and calling the tool, the executor
+  checks the tool's circuit breaker again. If that check fails for any reason (database
+  unavailable, permission error, a bug), the tool is not called and the run is recorded as
+  `failed` / `NOT_EXECUTED` (queued if it can't be written). Errors other than "unavailable"
+  are logged at `error` as `executor_breaker_check`.
 - **After the call.** If the result (executed, or failed with the connector's error) can't be
-  written, the executor queues it in memory and stops claiming new runs until every queued
-  result is written. It retries each time the backoff allows.
+  written, the executor queues it in memory. A queued result is never dropped. It leaves the
+  queue only once it's written, or once the claim guard below says it no longer applies.
+  - While the database is unavailable, the executor claims no new runs and retries each time
+    the backoff allows.
+  - If writing fails for any other reason, the result stays queued and is retried on every
+    poll. That failure is logged at `error` as `executor_record_outcome`, then
+    `executor_outcome_retry`, at most once a minute per run. The executor keeps claiming and
+    running other runs meanwhile, because each queued result belongs to a different run.
 - **The claim guard.** A queued result is applied only if the run still has exactly the claim
   time it was queued for. A `NOT_EXECUTED` result applies only while the run is still
   `executing` under that claim. A tool result also applies to an `outcome_unknown` run under
@@ -267,21 +309,124 @@ The executor never runs an external action twice, and a result it can't confirm 
 
 With receipt signing on, the receipt is written just after the decision commits. If the
 database or the gateway goes away in between, the decision stands but has no receipt. The
-gateway repairs this by itself, at startup and on every sweeper cycle:
+gateway repairs this by itself, at startup and on every sweeper cycle. Repair holds the
+receipt signing key. The database role it runs as can insert rows into `action_runs`,
+`audit_events` and `quorum_votes`. So repair never signs what those tables merely say. It
+signs only a decision it can **prove** from the HMAC-chained audit log.
 
-- It looks for runs approved or rejected by an approver in the last 7 days that have no
-  receipt, and builds the receipt from the recorded `approved` or `rejected` audit event and
-  the quorum votes. The fields are the same as those of a receipt written at decision time,
-  signed with the current active key.
-- It never creates a decision. Runs rejected for other reasons (a third wrong binding hash,
-  expiry, policy) get no receipt, as before.
-- Several instances can run it at once; each receipt is written only once.
-- With receipt signing off, it does nothing and doesn't query the database.
-- Repairs are logged at startup as `missing approval receipts created` (with `repaired`) and
-  counted in each `sweep cycle` line as `receiptsRepaired`.
+**What repair checks** before signing. It uses the chain's own verification code
+(`src/audit/chain.ts`) and the audit HMAC keys.
 
-Turning receipt signing on for the first time also creates receipts for decisions made in
-the last 7 days, signed with the new key.
+1. **The decision event.** The latest `approved` or `rejected` event of the run: its HMAC,
+   key ID and hash version, and its links into the chain. The previous event's hash must be
+   in its `prev_event_hash`, and the next event (or the chain head) must link back to it. An
+   approval must be from `pending_approval` to `approved`. A rejection must be
+   `REJECTED_BY_APPROVER`.
+2. **The proposal.** Exactly one verified `proposed` event, before the decision. The run row's
+   proposer and idempotency key must match it.
+3. **What was decided.** The tool name, payload hash and catalog version must agree between
+   the proposed event, the decision event and the run row. While the encrypted payload still
+   exists, it is decrypted and re-hashed, and must give the proposed payload hash.
+4. **The receipt marker.** Since this version, when signing is on, every decision event
+   records `receipt: {key_id, ttl_expires_at, quorum_threshold}` in its metadata, so the HMAC
+   covers them. The run row's TTL and quorum threshold must match the marker. The decision
+   must not be later than the TTL (with 60 s slack).
+5. **Quorum votes.** Each `quorum_vote` event is verified and must name its own approver and
+   the proposed payload. There must be no duplicates. The set of votes must equal the
+   `quorum_votes` table. There must be enough votes, and the final approval must be by the
+   last voter. A single-approver run must have no votes.
+6. **The approvers.** No approver (or voter) may be the proposer.
+   - With `IDENTITY_TABLE_MODE=env`, each approver must be the configured `APPROVER_ID`.
+   - With `IDENTITY_TABLE_MODE=db`, each one needs an `identities` row with role `approver`
+     and a verified `identity_created` event (role `approver`) before the act. There must be
+     no verified `identity_disabled` event before it.
+
+**When a check fails, nothing is signed.** The gateway logs
+`receipt repair refused: the decision could not be proven from the audit log; no receipt
+signed` at `error`, with `step: "receipt_repair_refused"`, `security: true`, the
+`correlationId`, the failed `check` and a `detail`. Each refusal is logged once per process.
+That decision is then left out, so it never blocks the others. Treat a refusal as a possible
+tampering attempt. Run `verify` (see [Ad-hoc verification](#ad-hoc-verification)) and look at
+the run's audit trail. A decision that fails for another reason (`receipt_repair_failed`) is
+skipped for 10 minutes and then retried.
+
+**Repair leaves these alone:**
+
+- **Fresh decisions.** It only looks at decisions at least 2 minutes old (database time), so
+  it never races the normal receipt write.
+- **Old decisions.** It looks back 7 days at most.
+- **Unmarked decisions.** Decisions with no receipt marker are never repaired automatically.
+  That covers decisions made while signing was off, and decisions made by a version from
+  before markers existed. Turning signing on doesn't backfill them.
+- **Other rejections.** A third wrong binding hash, expiry or policy gets no receipt, as
+  before.
+
+**Other behaviour:**
+
+- Several instances can repair at once; each receipt is written once.
+- With signing off, repair does nothing and doesn't query the database.
+- Repairs are logged as `receipt_repaired` (`info`) and counted in each `sweep cycle` line as
+  `receiptsRepaired`. At startup the total is logged as `missing approval receipts created`.
+
+**A repaired receipt says so.** It carries `repaired_at`: when repair signed it, in database
+time. This field is part of the signed content, so removing it breaks the signature. Receipts
+written at decision time don't have it. Old receipts verify as before. Several places show
+which kind a receipt is:
+
+- `GET /approval/:id/receipt` returns the stored receipt, field included.
+- The web UI's "Verify receipt" panel shows a "Signed" line: "At decision time", or "Later,
+  by receipt repair, at …".
+- `verify-receipt` prints `repaired`, `repaired_at` and `unverified`.
+- `verify-evidence` lists repaired receipts in `repaired_receipts`.
+
+#### Backfilling with `repair-receipts`
+
+Two kinds of decision are repaired only by an operator, on purpose: decisions older than the
+7-day look-back, and unmarked ones. To do it, run the CLI with the gateway's own environment
+(`DATABASE_URL`, `AUDIT_HMAC_KEYS`, `PAYLOAD_KEYS`, `RECEIPT_SIGNING_KEYS`, identity settings).
+
+```bash
+cd packages/gateway
+# 1. Always first: lists what would be signed and what would be refused, with the failed check. Writes nothing.
+npm run repair-receipts -- --dry-run --since 2026-01-01T00:00:00Z [--until <ISO time>] [--include-unmarked] [--limit N]
+# 2. Only after reading the dry run: signs.
+npm run repair-receipts -- --confirm --since 2026-01-01T00:00:00Z [--until <ISO time>] [--include-unmarked] [--limit N]
+```
+
+- One of `--dry-run` or `--confirm` is required. Signing needs `--confirm`.
+- `--since` is required. The window applies to the decision time.
+- Without `--include-unmarked`, only marked decisions are included.
+- `--limit` (default 1000, at most 10000) caps how many decisions are examined. If `more` is
+  `true` in the output, run again with a later `--since`.
+- Every decision goes through the same checks as the automatic repair.
+- Output is JSON: `would_sign` (dry run) or `signed` and `already_had_receipt` (confirm), then
+  `refused` (with `check` and `detail`) and `errors`.
+- Exit codes: `0` nothing refused; `1` something was refused or couldn't be processed; `2`
+  usage or configuration error (nothing written); `3` database unavailable.
+
+**Unmarked (backfilled) receipts list what can't be proven.** An unmarked decision has no
+chained record of the run's TTL or quorum threshold. No other audit event holds them, so they
+**can't be proven at all**. The receipt copies them from the run row and lists them in a
+signed field: `"unverified": ["quorum_threshold", "ttl_expires_at"]`. The API, the UI (a
+warning naming the fields), `verify-receipt` and `verify-evidence` all show it. Only one thing
+is still checked for these values: a quorum above 1 is refused unless the proposal was tier 3.
+Against the app role, these columns are protected only by the table triggers.
+
+#### What repair can't detect
+
+- **Anyone holding the audit HMAC key** (or running the gateway's own code against the
+  database) can write events that verify. Repair can't tell those from real ones. Protect the
+  key like the receipt signing key.
+- **The payload after the run is decided.** The encrypted payload is erased when a run ends.
+  From then on, the payload check relies on the HMAC'd `proposed` event alone.
+- **TTL and quorum threshold of unmarked decisions** (see above).
+- **A genuine decision made with a stolen approver token** is a real decision. Repair signs
+  it like the normal path would have.
+- **The env-mode approver check uses the current `APPROVER_ID`.** After you change it, older
+  genuine decisions are refused, not signed. Backfill them with the old setting if needed.
+- **Inserted events can only block a repair, never cause a signature.** Someone with the app
+  role can insert fake events next to a real decision. That makes its proof fail, so the
+  receipt is refused and logged. It is never forged.
 
 ### After an outage
 
@@ -290,8 +435,12 @@ the last 7 days, signed with the new key.
    connection drops while it runs, it exits 3 ("could not complete"), not 1, so run it again.
 3. Look at History → Outcome unknown for runs that were mid-call during the outage, and check
    each one against the target system.
-4. Search the logs for `executor_shutdown` and `executor_outcome_dropped` lines. They list the
-   runs whose results couldn't be written.
+4. Search the logs for `executor_shutdown` lines (results not written before a shutdown) and
+   `executor_outcome_retry` lines (results that keep failing to be written for a reason other
+   than the database being down: the run stays `executing` until it's written).
+5. Search the logs for `receipt_repair_refused` (`security: true`). Each one is a decision
+   whose receipt was not signed because it couldn't be proven. See
+   [Missing approval receipts](#missing-approval-receipts).
 
 ### Keeping it this way
 

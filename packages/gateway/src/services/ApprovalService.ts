@@ -9,7 +9,7 @@ import { ReasonCode } from '../errors/codes';
 import { withClient } from '../db/pool';
 import type { Clock } from '../clock';
 import { signReceipt } from '../receipt/signer';
-import type { ApprovalReceipt, StoredReceipt } from '../receipt/types';
+import type { ApprovalReceipt, DecisionReceiptMarker, StoredReceipt } from '../receipt/types';
 import { buildReceipt, fetchApproverIds, insertReceipt } from '../receipt/repair';
 import type {
   ApproveInput, ApproveResult,
@@ -41,7 +41,7 @@ export function createApprovalService(
     getStatus: (input) => getStatus(pool, input),
     getDetail: (input) => getDetail(pool, config, input),
     approve:   (input) => approve(pool, config, clock, input),
-    reject:    (input) => reject(pool, config, input),
+    reject:    (input) => reject(pool, config, clock, input),
     getReceipt: (correlationId) => getReceipt(pool, correlationId),
     getRunResult: (correlationId, actorId) => getRunResult(pool, config, correlationId, actorId),
   };
@@ -279,7 +279,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
     type: 'approve',
     approverId: input.approverId,
     payloadHash: input.bindingHash,
-  }, config, clock, input.via ? { via: input.via } : undefined);
+  }, config, clock, { ...(input.via ? { via: input.via } : {}), ...receiptMarker(config, run) });
 
   if (!result.ok) {
     if (result.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return { kind: 'self_approval_forbidden' };
@@ -386,18 +386,18 @@ async function handleHashMismatch(
   });
 }
 
-async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Promise<RejectResult> {
+async function reject(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: RejectInput): Promise<RejectResult> {
   const run = await findRun(pool, input.correlationId);
   if (!run) return { kind: 'not_found' };
 
-  const extraMeta: Record<string, unknown> = {};
+  const extraMeta: Record<string, unknown> = { ...receiptMarker(config, run) };
   if (input.via) extraMeta['via'] = input.via;
   if (input.rejectionNote) extraMeta['rejection_note'] = input.rejectionNote;
 
   const result = await applyEvent(pool, run.id, {
     type: 'reject',
     approverId: input.approverId,
-  }, config, undefined, Object.keys(extraMeta).length > 0 ? extraMeta : undefined);
+  }, config, clock, Object.keys(extraMeta).length > 0 ? extraMeta : undefined);
 
   if (!result.ok) return { kind: 'conflict', reason: result.reason };
 
@@ -407,6 +407,23 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
     });
   }
   return { kind: 'rejected' };
+}
+
+/**
+ * The receipt marker for an approve/reject decision event (empty with receipt
+ * signing off). It goes into the event's metadata, so the audit HMAC covers it:
+ * receipt repair signs automatically only decisions that carry it, and takes
+ * the two receipt fields no other chained event records from it.
+ */
+function receiptMarker(config: GatewayConfig, run: RunRow): { receipt?: DecisionReceiptMarker } {
+  if (!config.receiptSigningKeys) return {};
+  return {
+    receipt: {
+      key_id: config.receiptSigningKeys.activeKeyId,
+      ttl_expires_at: run.ttl_expires_at ? run.ttl_expires_at.toISOString() : null,
+      quorum_threshold: run.quorum_threshold,
+    },
+  };
 }
 
 interface RunRow {
@@ -588,7 +605,7 @@ async function castQuorumVote(
           client, run.id,
           { type: 'approve', approverId: input.approverId, payloadHash: input.bindingHash },
           config,
-          {},
+          { ...receiptMarker(config, run) },
           undefined,
           clock,
         );

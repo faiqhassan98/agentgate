@@ -113,10 +113,59 @@ export interface ChainVerifier {
   finish(): VerifyResult;
 }
 
+/**
+ * Why one event's own hash is wrong, or null if it is right: a known hash
+ * version, a key ID in the ring, and an HMAC over exactly hashedContent().
+ * The single per-event check: the chain verifier and receipt repair both use it.
+ */
+export function eventHashProblem(e: ChainedEvent, keyRing: KeyRing<string>): string | null {
+  if (e.hashVersion !== 1) return `unknown hash_version ${e.hashVersion}`;
+  const key = keyRing.keys.get(e.hmacKeyId);
+  if (!key) return `unknown hmac_key_id '${e.hmacKeyId}'`;
+  const { eventHash, ...rest } = e;
+  if (hmacHex(key, hashedContent(rest)) !== eventHash) return 'event_hash mismatch (row altered)';
+  return null;
+}
+
+/**
+ * Why e does not follow prev in the chain, or null if it does. prev is the
+ * event just before it (null = e is the first event, after the genesis hash).
+ */
+export function linkProblem(prev: { seqNo: number; eventHash: string } | null, e: ChainedEvent): string | null {
+  const prevSeq = prev?.seqNo ?? 0;
+  const prevHash = prev?.eventHash ?? GENESIS_HASH;
+  if (e.seqNo !== prevSeq + 1) return 'sequence gap (row deleted?)';
+  if (e.prevEventHash !== prevHash) return 'prev_event_hash mismatch';
+  return null;
+}
+
+/** An audit_events row (SELECT *) as the event that was hashed. */
+export function chainedEventFromRow(r: {
+  seq_no: string | number; action_run_id: string | null; event_type: string; actor_id: string;
+  tool_name: string; payload_hash: string; payload_redacted: unknown; metadata: unknown;
+  prev_event_hash: string; event_hash: string; hmac_key_id: string; created_at: Date | string;
+  hash_version: number;
+}): ChainedEvent {
+  return {
+    seqNo: Number(r.seq_no),
+    actionRunId: r.action_run_id,
+    eventType: r.event_type,
+    actorId: r.actor_id,
+    toolName: r.tool_name,
+    payloadHash: r.payload_hash,
+    payloadRedacted: r.payload_redacted ?? undefined,
+    metadata: r.metadata ?? undefined,
+    prevEventHash: r.prev_event_hash,
+    eventHash: r.event_hash,
+    hmacKeyId: r.hmac_key_id,
+    createdAt: new Date(r.created_at).toISOString(),
+    hashVersion: r.hash_version,
+  };
+}
+
 /** Creates an incremental verifier that accepts pages of events across multiple feed() calls. */
 export function createChainVerifier(keyRing: KeyRing<string>): ChainVerifier {
-  let prev = GENESIS_HASH;
-  let prevSeq = 0;
+  let prev: { seqNo: number; eventHash: string } | null = null;
   let total = 0;
   let failure: VerifyResult | null = null;
 
@@ -124,37 +173,19 @@ export function createChainVerifier(keyRing: KeyRing<string>): ChainVerifier {
     feed(page: ChainedEvent[]): VerifyResult | null {
       if (failure) return failure;
       for (const e of [...page].sort((a, b) => a.seqNo - b.seqNo)) {
-        if (e.seqNo !== prevSeq + 1) {
-          failure = { valid: false, brokenAtSeq: e.seqNo, why: 'sequence gap (row deleted?)' };
+        const why = linkProblem(prev, e) ?? eventHashProblem(e, keyRing);
+        if (why) {
+          failure = { valid: false, brokenAtSeq: e.seqNo, why };
           return failure;
         }
-        if (e.prevEventHash !== prev) {
-          failure = { valid: false, brokenAtSeq: e.seqNo, why: 'prev_event_hash mismatch' };
-          return failure;
-        }
-        if (e.hashVersion !== 1) {
-          failure = { valid: false, brokenAtSeq: e.seqNo, why: `unknown hash_version ${e.hashVersion}` };
-          return failure;
-        }
-        const key = keyRing.keys.get(e.hmacKeyId);
-        if (!key) {
-          failure = { valid: false, brokenAtSeq: e.seqNo, why: `unknown hmac_key_id '${e.hmacKeyId}'` };
-          return failure;
-        }
-        const { eventHash, ...rest } = e;
-        if (hmacHex(key, hashedContent(rest)) !== eventHash) {
-          failure = { valid: false, brokenAtSeq: e.seqNo, why: 'event_hash mismatch (row altered)' };
-          return failure;
-        }
-        prev = eventHash;
-        prevSeq = e.seqNo;
+        prev = { seqNo: e.seqNo, eventHash: e.eventHash };
         total++;
       }
       return null;
     },
     finish(): VerifyResult {
       if (failure) return failure;
-      return { valid: true, count: total, head: prev };
+      return { valid: true, count: total, head: prev?.eventHash ?? GENESIS_HASH };
     },
   };
 }

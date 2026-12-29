@@ -769,7 +769,7 @@ describe('runVerifyEvidence — unsigned bundles', () => {
   it('--allow-unsigned → exit 0 with "signed": false and a warning; the other checks still run', () => {
     const ok = runVerifyEvidence({ bundleFile: writeBundleFile(stripped('delete')), keyFile, trustEmbedded: false, allowUnsigned: true });
     expect(ok.exitCode).toBe(0);
-    expect(JSON.parse(ok.output)).toEqual({ ok: true, signed: false, runs: 1, bundle_kind: 'single_run' });
+    expect(JSON.parse(ok.output)).toEqual({ ok: true, signed: false, runs: 1, bundle_kind: 'single_run', repaired_receipts: [] });
     expect(ok.warnings.join('\n')).toMatch(/WARNING: --allow-unsigned.*no signature/s);
 
     const broken = makeValidBundle({});
@@ -783,7 +783,7 @@ describe('runVerifyEvidence — unsigned bundles', () => {
     for (const allowUnsigned of [false, true]) {
       const result = runVerifyEvidence({ bundleFile: writeBundleFile(makeSignedBundle({})), keyFile, trustEmbedded: false, allowUnsigned });
       expect(result.exitCode).toBe(0);
-      expect(JSON.parse(result.output)).toEqual({ ok: true, signed: true, runs: 1, bundle_kind: 'single_run' });
+      expect(JSON.parse(result.output)).toEqual({ ok: true, signed: true, runs: 1, bundle_kind: 'single_run', repaired_receipts: [] });
       expect(result.warnings).toEqual([]);
     }
   });

@@ -1,0 +1,200 @@
+/**
+ * Test-only seeding for receipt repair tests: genuine decisions written the way
+ * the gateway writes them (with its keys and code), receipt gaps, and the
+ * attacks repair must refuse.
+ *
+ * Access levels used by the attacks, from weakest:
+ *  - app:   the agentgate_app role only (what the gateway itself connects as).
+ *  - owner: someone who can get past the table triggers (table owner or
+ *           superuser: here, session_replication_role = replica) but holds no key.
+ *  - key:   holds the audit HMAC key (or runs the gateway's own code): can write
+ *           events that verify. Repair can't tell those from real ones; the
+ *           tests at this level only show the extra checks hold.
+ */
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { Pool, PoolClient } from 'pg';
+import type { GatewayConfig } from '@gateway/config';
+import type { Clock } from '@gateway/clock';
+import { appendAuditEvent } from '@gateway/audit/writer';
+import { bindingHash } from '@gateway/audit/canonical';
+import { encryptPayload, makeAad } from '@gateway/crypto/payload';
+import { createApprovalService } from '@gateway/services/ApprovalService';
+import type { ApprovalReceipt } from '@gateway/receipt/types';
+
+/** A clock this many minutes in the past (decisions older than repair's minimum age). */
+export const ago = (minutes: number): Clock => ({ now: () => new Date(Date.now() - minutes * 60_000) });
+
+export const CATALOG_VERSION = 'cat-v1';
+export const AGENT = 'agent-seed';
+
+export async function tx<T>(pool: Pool, fn: (c: PoolClient) => Promise<T>, opts: { bypassTriggers?: boolean } = {}): Promise<T> {
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    if (opts.bypassTriggers) await c.query('SET LOCAL session_replication_role = replica');
+    const r = await fn(c);
+    await c.query('COMMIT');
+    return r;
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    c.release();
+  }
+}
+
+/** An identity and its identity_created event, as manage-identity writes them (admin = superuser). */
+export async function createIdentity(
+  admin: Pool, config: GatewayConfig, id: string, role: 'agent' | 'approver' = 'approver', tokenHash: Buffer = randomBytes(32),
+): Promise<void> {
+  await tx(admin, async c => {
+    await c.query('INSERT INTO identities (id, role, token_hash) VALUES ($1, $2, $3)', [id, role, tokenHash]);
+    await appendAuditEvent(c, {
+      actionRunId: null, eventType: 'identity_created', actorId: id, toolName: 'manage-identity',
+      payloadHash: '0'.repeat(64), metadata: { identity_id: id, role, by: 'test' },
+    }, config.auditHmacKeys);
+  });
+}
+
+export async function disableIdentity(admin: Pool, config: GatewayConfig, id: string): Promise<void> {
+  await tx(admin, async c => {
+    await c.query('UPDATE identities SET disabled_at = clock_timestamp() WHERE id = $1', [id]);
+    await appendAuditEvent(c, {
+      actionRunId: null, eventType: 'identity_disabled', actorId: id, toolName: 'manage-identity',
+      payloadHash: '0'.repeat(64), metadata: { identity_id: id, role: 'approver', by: 'test' },
+    }, config.auditHmacKeys);
+  });
+}
+
+export interface SeededRun {
+  id: string;
+  correlationId: string;
+  hash: string;
+  ciphertext: Buffer;
+}
+
+/** A pending run and its 'proposed' event, as ActionService writes them. */
+export async function seedProposal(app: Pool, config: GatewayConfig, opts: {
+  actor?: string; riskTier?: 1 | 2 | 3; quorumThreshold?: number; at?: Clock;
+} = {}): Promise<SeededRun> {
+  const tool = 'create_pull_request';
+  const actor = opts.actor ?? AGENT;
+  const idem = `seed-${randomUUID()}`;
+  const payload = { owner: 'octo', repo: 'ok', title: idem };
+  const hash = bindingHash(tool, CATALOG_VERSION, payload);
+  const { ciphertext, keyId } = encryptPayload(config.payloadKeys, JSON.stringify(payload), makeAad(actor, idem, tool, CATALOG_VERSION));
+  const riskTier = opts.riskTier ?? (opts.quorumThreshold && opts.quorumThreshold > 1 ? 3 : 2);
+  return tx(app, async c => {
+    const { rows } = await c.query<{ id: string; correlation_id: string }>(
+      `INSERT INTO action_runs
+         (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, payload_encrypted,
+          payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold)
+       VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', $8,
+               clock_timestamp() + interval '1 hour', $9, $10)
+       RETURNING id, correlation_id`,
+      [idem, randomUUID(), tool, actor, hash, ciphertext, keyId, riskTier, CATALOG_VERSION, opts.quorumThreshold ?? 1],
+    );
+    const run = rows[0]!;
+    await appendAuditEvent(c, {
+      actionRunId: run.id, eventType: 'proposed', actorId: actor, toolName: tool, payloadHash: hash,
+      metadata: { idempotency_key: idem, action_class: 'write', risk_tier: riskTier, catalog_version: CATALOG_VERSION },
+    }, config.auditHmacKeys, opts.at ?? ago(40));
+    return { id: run.id, correlationId: run.correlation_id, hash, ciphertext };
+  });
+}
+
+/** Approve (every approver in turn: a quorum) or reject, through ApprovalService at a given time. */
+export async function decide(app: Pool, config: GatewayConfig, run: SeededRun, kind: 'approve' | 'reject', approvers: string[], at: Clock = ago(30)): Promise<void> {
+  const svc = createApprovalService(app, config, at);
+  for (const approverId of approvers) {
+    const r = kind === 'approve'
+      ? await svc.approve({ approverId, correlationId: run.correlationId, bindingHash: run.hash })
+      : await svc.reject({ approverId, correlationId: run.correlationId });
+    if (!['approved', 'vote_recorded', 'rejected'].includes(r.kind)) throw new Error(`decide: ${r.kind}`);
+  }
+}
+
+export interface StoredRow { correlation_id: string; decision: string; receipt_json: ApprovalReceipt; signature: string; key_id: string }
+
+export async function receiptOf(pool: Pool, correlationId: string): Promise<StoredRow | undefined> {
+  const { rows } = await pool.query<StoredRow>(
+    'SELECT correlation_id, decision, receipt_json, signature, key_id FROM approval_receipts WHERE correlation_id = $1',
+    [correlationId]);
+  return rows[0];
+}
+
+export async function waitReceipt(pool: Pool, correlationId: string): Promise<StoredRow> {
+  for (let i = 0; i < 200; i++) {
+    const r = await receiptOf(pool, correlationId);
+    if (r) return r;
+    await new Promise(res => setTimeout(res, 50));
+  }
+  throw new Error('receipt never written');
+}
+
+/** The gap repair exists for: the normal receipt is removed (superuser; rows are immutable to everyone else). */
+export async function dropReceipt(admin: Pool, correlationId: string): Promise<void> {
+  await tx(admin, c => c.query('DELETE FROM approval_receipts WHERE correlation_id = $1', [correlationId]), { bypassTriggers: true });
+}
+
+/** Waits for the normal receipt, then removes it. Returns the receipt the normal path wrote. */
+export async function makeGap(admin: Pool, run: SeededRun): Promise<StoredRow> {
+  const normal = await waitReceipt(admin, run.correlationId);
+  await dropReceipt(admin, run.correlationId);
+  return normal;
+}
+
+// ── Attacks ──────────────────────────────────────────────────────────────────
+
+/** app: inserts an audit_events row with whatever values, at the head, and moves the head to it. */
+export async function insertRawEvent(app: Pool, ev: {
+  runId: string | null; type: string; actor: string; tool: string; payloadHash: string;
+  metadata: unknown; eventHash?: string; prevHash?: string; keyId?: string; createdAt?: Date;
+}): Promise<number> {
+  return tx(app, async c => {
+    const { rows } = await c.query<{ seq_no: string; event_hash: string }>('SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+    const seq = Number(rows[0]!.seq_no) + 1;
+    const hash = ev.eventHash ?? 'f'.repeat(64);
+    await c.query(
+      `INSERT INTO audit_events (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
+         payload_redacted, metadata, prev_event_hash, event_hash, hmac_key_id, created_at, hash_version)
+       VALUES ($1, $2, $3, $4, $5, $6, NULL, $7::jsonb, $8, $9, $10, $11, 1)`,
+      [seq, ev.runId, ev.type, ev.actor, ev.tool, ev.payloadHash, JSON.stringify(ev.metadata),
+        ev.prevHash ?? rows[0]!.event_hash, hash, ev.keyId ?? 'k1', ev.createdAt ?? new Date(Date.now() - 2 * 3600_000)],
+    );
+    await c.query('UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1', [seq, hash]);
+    return seq;
+  });
+}
+
+/** app: a brand-new run row in a decided state (any values the role may insert). */
+export async function insertDecidedRun(app: Pool, opts: { approver: string; state?: 'approved' | 'executed' | 'rejected'; actor?: string }): Promise<{ id: string; correlationId: string; hash: string; idem: string }> {
+  const idem = `fake-${randomUUID()}`;
+  const hash = 'a'.repeat(64);
+  const state = opts.state ?? 'executed';
+  const { rows } = await app.query<{ id: string; correlation_id: string }>(
+    `INSERT INTO action_runs
+       (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, payload_encrypted,
+        payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold, approved_by)
+     VALUES ($1, $2, 'create_pull_request', 'write', $3, $4, NULL, 'k1', $5, 2,
+             clock_timestamp() + interval '1 hour', $6, 1, $7)
+     RETURNING id, correlation_id`,
+    [idem, randomUUID(), opts.actor ?? AGENT, hash, state, CATALOG_VERSION, state === 'rejected' ? null : opts.approver],
+  );
+  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id, hash, idem };
+}
+
+/** owner: changes run columns the triggers protect. */
+export async function tamperRun(admin: Pool, runId: string, set: Record<string, unknown>): Promise<void> {
+  const cols = Object.keys(set);
+  await tx(admin, c => c.query(
+    `UPDATE action_runs SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1`,
+    [runId, ...cols.map(k => set[k])],
+  ), { bypassTriggers: true });
+}
+
+/** Every audit event of a run, as stored. */
+export async function eventsOf(pool: Pool, runId: string): Promise<Array<Record<string, unknown>>> {
+  const { rows } = await pool.query('SELECT * FROM audit_events WHERE action_run_id = $1 ORDER BY seq_no', [runId]);
+  return rows;
+}

@@ -17,6 +17,33 @@ export interface ApprovalReceipt {
   approver_ids?: string[];
   /** Quorum runs only: required number of distinct approvers. */
   quorum_threshold?: number;
+  /**
+   * Set only on a receipt created by receipt repair (src/receipt/repair.ts),
+   * not at decision time: when repair signed it. Normal receipts never have it.
+   */
+  repaired_at?: string;
+  /**
+   * Set only on a repaired receipt for a decision whose audit event carries no
+   * receipt marker (an operator backfill): the receipt fields that no
+   * HMAC-chained audit event records, so they were copied from the run's row
+   * and are not proven. Always ['quorum_threshold', 'ttl_expires_at'] today.
+   */
+  unverified?: UnverifiedReceiptField[];
+}
+
+/** Receipt fields a backfilled receipt may carry without proof. */
+export type UnverifiedReceiptField = 'quorum_threshold' | 'ttl_expires_at';
+
+/**
+ * Written into the metadata of every approved/rejected audit event made while
+ * receipt signing is on (so it is covered by the event's HMAC). It proves
+ * signing was on for that decision, and records the two receipt fields that
+ * no other chained event holds.
+ */
+export interface DecisionReceiptMarker {
+  key_id: string;
+  ttl_expires_at: string | null;
+  quorum_threshold: number;
 }
 
 export interface StoredReceipt {

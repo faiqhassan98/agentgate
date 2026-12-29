@@ -24,6 +24,16 @@ describe('receipt test vectors', () => {
     const names = file.vectors.map(v => v.name);
     expect(file.vectors.filter(v => v.valid).length).toBeGreaterThanOrEqual(5);
     expect(names).toEqual(expect.arrayContaining(['tampered_decision', 'tampered_binding_hash', 'signed_by_unpublished_key', 'unicode', 'reversed_keys']));
+    // Repaired receipts: repaired_at (and, for a backfill, unverified) are signed content.
+    expect(names).toEqual(expect.arrayContaining(['repaired', 'repaired_backfill', 'tampered_repair_mark_removed', 'tampered_unverified_removed']));
+    const byName = new Map(file.vectors.map(v => [v.name, v]));
+    expect(byName.get('repaired')).toMatchObject({ valid: true, receipt: { repaired_at: expect.any(String) } });
+    expect(byName.get('repaired')!.receipt.unverified).toBeUndefined();
+    expect(byName.get('repaired_backfill')).toMatchObject({ valid: true, receipt: { unverified: ['quorum_threshold', 'ttl_expires_at'] } });
+    expect(byName.get('tampered_repair_mark_removed')).toMatchObject({ valid: false });
+    expect(byName.get('tampered_repair_mark_removed')!.receipt.repaired_at).toBeUndefined();
+    expect(byName.get('tampered_unverified_removed')).toMatchObject({ valid: false });
+    expect(byName.get('tampered_unverified_removed')!.receipt.unverified).toBeUndefined();
   });
 
   it.each(file.vectors.map(v => [v.name, v] as const))('%s: canonical form matches the gateway byte for byte', (_name, v) => {

@@ -33,6 +33,7 @@ jest.mock('pg', () => ({
   Pool: jest.fn().mockImplementation(() => ({
     query: jest.fn().mockImplementation(() => mockQueryImpl()),
     on: jest.fn(),
+    end: jest.fn().mockResolvedValue(undefined),
   })),
 }));
 
@@ -113,10 +114,25 @@ describe('server main() — superuser guard', () => {
   });
 
   it('calls listen (not exit) when rolsuper is false', async () => {
-    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false }] } as QueryResult);
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false, statement_timeout_ms: '5000' }] } as QueryResult);
     await main();
     expect(mockListen).toHaveBeenCalledTimes(1);
     expect(exitSpy).not.toHaveBeenCalled();
+  });
+  it('calls process.exit(1) when the role has no statement_timeout (0); listen is never called', async () => {
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false, statement_timeout_ms: '0' }] } as QueryResult);
+    await expect(main()).rejects.toThrow('process.exit(1)');
+    expect(mockListen).not.toHaveBeenCalled();
+  });
+
+  it('the gateway pool gets TCP keepalive and a query timeout 5 s above the role statement_timeout', async () => {
+    const { Pool } = jest.requireMock('pg') as { Pool: jest.Mock };
+    Pool.mockClear();
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false, statement_timeout_ms: '5000' }] } as QueryResult);
+    await main();
+    expect(Pool).toHaveBeenCalledTimes(2); // the short-lived probe, then the gateway pool
+    expect(Pool.mock.calls[0]![0]).not.toHaveProperty('query_timeout');
+    expect(Pool.mock.calls[1]![0]).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 10_000, query_timeout: 10_000 });
   });
 });
 
@@ -131,7 +147,7 @@ describe('server main() — boot warning for missing allowlists', () => {
 
   beforeEach(() => {
     mockListen = jest.fn((_port: number, _host: string, cb: () => void) => { cb(); return {} as never; });
-    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false }] } as QueryResult);
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false, statement_timeout_ms: '5000' }] } as QueryResult);
     exitSpy = jest.spyOn(process, 'exit').mockImplementation((_code?) => {
       throw new Error(`process.exit(${_code})`);
     });

@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '@gateway/config';
 import type { ToolCatalog } from '@gateway/tools/registry';
@@ -122,46 +123,69 @@ export type PendingOutcome =
 
 const runIdOf = (o: PendingOutcome): string => (o.kind === 'result' ? o.run.id : o.runId);
 
-/** Outcomes waiting for the database, recorded in order. */
+/** A queued outcome that keeps failing for a reason we don't recognise is logged at most this often. */
+export const OUTCOME_RETRY_LOG_INTERVAL_MS = 60_000;
+
+/** What a flush pass found. */
+export type FlushResult =
+  /** The database was unavailable: everything not yet recorded is still queued. */
+  | 'unavailable'
+  /** The database answered. The queue may still hold outcomes that failed for another reason. */
+  | 'available';
+
+/**
+ * Outcomes the executor knows but has not recorded yet. An outcome is never
+ * dropped: it leaves the queue only once it is recorded, or once the run no
+ * longer carries its claim (recordOutcome returns false).
+ */
 export class OutcomeQueue {
   private items: PendingOutcome[] = [];
-  private flushing: Promise<boolean> | null = null;
+  private flushing: Promise<FlushResult> | null = null;
+  /** Per run: when a "still failing" error was last logged. */
+  private readonly lastLogged = new Map<string, number>();
 
   get size(): number { return this.items.length; }
   runIds(): string[] { return this.items.map(runIdOf); }
   push(o: PendingOutcome): void {
     this.items.push(o);
     logger.warn({ step: 'executor_outcome_queued', runId: runIdOf(o), kind: o.kind },
-      'executor: could not record the outcome; it will be recorded when the database is back');
+      'executor: could not record the outcome; it is queued and will be retried');
   }
 
   /**
-   * Records queued outcomes until one fails because the database is still
-   * unavailable (it stays queued). An outcome that fails for any other reason
-   * is dropped and logged; the stale sweeper then ends its run as
-   * outcome_unknown. Returns true if the queue is empty afterwards.
-   * Concurrent calls share one pass.
+   * Tries every queued outcome once. Stops at the first one that fails because
+   * the database is unavailable (it and the rest stay queued). One that fails
+   * for any other reason stays queued too, is logged (at most once a minute
+   * per run), and the others are still tried: each is for a different run, so
+   * order doesn't matter. Concurrent calls share one pass.
    */
-  flush(pool: Pool, config: ExecutorConfig, catalog: ToolCatalog): Promise<boolean> {
+  flush(pool: Pool, config: ExecutorConfig, catalog: ToolCatalog): Promise<FlushResult> {
     this.flushing ??= this.flushOnce(pool, config, catalog).finally(() => { this.flushing = null; });
     return this.flushing;
   }
 
-  private async flushOnce(pool: Pool, config: ExecutorConfig, catalog: ToolCatalog): Promise<boolean> {
-    while (this.items.length > 0) {
-      const o = this.items[0]!;
+  private async flushOnce(pool: Pool, config: ExecutorConfig, catalog: ToolCatalog): Promise<FlushResult> {
+    for (const o of [...this.items]) {
+      const runId = runIdOf(o);
       try {
         const applied = await recordOutcome(pool, config, catalog, o);
-        logger.info({ step: 'executor_outcome_recorded', runId: runIdOf(o), kind: o.kind, applied },
+        logger.info({ step: 'executor_outcome_recorded', runId, kind: o.kind, applied },
           applied ? 'executor: queued outcome recorded' : 'executor: queued outcome no longer applies to the run; nothing written');
       } catch (err) {
-        if (isUnavailableError(err)) return false;
-        logger.error({ step: 'executor_outcome_dropped', runId: runIdOf(o), err },
-          'executor: could not record a queued outcome; the stale sweeper will mark the run outcome_unknown');
+        if (isUnavailableError(err)) return 'unavailable';
+        const now = performance.now();
+        const last = this.lastLogged.get(runId);
+        if (last === undefined || now - last >= OUTCOME_RETRY_LOG_INTERVAL_MS) {
+          this.lastLogged.set(runId, now);
+          logger.error({ step: 'executor_outcome_retry', runId, kind: o.kind, err },
+            'executor: could not record a queued outcome; keeping it and retrying');
+        }
+        continue;
       }
-      this.items.shift();
+      this.items = this.items.filter(x => x !== o);
+      this.lastLogged.delete(runId);
     }
-    return true;
+    return 'available';
   }
 }
 
@@ -271,7 +295,11 @@ async function recordResultTx(
   }
 }
 
-/** Records an outcome now; if the database is unavailable, queues it and rethrows. */
+/**
+ * Records an outcome now. If that fails for any reason, the outcome is queued
+ * (never lost). An unavailable database is rethrown so the loop backs off;
+ * any other error is logged and the loop carries on.
+ */
 async function recordOrQueue(
   pool: Pool,
   config: ExecutorConfig,
@@ -282,8 +310,10 @@ async function recordOrQueue(
   try {
     await recordOutcome(pool, config, catalog, o);
   } catch (err) {
-    if (isUnavailableError(err)) queue.push(o);
-    throw err;
+    queue.push(o);
+    if (isUnavailableError(err)) throw err;
+    logger.error({ step: 'executor_record_outcome', runId: runIdOf(o), kind: o.kind, err },
+      'executor: could not record the outcome; it is queued and will be retried');
   }
 }
 
@@ -449,14 +479,16 @@ export async function claimAndRun(
   try {
     tripped = await isBreakerTripped(pool, run.toolName);
   } catch (err) {
-    // Fail closed: no call without a breaker check.
-    if (isUnavailableError(err)) {
-      queue.push({
-        kind: 'not_executed', runId: run.id, claimedAt,
-        reason: ReasonCode.NOT_EXECUTED, error: 'circuit breaker could not be checked; connector not called',
-      });
-    }
-    throw err;
+    // Fail closed: no call without a breaker check, whatever the reason it failed.
+    // The run is executing under our claim and the connector was not called: record exactly that.
+    await recordOrQueue(pool, config, catalog, queue, {
+      kind: 'not_executed', runId: run.id, claimedAt,
+      reason: ReasonCode.NOT_EXECUTED, error: 'circuit breaker could not be checked; connector not called',
+    });
+    if (isUnavailableError(err)) throw err;
+    logger.error({ step: 'executor_breaker_check', runId: run.id, err },
+      'executor: circuit breaker check failed; run recorded as not executed');
+    return true;
   }
   if (tripped) {
     // Don't count this as a new connector error. Fail the run with BLOCKED_CIRCUIT_OPEN.

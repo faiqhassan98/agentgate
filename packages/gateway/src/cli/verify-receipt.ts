@@ -65,6 +65,19 @@ function isStoredReceipt(v: unknown): v is StoredReceipt {
   return isApprovalReceipt(s['receipt']) && typeof s['signature'] === 'string';
 }
 
+/**
+ * How the receipt came about, from its signed content: repaired (signed by
+ * receipt repair after the decision, not at decision time) and the fields a
+ * backfilled receipt could not prove. Both are covered by the signature.
+ */
+export function receiptKind(receipt: ApprovalReceipt): { repaired: boolean; repaired_at: string | null; unverified: string[] } {
+  return {
+    repaired: typeof receipt.repaired_at === 'string',
+    repaired_at: typeof receipt.repaired_at === 'string' ? receipt.repaired_at : null,
+    unverified: Array.isArray(receipt.unverified) ? receipt.unverified.filter((f): f is NonNullable<ApprovalReceipt['unverified']>[number] => typeof f === 'string') : [],
+  };
+}
+
 // ---------------------------------------------------------------------------
 // runVerifyReceipt — testable core
 // ---------------------------------------------------------------------------
@@ -138,7 +151,7 @@ export function runVerifyReceipt(opts: RunVerifyReceiptOpts): RunVerifyReceiptRe
 
   return {
     exitCode: 0,
-    output: JSON.stringify({ ok: true, receipt }),
+    output: JSON.stringify({ ok: true, ...receiptKind(receipt), receipt }),
   };
 }
 

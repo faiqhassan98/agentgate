@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { webcrypto } from 'node:crypto';
 import { canonicalize } from '@/lib/canonical';
-import { isStoredReceipt, verifyEd25519, verifyReceipt, type ApprovalReceipt, type AuditLink, type RunFacts, type StoredReceipt } from '@/lib/receiptVerify';
+import { isStoredReceipt, receiptOrigin, verifyEd25519, verifyReceipt, type ApprovalReceipt, type AuditLink, type RunFacts, type StoredReceipt } from '@/lib/receiptVerify';
 import type { ReceiptKey } from '@/lib/system';
 
 // Shared with the gateway (gateway/test/receipt-vectors.test.ts), signed by the
@@ -224,6 +224,30 @@ describe('isStoredReceipt', () => {
     for (const bad of [null, 1, 'x', {}, { receipt: {}, signature: 's' }, { receipt: [], signature: 's' },
       { receipt: vector('approved').receipt }, { receipt: { ...vector('approved').receipt, decision: 'maybe' }, signature: 's' }]) {
       expect(isStoredReceipt(bad)).toBe(false);
+    }
+  });
+});
+
+describe('receiptOrigin: signed at decision time, or later by receipt repair', () => {
+  it('a normal receipt: not repaired, nothing unverified', () => {
+    expect(receiptOrigin(vector('approved').receipt)).toEqual({ repairedAt: null, unverified: [] });
+  });
+  it('repaired: the signed repaired_at', () => {
+    expect(receiptOrigin(vector('repaired').receipt)).toEqual({ repairedAt: '2026-12-26T12:30:00.000Z', unverified: [] });
+  });
+  it('backfilled: repaired_at and the unverified fields', () => {
+    expect(receiptOrigin(vector('repaired_backfill').receipt))
+      .toEqual({ repairedAt: '2026-12-26T12:30:00.000Z', unverified: ['quorum_threshold', 'ttl_expires_at'] });
+  });
+  it('ignores values of the wrong type instead of throwing', () => {
+    const r = { ...vector('approved').receipt, repaired_at: 5, unverified: ['ttl_expires_at', 7] } as unknown as ApprovalReceipt;
+    expect(receiptOrigin(r)).toEqual({ repairedAt: null, unverified: ['ttl_expires_at'] });
+  });
+  it('repaired and backfilled vectors verify like any other receipt', async () => {
+    for (const name of ['repaired', 'repaired_backfill']) {
+      const v = vector(name);
+      const r = await verifyReceipt(stored(v), KEYS, runFor(v.receipt), subtle);
+      expect(r.overall).toBe('verified');
     }
   });
 });

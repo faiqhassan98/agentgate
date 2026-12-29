@@ -60,6 +60,10 @@ const signed = {
   // JSON.stringify escaping: quotes, backslash, control chars, U+2028, non-ASCII and an astral character.
   unicode: { ...base, approver_id: 'approvér-✓ "q" \\ \u0007 \u2028 𝄞', catalog_version: 'v2 – ünïcode' },
   reversed_keys: reversed({ ...base, audit_seq_no: 9007199254740991 }),
+  // Signed by receipt repair after the decision (src/receipt/repair.ts).
+  repaired: { ...base, repaired_at: '2026-12-26T12:30:00.000Z' },
+  // An operator backfill: fields copied from the run's record, not proven by the audit log.
+  repaired_backfill: { ...base, repaired_at: '2026-12-26T12:30:00.000Z', unverified: ['quorum_threshold', 'ttl_expires_at'] },
 };
 
 const vectors = [];
@@ -76,6 +80,11 @@ tampered('tampered_decision', { ...signed.approved, decision: 'rejected' }, sigO
 tampered('tampered_binding_hash', { ...signed.approved, binding_hash: 'f'.repeat(64) }, sigOf('approved'));
 tampered('tampered_extra_field', { ...signed.approved, note: 'added after signing' }, sigOf('approved'));
 tampered('signature_from_other_receipt', signed.approved, sigOf('rejected'));
+// Removing the repair mark (or the unverified list) must break the signature.
+const { repaired_at: _drop, ...unmarked } = signed.repaired;
+tampered('tampered_repair_mark_removed', unmarked, sigOf('repaired'));
+const { unverified: _drop2, ...unlisted } = signed.repaired_backfill;
+tampered('tampered_unverified_removed', unlisted, sigOf('repaired_backfill'));
 tampered('signed_by_unpublished_key', signed.approved, signReceipt(signed.approved, impostorRing).signature);
 
 // Self-check with the gateway's own verifier before writing anything.

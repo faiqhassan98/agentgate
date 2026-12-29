@@ -23,7 +23,7 @@ import { openSync, writeSync, closeSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import { isUnavailableError, withClient } from '../db/pool';
+import { CLI_POOL_OPTIONS, isUnavailableError, withClient } from '../db/pool';
 import type { KeyRing } from '../config';
 import { GENESIS_HASH } from '../audit/chain';
 import { appendAuditEvent } from '../audit/writer';
@@ -414,7 +414,7 @@ async function main(): Promise<void> {
     keyRing = kr;
   }
 
-  const pool = new Pool({ connectionString: dbUrl, max: 1 });
+  const pool = new Pool({ connectionString: dbUrl, max: 1, ...CLI_POOL_OPTIONS });
   // A connection that dies while idle in the pool must not crash the CLI.
   pool.on('error', () => { /* ignore */ });
   let connected = false;

@@ -190,7 +190,7 @@ describe('queued executor outcomes apply only to their own claim', () => {
   async function flushOne(o: PendingOutcome): Promise<void> {
     const q = new OutcomeQueue();
     q.push(o);
-    expect(await q.flush(appPool, config, catalog)).toBe(true);
+    expect(await q.flush(appPool, config, catalog)).toBe('available');
     expect(q.size).toBe(0);
   }
 
@@ -235,10 +235,10 @@ describe('queued executor outcomes apply only to their own claim', () => {
     const q = new OutcomeQueue();
     q.push(notExecuted(id, CLAIM));
     await withChainHeadLocked(async () => {
-      expect(await q.flush(appPool, config, catalog)).toBe(false);
+      expect(await q.flush(appPool, config, catalog)).toBe('unavailable');
     });
     expect(q.runIds()).toEqual([id]);
-    expect(await q.flush(appPool, config, catalog)).toBe(true);
+    expect(await q.flush(appPool, config, catalog)).toBe('available');
     expect((await stateAndReason(id)).state).toBe('failed');
   });
 });

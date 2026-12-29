@@ -19,7 +19,24 @@ export interface ApprovalReceipt {
   key_id: string;
   approver_ids?: string[];
   quorum_threshold?: number;
+  /** Signed by the gateway's receipt repair at this time, after the decision (not at decision time). */
+  repaired_at?: string;
+  /** Backfilled receipts only: fields copied from the run's record that the audit log doesn't prove. */
+  unverified?: string[];
 }
+
+/** How a receipt came about, from its signed content. Anything malformed reads as absent. */
+export function receiptOrigin(r: ApprovalReceipt): { repairedAt: string | null; unverified: string[] } {
+  const repairedAt = typeof r.repaired_at === 'string' ? r.repaired_at : null;
+  const unverified = Array.isArray(r.unverified) ? r.unverified.filter((f): f is string => typeof f === 'string') : [];
+  return { repairedAt, unverified };
+}
+
+/** Plain names for the receipt fields a backfilled receipt may not prove. */
+export const UNVERIFIED_FIELD_LABEL: Record<string, string> = {
+  ttl_expires_at: 'time limit (TTL)',
+  quorum_threshold: 'quorum threshold',
+};
 
 export interface StoredReceipt { receipt: ApprovalReceipt; signature: string }
 

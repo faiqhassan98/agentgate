@@ -13,8 +13,8 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { Pool } from 'pg';
-import { withClient } from '../db/pool';
-import { createChainVerifier, GENESIS_HASH } from '../audit/chain';
+import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
+import { chainedEventFromRow, createChainVerifier, GENESIS_HASH } from '../audit/chain';
 import type { ChainedEvent } from '../audit/chain';
 import { reconcileRunsWithChain } from '../audit/reconcile';
 import type { ChainHeadExport } from '../audit/export';
@@ -160,7 +160,7 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
     }
   }
 
-  const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+  const pool = new Pool({ connectionString: databaseUrl, max: 1, ...CLI_POOL_OPTIONS });
   // A connection that dies while idle in the pool must not crash the CLI; it is finishing anyway.
   pool.on('error', () => { /* ignore */ });
   let connected = false;
@@ -193,21 +193,7 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
           );
           if (rows.length === 0) break;
 
-          const page: ChainedEvent[] = rows.map(r => ({
-            seqNo: Number(r.seq_no),
-            actionRunId: r.action_run_id,
-            eventType: r.event_type,
-            actorId: r.actor_id,
-            toolName: r.tool_name,
-            payloadHash: r.payload_hash,
-            payloadRedacted: r.payload_redacted ?? undefined,
-            metadata: r.metadata ?? undefined,
-            prevEventHash: r.prev_event_hash,
-            eventHash: r.event_hash,
-            hmacKeyId: r.hmac_key_id,
-            createdAt: new Date(r.created_at).toISOString(),
-            hashVersion: r.hash_version,
-          }));
+          const page: ChainedEvent[] = rows.map(chainedEventFromRow);
 
           const feedResult = verifier.feed(page);
           if (feedResult && !feedResult.valid) {

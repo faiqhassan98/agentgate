@@ -30,6 +30,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { createPublicKey, verify } from 'node:crypto';
 import { verifyReceiptSig } from '../receipt/signer';
+import { receiptKind } from './verify-receipt';
 import { canonicalize } from '../audit/canonical';
 import type { ApprovalReceipt, StoredReceipt } from '../receipt/types';
 import type { EvidenceBundle, BundleAuditEvent, EmbeddedKey } from '../services/EvidenceService';
@@ -495,7 +496,16 @@ export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenc
 
   return {
     exitCode: 0,
-    output: JSON.stringify({ ok: true, signed, runs: bundle.runs.length, bundle_kind: bundle.bundle_kind }),
+    output: JSON.stringify({
+      ok: true, signed, runs: bundle.runs.length, bundle_kind: bundle.bundle_kind,
+      // From each receipt's signed content: receipts signed by repair after the decision,
+      // and the fields a backfilled receipt could not prove.
+      repaired_receipts: bundle.runs.flatMap(r => {
+        if (!r.receipt) return [];
+        const k = receiptKind(r.receipt.receipt as ApprovalReceipt);
+        return k.repaired ? [{ correlation_id: r.correlation_id, repaired_at: k.repaired_at, unverified: k.unverified }] : [];
+      }),
+    }),
     warnings,
   };
 }

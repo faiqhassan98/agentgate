@@ -55,9 +55,10 @@ export function createExecutor(
   }
 
   async function runOnce(): Promise<void> {
-    // Outcomes we already know come first. No new claims while any is unrecorded:
-    // the database is unavailable, and the queue stays small.
-    if (queue.size > 0 && !(await queue.flush(pool, config, catalog))) {
+    // Outcomes we already know come first. No new claims while the database is
+    // unavailable. An outcome that keeps failing for another reason stays queued
+    // (and is retried every poll) without stopping other runs from being executed.
+    if (queue.size > 0 && (await queue.flush(pool, config, catalog)) === 'unavailable') {
       noteDatabase(false);
       return;
     }
@@ -75,7 +76,7 @@ export function createExecutor(
         logger.error({ step: 'executor_claim_run', err }, 'executor: claim and run failed');
       }
     }
-    noteDatabase(available && queue.size === 0);
+    noteDatabase(available);
   }
 
   function scheduleNext(): void {
@@ -98,8 +99,8 @@ export function createExecutor(
     while (queue.size > 0) {
       const left = deadline - performance.now();
       if (left <= 0) break;
-      const done = await Promise.race([queue.flush(pool, config, catalog), sleep(left).then(() => false)]);
-      if (!done && queue.size > 0) await sleep(Math.min(250, Math.max(0, deadline - performance.now())));
+      await Promise.race([queue.flush(pool, config, catalog), sleep(left)]);
+      if (queue.size > 0) await sleep(Math.min(250, Math.max(0, deadline - performance.now())));
     }
     if (queue.size > 0) {
       logger.warn({ step: 'executor_shutdown', run_ids: queue.runIds() },
