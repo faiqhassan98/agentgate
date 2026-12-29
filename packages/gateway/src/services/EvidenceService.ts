@@ -7,6 +7,7 @@ import type { ReceiptKeyPair } from '../receipt/signer';
 import { batchFlush } from '../audit/writer';
 import { TERMINAL_STATES } from '../state-machine/machine';
 import { canonicalize } from '../audit/canonical';
+import { SafeMessageError } from '../logging/safeError';
 
 // ---------------------------------------------------------------------------
 // Bundle types (exported for CLI and route use)
@@ -85,7 +86,7 @@ export function signBundle(
 ): string {
   const keyId = keyRing.activeKeyId;
   const pair = keyRing.keys.get(keyId);
-  if (!pair) throw new Error(`bundle signer: key '${keyId}' not in key ring`);
+  if (!pair) throw new SafeMessageError('bundle signer: key ID not in key ring', { keyId });
   const privKey = createPrivateKey({ key: pair.privateKey, format: 'der', type: 'pkcs8' });
   const sigBuf = sign(null, Buffer.from(canonicalize(body)), privKey);
   return sigBuf.toString('base64url');
@@ -376,7 +377,7 @@ async function appendEvidenceExportedEvents(
     await client.query('COMMIT');
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    logger.error({ err: (err as Error).message }, 'appendEvidenceExportedEvents: failed');
+    logger.error({ err: err }, 'appendEvidenceExportedEvents: failed');
   } finally {
     client.release();
   }
@@ -429,7 +430,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       }
 
       appendEvidenceExportedEvents(pool, config, [run], 'single_run', exporterId).catch((err: unknown) => {
-        logger.error({ correlationId, err: (err as Error).message }, 'evidence export audit: unexpected error');
+        logger.error({ correlationId, err: err }, 'evidence export audit: unexpected error');
       });
 
       return bundle;
@@ -482,7 +483,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       }
 
       appendEvidenceExportedEvents(pool, config, rows, 'agent_range', exporterId).catch((err: unknown) => {
-        logger.error({ actorId, err: (err as Error).message }, 'evidence export audit: unexpected error');
+        logger.error({ actorId, err: err }, 'evidence export audit: unexpected error');
       });
 
       return bundle;

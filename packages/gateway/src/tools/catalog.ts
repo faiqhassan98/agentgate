@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { canonicalize } from '../audit/canonical';
 import { ToolCatalog } from './registry';
 import type { ToolDef, ActionClass } from './registry';
+import { SafeMessageError } from '../logging/safeError';
 
 interface CatalogEntry {
   name: string;
@@ -46,11 +47,11 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
   try {
     parsed = JSON.parse(raw) as CatalogFile;
   } catch (e) {
-    throw new Error(`loadCatalog: invalid JSON in ${filePath}: ${(e as Error).message}`);
+    throw new SafeMessageError('loadCatalog: the catalog file is not valid JSON', { path: filePath });
   }
 
   if (!parsed || !Array.isArray(parsed.tools) || parsed.tools.length === 0) {
-    throw new Error(`loadCatalog: catalog at ${filePath} must have a non-empty 'tools' array`);
+    throw new SafeMessageError("loadCatalog: the catalog must have a non-empty 'tools' array", { path: filePath });
   }
 
   const catalog = new ToolCatalog();
@@ -71,12 +72,13 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
 
   // Boot guard: validate every resourceAllowlist entry's path segments.
   for (const entry of parsed.tools) {
-    for (const allowedValue of entry.resourceAllowlist ?? []) {
+    for (const [position, allowedValue] of (entry.resourceAllowlist ?? []).entries()) {
       for (const segment of allowedValue.split('/')) {
         if (segment.length === 0 || !RESOURCE_SEGMENT_RE.test(segment)) {
-          throw new Error(
-            `loadCatalog: tool '${entry.name}' resourceAllowlist entry '${allowedValue}'` +
-            ` contains invalid segment '${segment}' — segments must match ^(?!\\.\\.\\.?$)[A-Za-z0-9._-]+$`,
+          throw new SafeMessageError(
+            'loadCatalog: a resourceAllowlist entry contains an invalid segment' +
+            ' — segments must match ^(?!\\.\\.\\.?$)[A-Za-z0-9._-]+$',
+            { tool: entry.name, allowlistEntry: position + 1 },
           );
         }
       }
@@ -91,8 +93,8 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
     const propKeys = Object.keys(schemaProps as Record<string, unknown>);
     for (const fieldName of entry.auditPlainFields) {
       if (!propKeys.includes(fieldName)) {
-        throw new Error(
-          `loadCatalog: tool '${entry.name}' auditPlainFields '${fieldName}' is not in schema.properties`,
+        throw new SafeMessageError(
+          'loadCatalog: an auditPlainFields entry is not in schema.properties', { tool: entry.name, field: fieldName },
         );
       }
     }
@@ -104,15 +106,16 @@ export function loadCatalog(filePath: string): LoadCatalogResult {
   for (const entry of parsed.tools) {
     if (entry.actionClass === 'write' || entry.actionClass === 'destructive') {
       if (entry.resourceAllowlist === undefined) {
-        throw new Error(
-          `loadCatalog: tool '${entry.name}' (${entry.actionClass}) must declare a resourceAllowlist` +
-          ` — write and destructive tools require an explicit resource scope`,
+        throw new SafeMessageError(
+          'loadCatalog: write and destructive tools must declare a resourceAllowlist (an explicit resource scope)',
+          { tool: entry.name, actionClass: entry.actionClass },
         );
       }
       if (entry.resourceKey === undefined && entry.resourceField === undefined) {
-        throw new Error(
-          `loadCatalog: tool '${entry.name}' (${entry.actionClass}) must declare a resourceKey or resourceField` +
-          ` — a resourceAllowlist alone cannot be enforced without a key to check`,
+        throw new SafeMessageError(
+          'loadCatalog: write and destructive tools must declare a resourceKey or resourceField' +
+          ' — a resourceAllowlist alone cannot be enforced without a key to check',
+          { tool: entry.name, actionClass: entry.actionClass },
         );
       }
     }

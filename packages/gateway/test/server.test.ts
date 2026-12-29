@@ -5,7 +5,12 @@
  * Tests warnIfTrustProxy helper.
  */
 import type { QueryResult } from 'pg';
-import { warnIfTrustProxy } from '../src/warnIfTrustProxy';
+import { warnIfTrustProxy, TRUST_PROXY_WARNING } from '../src/warnIfTrustProxy';
+import { logs, clearLogs } from './helpers/logCapture';
+jest.mock('../src/logger', () => ({
+  ...jest.requireActual('../src/logger'),
+  logger: jest.requireActual('./helpers/logCapture').captureLogger,
+}));
 
 // Set required env vars before importing loadConfig
 process.env.AGENT_ID               = 'agent-001';
@@ -120,7 +125,9 @@ describe('server main() — superuser guard', () => {
 // ---------------------------------------------------------------------------
 describe('server main() — boot warning for missing allowlists', () => {
   let exitSpy: jest.SpyInstance;
-  let warnSpy: jest.SpyInstance;
+  const allowlistWarned = (): boolean => logs().some(
+    l => l['level'] === 40 && typeof l['msg'] === 'string' && l['msg'].includes('resourceAllowlist'),
+  );
 
   beforeEach(() => {
     mockListen = jest.fn((_port: number, _host: string, cb: () => void) => { cb(); return {} as never; });
@@ -128,31 +135,24 @@ describe('server main() — boot warning for missing allowlists', () => {
     exitSpy = jest.spyOn(process, 'exit').mockImplementation((_code?) => {
       throw new Error(`process.exit(${_code})`);
     });
-    warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    clearLogs();
   });
 
   afterEach(() => {
     exitSpy.mockRestore();
-    warnSpy.mockRestore();
     delete process.env['CATALOG_PATH'];
   });
 
   it('logs a JSON warn when booting with tools.json (get_issue lacks resourceAllowlist)', async () => {
     process.env['CATALOG_PATH'] = join(__dirname, '..', 'config', 'tools.json');
     await main();
-    const warned = warnSpy.mock.calls.some(
-      args => typeof args[0] === 'string' && args[0].includes('resourceAllowlist'),
-    );
-    expect(warned).toBe(true);
+    expect(allowlistWarned()).toBe(true);
   });
 
   it('logs no resourceAllowlist warn when booting with tools.demo.json (all tools allowlisted)', async () => {
     process.env['CATALOG_PATH'] = join(__dirname, '..', 'config', 'tools.demo.json');
     await main();
-    const warned = warnSpy.mock.calls.some(
-      args => typeof args[0] === 'string' && args[0].includes('resourceAllowlist'),
-    );
-    expect(warned).toBe(false);
+    expect(allowlistWarned()).toBe(false);
   });
 });
 
@@ -161,19 +161,26 @@ describe('server main() — boot warning for missing allowlists', () => {
 // ---------------------------------------------------------------------------
 describe('warnIfTrustProxy', () => {
   it('logs a JSON warn line when trustProxyHops > 0', () => {
-    const lines: string[] = [];
-    warnIfTrustProxy({ trustProxyHops: 2 }, (msg) => lines.push(msg));
-    expect(lines).toHaveLength(1);
-    const parsed = JSON.parse(lines[0]!);
-    expect(parsed.level).toBe('warn');
-    expect(parsed.msg).toMatch(/X-Forwarded-For/);
-    expect(parsed.msg).toMatch(/AUTH_FAIL_\*/);
-    expect(parsed.trustProxyHops).toBe(2);
+    const calls: Array<[Record<string, unknown>, string]> = [];
+    warnIfTrustProxy({ trustProxyHops: 2 }, (fields, msg) => calls.push([fields, msg]));
+    expect(calls).toHaveLength(1);
+    const [fields, msg] = calls[0]!;
+    expect(msg).toBe(TRUST_PROXY_WARNING);
+    expect(msg).toMatch(/X-Forwarded-For/);
+    expect(msg).toMatch(/AUTH_FAIL_\*/);
+    expect(fields).toEqual({ trustProxyHops: 2 });
+  });
+
+  it('default sink writes one warn line through the logger', () => {
+    clearLogs();
+    warnIfTrustProxy({ trustProxyHops: 2 });
+    expect(logs()).toHaveLength(1);
+    expect(logs()[0]).toMatchObject({ level: 40, msg: TRUST_PROXY_WARNING, trustProxyHops: 2 });
   });
 
   it('logs nothing when trustProxyHops is 0', () => {
-    const lines: string[] = [];
-    warnIfTrustProxy({ trustProxyHops: 0 }, (msg) => lines.push(msg));
-    expect(lines).toHaveLength(0);
+    const calls: unknown[] = [];
+    warnIfTrustProxy({ trustProxyHops: 0 }, (fields, msg) => calls.push([fields, msg]));
+    expect(calls).toHaveLength(0);
   });
 });

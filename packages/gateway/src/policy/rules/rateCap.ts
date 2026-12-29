@@ -4,6 +4,7 @@ import type { ActionClass } from '@gateway/tools/registry';
 import type { PolicyVerdict } from '../types';
 import { READ_RATE_CAP } from '../limits';
 import { coalesceNow } from '@gateway/db/time';
+import { SafeMessageError } from '@gateway/logging/safeError';
 
 /**
  * Read-only rate cap. Atomically increments the per-actor/tool/minute bucket and checks it.
@@ -29,7 +30,7 @@ export async function rateCapRule(
     [actorId, toolName, clockOverride],
   );
 
-  if (!rows[0]) throw new Error('rate_cap upsert returned no rows');
+  if (!rows[0]) throw new SafeMessageError('rate_cap upsert returned no rows');
   const count = rows[0].action_count;
   if (count > READ_RATE_CAP) {
     return { rule: 'rateCap', outcome: 'escalate', reason: ReasonCode.ESCALATED_RATE_CAP };

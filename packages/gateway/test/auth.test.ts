@@ -1,4 +1,11 @@
 import request from 'supertest';
+import { logs, rawLogs, clearLogs } from './helpers/logCapture';
+
+// Real log output (production logger config) captured in memory.
+jest.mock('../src/logger', () => ({
+  ...jest.requireActual('../src/logger'),
+  logger: jest.requireActual('./helpers/logCapture').captureLogger,
+}));
 import express from 'express';
 import { createHmac } from 'node:crypto';
 import type { Pool } from 'pg';
@@ -347,7 +354,7 @@ describe('loadConfig', () => {
 
   it('db mode: TOKEN_HMAC_PEPPER must differ from audit key', () => {
     withEnv({ ...dbFull, TOKEN_HMAC_PEPPER: AUDIT_KEY }, () => {
-      expect(() => loadConfig()).toThrow(/TOKEN_HMAC_PEPPER must differ from AUDIT_HMAC_KEYS/);
+      expect(() => loadConfig()).toThrow(/TOKEN_HMAC_PEPPER must differ from every AUDIT_HMAC_KEYS entry/);
     });
   });
 
@@ -562,8 +569,8 @@ describe('loadConfig: REDACTION_HMAC_KEY', () => {
 // ---------------------------------------------------------------------------
 describe('authLogger: 401 and 403 produce structured log lines', () => {
   let app: AppBundle;
-  let logLines: string[];
-  let consoleSpy: jest.SpyInstance;
+  // One JSON line per entry, as written by the logger.
+  const logLines = (): string[] => logs().map(l => JSON.stringify(l));
 
   beforeAll(() => {
     const cfg = makeConfig();
@@ -571,34 +578,30 @@ describe('authLogger: 401 and 403 produce structured log lines', () => {
   });
   afterAll(() => { app?.stop(); });
 
-  beforeEach(() => {
-    logLines = [];
-    consoleSpy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
-      if (typeof args[0] === 'string') logLines.push(args[0]);
-    });
-  });
-  afterEach(() => consoleSpy.mockRestore());
+  beforeEach(() => { clearLogs(); });
 
   it('401 produces exactly one log line with step=auth_failure and no token', async () => {
     const badToken = 'bad-token-that-is-not-the-real-one-at-all';
     await request(app).get('/health').set('Authorization', `Bearer ${badToken}`);
     // health is unauthenticated — trigger 401 via a real route
     await request(app).post('/actions').set('Authorization', `Bearer ${badToken}`);
-    const authLines = logLines.filter(l => {
+    const authLines = logLines().filter(l => {
       try { return JSON.parse(l).step === 'auth_failure'; } catch { return false; }
     });
     expect(authLines.length).toBeGreaterThanOrEqual(1);
     for (const line of authLines) {
       const parsed = JSON.parse(line);
-      expect(parsed.level).toBe('warn');
+      expect(parsed.level).toBe(40); // pino: warn
       expect(parsed.status).toBe(401);
       expect(line).not.toContain(badToken);
     }
+    // Nothing written by any logger (request lines included) contains the token.
+    expect(rawLogs()).not.toContain(badToken);
   });
 
   it('200 response does not produce an auth_failure log line', async () => {
     await request(app).get('/health');
-    const authLines = logLines.filter(l => {
+    const authLines = logLines().filter(l => {
       try { return JSON.parse(l).step === 'auth_failure'; } catch { return false; }
     });
     expect(authLines).toHaveLength(0);
@@ -610,15 +613,16 @@ describe('authLogger: 401 and 403 produce structured log lines', () => {
     const badToken = 'bad-rate-limit-token!!!!';
     await request(tightApp).post('/actions').set('Authorization', `Bearer ${badToken}`); // 401
     await request(tightApp).post('/actions').set('Authorization', `Bearer ${badToken}`); // 429
-    const rateLimitLines = logLines.filter(l => {
+    const rateLimitLines = logLines().filter(l => {
       try { return JSON.parse(l).step === 'auth_rate_limited'; } catch { return false; }
     });
     expect(rateLimitLines).toHaveLength(1);
     const parsed = JSON.parse(rateLimitLines[0]!);
     expect(parsed.status).toBe(429);
     expect(rateLimitLines[0]!).not.toContain(badToken);
+    expect(rawLogs()).not.toContain(badToken);
     // No auth_failure line for the 429 (only for 401/403)
-    const failLines = logLines.filter(l => {
+    const failLines = logLines().filter(l => {
       try { const p = JSON.parse(l); return p.step === 'auth_failure' && p.status === 429; } catch { return false; }
     });
     expect(failLines).toHaveLength(0);
@@ -858,20 +862,18 @@ describe('ToolCatalog.warnIfMissingAllowlist', () => {
       resourceField: 'p',
       resourceAllowlist: ['/safe'],
     });
-    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
+    clearLogs();
+    {
       c.warnIfMissingAllowlist();
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-      const arg = warnSpy.mock.calls[0]?.[0] as string;
-      const parsed = JSON.parse(arg) as { tools: string[]; msg: string };
+      expect(logs()).toHaveLength(1);
+      const parsed = logs()[0] as { tools: string[]; msg: string; level: number };
+      expect(parsed.level).toBe(40); // pino: warn
       expect(parsed.tools).toEqual(['needs_allowlist']);
       expect(parsed.tools).not.toContain('has_allowlist');
       // The rule denies all calls when the allowlist is missing/empty; the warning must say so.
       expect(parsed.msg).toContain('will be blocked');
       expect(parsed.msg).toContain('BLOCKED_RESOURCE_NOT_ALLOWED');
       expect(parsed.msg).not.toContain('enforcement disabled');
-    } finally {
-      warnSpy.mockRestore();
     }
   });
 
@@ -882,15 +884,10 @@ describe('ToolCatalog.warnIfMissingAllowlist', () => {
       schema: { type: 'object', additionalProperties: false, properties: { owner: { type: 'string', maxLength: 64 }, repo: { type: 'string', maxLength: 64 } }, maxProperties: 2 },
       resourceKey: '{owner}/{repo}',
     });
-    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      c.warnIfMissingAllowlist();
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-      const arg = warnSpy.mock.calls[0]?.[0] as string;
-      expect((JSON.parse(arg) as { tools: string[] }).tools).toContain('key_no_list');
-    } finally {
-      warnSpy.mockRestore();
-    }
+    clearLogs();
+    c.warnIfMissingAllowlist();
+    expect(logs()).toHaveLength(1);
+    expect((logs()[0] as { tools: string[] }).tools).toContain('key_no_list');
   });
 
   it('no warning when all tools with resourceField/resourceKey have non-empty resourceAllowlist', () => {
@@ -901,13 +898,9 @@ describe('ToolCatalog.warnIfMissingAllowlist', () => {
       resourceField: 'p',
       resourceAllowlist: ['/ok'],
     });
-    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      c.warnIfMissingAllowlist();
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
+    clearLogs();
+    c.warnIfMissingAllowlist();
+    expect(logs()).toHaveLength(0);
   });
 
   it('no warning for tools without resourceField or resourceKey', () => {
@@ -916,13 +909,9 @@ describe('ToolCatalog.warnIfMissingAllowlist', () => {
       actionClass: 'write', riskTier: 2,
       schema: { type: 'object', additionalProperties: false, properties: {}, maxProperties: 0 },
     });
-    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      c.warnIfMissingAllowlist();
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
+    clearLogs();
+    c.warnIfMissingAllowlist();
+    expect(logs()).toHaveLength(0);
   });
 });
 

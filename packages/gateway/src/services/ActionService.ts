@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
+import { plain } from '../logging/serializeError';
 import { logger } from '../logger';
 import { connectFromPool } from '../db/pool';
 import { canonicalize, bindingHash } from '../audit/canonical';
@@ -19,6 +20,7 @@ import type { ProposeInput, ProposeResult } from './types';
 import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } from '../policy/limits';
 import { coalesceNow, intervalSecs } from '../db/time';
 import { postPendingRun } from '../connectors/slack/notify';
+import { SafeMessageError } from '../logging/safeError';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -51,7 +53,8 @@ async function propose(
 
   const toolDef = catalog.lookup(toolName);
   if (!toolDef) {
-    logger.warn({ step: 'unknown_tool_blocked', actorId, toolName });
+    // tool_name is agent input: logged only when it is a plain name.
+    logger.warn({ step: 'unknown_tool_blocked', actorId, toolName: plain(toolName) ?? '[not a plain name]' }, 'unknown tool blocked');
     return { kind: 'tool_not_found' };
   }
 
@@ -167,7 +170,7 @@ async function propose(
           actionClass: toolDef.actionClass,
           ttlExpiresAt: run.ttl_expires_at,
         }, config.publicUiUrl).catch((err: unknown) => {
-          logger.error({ err: (err as Error).message, correlationId: run.correlation_id }, 'slack: postPendingRun unexpected error');
+          logger.error({ err: err, correlationId: run.correlation_id }, 'slack: postPendingRun unexpected error');
         });
       }
       return { kind: 'pending_approval', correlationId: run.correlation_id, ttlExpiresAt: run.ttl_expires_at };
@@ -221,7 +224,7 @@ async function handleIdempotentConflict(
 
   if (!rows[0]) {
     await client.query('ROLLBACK');
-    throw new Error('idempotency conflict but no existing row found');
+    throw new SafeMessageError('idempotency conflict but no existing row found');
   }
 
   const ex = rows[0];
@@ -271,7 +274,7 @@ async function handleIdempotentConflict(
             metadata: { reason: ReasonCode.IDEMPOTENCY_MISMATCH_CAP },
           }, config.auditHmacKeys, clock);
         } catch (auditErr) {
-          logger.error({ err: (auditErr as Error).message }, 'idempotency_mismatch_capped audit write failed');
+          logger.error({ err: auditErr }, 'idempotency_mismatch_capped audit write failed');
         }
       }
       await client.query('COMMIT');
@@ -296,7 +299,7 @@ async function handleIdempotentConflict(
       }, config.auditHmacKeys, clock);
       await client.query('COMMIT');
     } catch (auditErr) {
-      logger.error({ err: (auditErr as Error).message }, 'idempotency_mismatch audit write failed');
+      logger.error({ err: auditErr }, 'idempotency_mismatch audit write failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     }
 

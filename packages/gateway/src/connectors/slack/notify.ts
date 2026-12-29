@@ -1,5 +1,6 @@
 import { logger } from '@gateway/logger';
 import type { ActionClass } from '@gateway/tools/registry';
+import { plain } from '@gateway/logging/serializeError';
 
 export interface SlackNotifyConfig {
   botToken: string;
@@ -38,12 +39,12 @@ export async function postPendingRun(
     });
     const json = await res.json() as { ok: boolean; ts?: string; error?: string };
     if (!json.ok) {
-      logger.warn({ slackError: json.error, correlationId: run.correlationId }, 'slack: postPendingRun failed');
+      logger.warn({ slackError: plain(json.error) ?? '[not a plain code]', correlationId: run.correlationId }, 'slack: postPendingRun failed');
       return null;
     }
     return json.ts ?? null;
   } catch (err) {
-    logger.warn({ err: (err as Error).message, correlationId: run.correlationId }, 'slack: postPendingRun: fetch failed');
+    logger.warn({ err: err, correlationId: run.correlationId }, 'slack: postPendingRun: fetch failed');
     return null;
   }
 }
@@ -129,10 +130,10 @@ export async function updateMessageProgress(
     });
     const json = await res.json() as { ok: boolean; error?: string };
     if (!json.ok) {
-      logger.warn({ slackError: json.error, correlationId }, 'slack: updateMessageProgress failed');
+      logger.warn({ slackError: plain(json.error) ?? '[not a plain code]', correlationId }, 'slack: updateMessageProgress failed');
     }
   } catch (err) {
-    logger.warn({ err: (err as Error).message, correlationId }, 'slack: updateMessageProgress: fetch failed');
+    logger.warn({ err: err, correlationId }, 'slack: updateMessageProgress: fetch failed');
   }
 }
 
@@ -161,9 +162,9 @@ export async function updateMessage(
     });
     const json = await res.json() as { ok: boolean; error?: string };
     if (!json.ok) {
-      logger.warn({ slackError: json.error, correlationId }, 'slack: updateMessage failed');
+      logger.warn({ slackError: plain(json.error) ?? '[not a plain code]', correlationId }, 'slack: updateMessage failed');
     }
   } catch (err) {
-    logger.warn({ err: (err as Error).message, correlationId }, 'slack: updateMessage: fetch failed');
+    logger.warn({ err: err, correlationId }, 'slack: updateMessage: fetch failed');
   }
 }

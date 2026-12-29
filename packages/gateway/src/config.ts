@@ -2,6 +2,9 @@ import { timingSafeEqual, createHash, createPrivateKey, createPublicKey } from '
 import { readFileSync } from 'node:fs';
 import type { ReceiptKeyPair } from './receipt/signer';
 import { parseApproverMap } from './connectors/slack/mapping';
+import { SafeMessageError } from './logging/safeError';
+import { registerSecretVar } from './logging/scrub';
+import { LOG_LEVELS } from './logging/logger';
 
 // ---- Key ring ---------------------------------------------------------------
 
@@ -19,7 +22,7 @@ export function makeKeyRing<T>(key: T, id = 'k1'): KeyRing<T> {
 /** Active key for the ring; throws if the active ID is somehow absent (config bug). */
 export function activeKey<T>(ring: KeyRing<T>): T {
   const k = ring.keys.get(ring.activeKeyId);
-  if (k === undefined) throw new Error(`key ring: active key ID '${ring.activeKeyId}' not found`);
+  if (k === undefined) throw new SafeMessageError('key ring: the active key ID is not in the key ring', { keyId: ring.activeKeyId });
   return k;
 }
 
@@ -46,19 +49,29 @@ const FILE_SUPPORTED_VARS = new Set([
  * - Otherwise → returns process.env[name] (may be undefined).
  */
 export function resolveSecret(name: string): string | undefined {
+  const value = resolveSecretValue(name);
+  // Every secret the gateway reads (also from *_FILE) is scrubbed from log lines.
+  if (FILE_SUPPORTED_VARS.has(name)) registerSecretVar(name, value);
+  return value;
+}
+
+function resolveSecretValue(name: string): string | undefined {
   if (!FILE_SUPPORTED_VARS.has(name)) {
     return (process.env[name] ?? '').trim() || undefined;
   }
   const direct = process.env[name];
   const filePath = process.env[`${name}_FILE`];
   if (direct !== undefined && direct.trim() !== '' && filePath !== undefined && filePath.trim() !== '') {
-    throw new Error(`${name} and ${name}_FILE are both set — use one or the other`);
+    throw new SafeMessageError(`${name} and ${name}_FILE are both set — use one or the other`);
   }
   if (filePath !== undefined && filePath.trim() !== '') {
     try {
       return readFileSync(filePath.trim(), 'utf8').trim();
     } catch (e) {
-      throw new Error(`${name}_FILE: cannot read '${filePath.trim()}': ${(e as Error).message}`);
+      const code = (e as { code?: unknown }).code;
+      throw new SafeMessageError(`${name}_FILE: cannot read the file`, {
+        path: filePath.trim(), ...(typeof code === 'string' ? { code } : {}),
+      });
     }
   }
   return direct !== undefined ? direct.trim() || undefined : undefined;
@@ -183,7 +196,7 @@ function hashToken(token: string): Buffer {
 
 function validateKeyId(id: string, varName: string): void {
   if (!KEY_ID_RE.test(id)) {
-    throw new Error(`${varName}: ID '${id}' must match ^[A-Za-z0-9_-]{1,32}$`);
+    throw new SafeMessageError(`${varName}: every key ID must match ^[A-Za-z0-9_-]{1,32}$`);
   }
 }
 
@@ -192,15 +205,15 @@ function parseHmacKeyRing(keysStr: string, activeId: string): KeyRing<string> {
   const keys = new Map<string, string>();
   for (const entry of keysStr.split(',')) {
     const colonIdx = entry.indexOf(':');
-    if (colonIdx === -1) throw new Error(`AUDIT_HMAC_KEYS: malformed entry (expected id:key)`);
+    if (colonIdx === -1) throw new SafeMessageError(`AUDIT_HMAC_KEYS: malformed entry (expected id:key)`);
     const id = entry.slice(0, colonIdx).trim();
     const raw = entry.slice(colonIdx + 1); // everything after first colon is the key
     validateKeyId(id, 'AUDIT_HMAC_KEYS');
-    if (raw.length < 32) throw new Error(`AUDIT_HMAC_KEYS: key for ID '${id}' must be at least 32 characters`);
+    if (raw.length < 32) throw new SafeMessageError('AUDIT_HMAC_KEYS: each key must be at least 32 characters', { keyId: id });
     keys.set(id, raw);
   }
   if (!keys.has(activeId)) {
-    throw new Error(`AUDIT_HMAC_ACTIVE_KEY_ID '${activeId}' is not in AUDIT_HMAC_KEYS`);
+    throw new SafeMessageError('AUDIT_HMAC_ACTIVE_KEY_ID is not in AUDIT_HMAC_KEYS', { keyId: activeId });
   }
   return { keys, activeKeyId: activeId };
 }
@@ -210,17 +223,17 @@ function parsePayloadKeyRing(keysStr: string, activeId: string): KeyRing<Buffer>
   const keys = new Map<string, Buffer>();
   for (const entry of keysStr.split(',')) {
     const colonIdx = entry.indexOf(':');
-    if (colonIdx === -1) throw new Error(`PAYLOAD_KEYS: malformed entry (expected id:hex64)`);
+    if (colonIdx === -1) throw new SafeMessageError(`PAYLOAD_KEYS: malformed entry (expected id:hex64)`);
     const id = entry.slice(0, colonIdx).trim();
     const raw = entry.slice(colonIdx + 1).trim();
     validateKeyId(id, 'PAYLOAD_KEYS');
     if (!/^[0-9a-fA-F]{64}$/.test(raw)) {
-      throw new Error(`PAYLOAD_KEYS: key for ID '${id}' must be 64 hex chars (32 bytes)`);
+      throw new SafeMessageError('PAYLOAD_KEYS: each key must be 64 hex chars (32 bytes)', { keyId: id });
     }
     keys.set(id, Buffer.from(raw, 'hex'));
   }
   if (!keys.has(activeId)) {
-    throw new Error(`PAYLOAD_ACTIVE_KEY_ID '${activeId}' is not in PAYLOAD_KEYS`);
+    throw new SafeMessageError('PAYLOAD_ACTIVE_KEY_ID is not in PAYLOAD_KEYS', { keyId: activeId });
   }
   return { keys, activeKeyId: activeId };
 }
@@ -230,7 +243,7 @@ function parseReceiptKeyRing(keysStr: string, activeId: string): KeyRing<Receipt
   const keys = new Map<string, ReceiptKeyPair>();
   for (const entry of keysStr.split(',')) {
     const colonIdx = entry.indexOf(':');
-    if (colonIdx === -1) throw new Error('RECEIPT_SIGNING_KEYS: malformed entry (expected id:base64url-pkcs8-private)');
+    if (colonIdx === -1) throw new SafeMessageError('RECEIPT_SIGNING_KEYS: malformed entry (expected id:base64url-pkcs8-private)');
     const id = entry.slice(0, colonIdx).trim();
     const raw = entry.slice(colonIdx + 1).trim();
     validateKeyId(id, 'RECEIPT_SIGNING_KEYS');
@@ -241,12 +254,15 @@ function parseReceiptKeyRing(keysStr: string, activeId: string): KeyRing<Receipt
       const privKey = createPrivateKey({ key: privateKeyBuf, format: 'der', type: 'pkcs8' });
       publicKeyBuf = createPublicKey(privKey).export({ type: 'spki', format: 'der' }) as Buffer;
     } catch (e) {
-      throw new Error(`RECEIPT_SIGNING_KEYS: key for ID '${id}' is not valid Ed25519 PKCS#8 DER: ${(e as Error).message}`);
+      const code = (e as { code?: unknown }).code;
+      throw new SafeMessageError('RECEIPT_SIGNING_KEYS: each key must be a valid Ed25519 PKCS#8 DER private key', {
+        keyId: id, ...(typeof code === 'string' ? { code } : {}),
+      });
     }
     keys.set(id, { privateKey: privateKeyBuf, publicKey: publicKeyBuf });
   }
   if (!keys.has(activeId)) {
-    throw new Error(`RECEIPT_SIGNING_ACTIVE_KEY_ID '${activeId}' is not in RECEIPT_SIGNING_KEYS`);
+    throw new SafeMessageError('RECEIPT_SIGNING_ACTIVE_KEY_ID is not in RECEIPT_SIGNING_KEYS', { keyId: activeId });
   }
   return { keys, activeKeyId: activeId };
 }
@@ -278,7 +294,7 @@ function checkProductionGuards(
 
   const checkChangeme = (name: string, value: string | undefined): void => {
     if (value !== undefined && value.startsWith('change-me')) {
-      throw new Error(`${name}: refusing to boot in production with a placeholder value`);
+      throw new SafeMessageError(`${name}: refusing to boot in production with a placeholder value`);
     }
   };
 
@@ -289,8 +305,8 @@ function checkProductionGuards(
 
   for (const [id, keyValue] of raw.auditHmacKeys.keys) {
     if (keyValue.startsWith('change-me')) {
-      throw new Error(
-        `AUDIT_HMAC_KEYS[${id}]: refusing to boot in production with a placeholder value`,
+      throw new SafeMessageError(
+        'AUDIT_HMAC_KEYS: refusing to boot in production with a placeholder value', { keyId: id },
       );
     }
   }
@@ -302,8 +318,8 @@ function checkProductionGuards(
     const id = entry.slice(0, colonIdx).trim();
     const hexVal = entry.slice(colonIdx + 1).trim();
     if (WEAK_PAYLOAD_HEX_VALUES.has(hexVal)) {
-      throw new Error(
-        `PAYLOAD_KEYS[${id}]: refusing to boot in production with the example all-zero key`,
+      throw new SafeMessageError(
+        'PAYLOAD_KEYS: refusing to boot in production with the example all-zero key', { keyId: id },
       );
     }
   }
@@ -315,7 +331,7 @@ function checkProductionGuards(
     raw.databaseUrl.includes('sslmode=verify-full')
   );
   if (!hasTls && (process.env['ALLOW_INSECURE_DB_TLS'] ?? '').toLowerCase() !== 'true') {
-    throw new Error(
+    throw new SafeMessageError(
       'DATABASE_URL: refusing to boot in production without TLS ' +
       '(sslmode=require/verify-ca/verify-full). ' +
       'Set ALLOW_INSECURE_DB_TLS=true if TLS is handled at the network layer.',
@@ -327,10 +343,15 @@ function checkProductionGuards(
 export function loadConfig(): GatewayConfig {
   const get = (k: string): string => (resolveSecret(k) ?? '');
 
+  const logLevel = get('LOG_LEVEL');
+  if (logLevel !== '' && !(LOG_LEVELS as readonly string[]).includes(logLevel)) {
+    throw new SafeMessageError(`LOG_LEVEL has an invalid value. Accepted: ${LOG_LEVELS.join(' | ')}`);
+  }
+
   const identityModeRaw = get('IDENTITY_TABLE_MODE');
   if (identityModeRaw !== '' && identityModeRaw !== 'env' && identityModeRaw !== 'db') {
-    throw new Error(
-      `IDENTITY_TABLE_MODE has invalid value '${identityModeRaw}'. Accepted: env | db`,
+    throw new SafeMessageError(
+      'IDENTITY_TABLE_MODE has an invalid value. Accepted: env | db',
     );
   }
   const identityMode: 'env' | 'db' = identityModeRaw === 'db' ? 'db' : 'env';
@@ -339,7 +360,7 @@ export function loadConfig(): GatewayConfig {
     // db mode: refuse env-token vars to prevent silent dual auth.
     const conflicts = ['AGENT_TOKEN', 'APPROVER_TOKEN', 'AGENT_ID', 'APPROVER_ID'].filter(k => get(k) !== '');
     if (conflicts.length > 0) {
-      throw new Error(`IDENTITY_TABLE_MODE=db must not coexist with: ${conflicts.join(', ')}`);
+      throw new SafeMessageError(`IDENTITY_TABLE_MODE=db must not coexist with: ${conflicts.join(', ')}`);
     }
   }
 
@@ -354,7 +375,7 @@ export function loadConfig(): GatewayConfig {
     : ([] as const);
 
   const missing = ([...envModeRequired, ...baseRequired] as readonly string[]).filter(k => !get(k));
-  if (missing.length) throw new Error(`Missing required env vars: ${missing.join(', ')}`);
+  if (missing.length) throw new SafeMessageError(`Missing required env vars: ${missing.join(', ')}`);
 
   const databaseUrl = get('DATABASE_URL');
 
@@ -374,14 +395,14 @@ export function loadConfig(): GatewayConfig {
     approverId    = get('APPROVER_ID');
     rawApproverToken = get('APPROVER_TOKEN');
 
-    if (rawAgentToken.length < 32) throw new Error('AGENT_TOKEN must be at least 32 characters');
-    if (rawApproverToken.length < 32) throw new Error('APPROVER_TOKEN must be at least 32 characters');
-    if (rawAgentToken === rawApproverToken) throw new Error('AGENT_TOKEN and APPROVER_TOKEN must differ');
-    if (agentId === approverId) throw new Error('AGENT_ID and APPROVER_ID must differ');
-    if (agentId.length > 128) throw new Error('AGENT_ID must be at most 128 characters');
-    if (approverId.length > 128) throw new Error('APPROVER_ID must be at most 128 characters');
-    if (/[\x00-\x1f\x7f]/.test(agentId)) throw new Error('AGENT_ID must not contain control characters');
-    if (/[\x00-\x1f\x7f]/.test(approverId)) throw new Error('APPROVER_ID must not contain control characters');
+    if (rawAgentToken.length < 32) throw new SafeMessageError('AGENT_TOKEN must be at least 32 characters');
+    if (rawApproverToken.length < 32) throw new SafeMessageError('APPROVER_TOKEN must be at least 32 characters');
+    if (rawAgentToken === rawApproverToken) throw new SafeMessageError('AGENT_TOKEN and APPROVER_TOKEN must differ');
+    if (agentId === approverId) throw new SafeMessageError('AGENT_ID and APPROVER_ID must differ');
+    if (agentId.length > 128) throw new SafeMessageError('AGENT_ID must be at most 128 characters');
+    if (approverId.length > 128) throw new SafeMessageError('APPROVER_ID must be at most 128 characters');
+    if (/[\x00-\x1f\x7f]/.test(agentId)) throw new SafeMessageError('AGENT_ID must not contain control characters');
+    if (/[\x00-\x1f\x7f]/.test(approverId)) throw new SafeMessageError('APPROVER_ID must not contain control characters');
 
     agentTokenHash    = hashToken(rawAgentToken);
     approverTokenHash = hashToken(rawApproverToken);
@@ -394,72 +415,72 @@ export function loadConfig(): GatewayConfig {
   const ttlRaw = get('TTL_DEFAULT_SECONDS');
   const defaultTtlSeconds = ttlRaw ? Number(ttlRaw) : 300;
   if (!Number.isInteger(defaultTtlSeconds) || defaultTtlSeconds < 1 || defaultTtlSeconds > 604800) {
-    throw new Error('TTL_DEFAULT_SECONDS must be an integer in [1, 604800]');
+    throw new SafeMessageError('TTL_DEFAULT_SECONDS must be an integer in [1, 604800]');
   }
 
   const advRaw = get('ADVISORY_THRESHOLD');
   const advisoryThreshold = advRaw ? Number(advRaw) : 0.8;
   if (!Number.isFinite(advisoryThreshold) || advisoryThreshold < 0 || advisoryThreshold > 1) {
-    throw new Error('ADVISORY_THRESHOLD must be a number in [0, 1]');
+    throw new SafeMessageError('ADVISORY_THRESHOLD must be a number in [0, 1]');
   }
 
   const dbPoolMaxRaw = get('DB_POOL_MAX');
   const dbPoolMax = dbPoolMaxRaw ? Number(dbPoolMaxRaw) : 20;
   if (!Number.isInteger(dbPoolMax) || dbPoolMax <= 0) {
-    throw new Error('DB_POOL_MAX must be a positive integer');
+    throw new SafeMessageError('DB_POOL_MAX must be a positive integer');
   }
 
   const maxInFlightRaw = get('MAX_INFLIGHT_PER_ACTOR');
   const maxInFlightPerActor = maxInFlightRaw ? Number(maxInFlightRaw) : 5;
   if (!Number.isInteger(maxInFlightPerActor) || maxInFlightPerActor <= 0) {
-    throw new Error('MAX_INFLIGHT_PER_ACTOR must be a positive integer');
+    throw new SafeMessageError('MAX_INFLIGHT_PER_ACTOR must be a positive integer');
   }
   if (maxInFlightPerActor >= dbPoolMax / 2) {
-    throw new Error(
-      `MAX_INFLIGHT_PER_ACTOR (${maxInFlightPerActor}) must be below half of DB_POOL_MAX (${dbPoolMax})`,
+    throw new SafeMessageError(
+      'MAX_INFLIGHT_PER_ACTOR must be below half of DB_POOL_MAX', { maxInFlightPerActor, dbPoolMax },
     );
   }
 
   const bucketCapRaw = get('RATE_BUCKET_CAPACITY');
   const rateBucketCapacity = bucketCapRaw ? Number(bucketCapRaw) : 20;
   if (!Number.isInteger(rateBucketCapacity) || rateBucketCapacity <= 0) {
-    throw new Error('RATE_BUCKET_CAPACITY must be a positive integer');
+    throw new SafeMessageError('RATE_BUCKET_CAPACITY must be a positive integer');
   }
 
   const bucketRefillRaw = get('RATE_REFILL_PER_SEC');
   const rateBucketRefillPerSec = bucketRefillRaw ? Number(bucketRefillRaw) : 10;
   if (!Number.isFinite(rateBucketRefillPerSec) || rateBucketRefillPerSec <= 0) {
-    throw new Error('RATE_REFILL_PER_SEC must be a positive number');
+    throw new SafeMessageError('RATE_REFILL_PER_SEC must be a positive number');
   }
 
   const sweepIntervalRaw = get('EXPIRY_SWEEP_INTERVAL_MS');
   const sweeperIntervalMs = sweepIntervalRaw ? Number(sweepIntervalRaw) : 5000;
   if (!Number.isInteger(sweeperIntervalMs) || sweeperIntervalMs < 1000) {
-    throw new Error('EXPIRY_SWEEP_INTERVAL_MS must be an integer >= 1000');
+    throw new SafeMessageError('EXPIRY_SWEEP_INTERVAL_MS must be an integer >= 1000');
   }
 
   const sweepBatchRaw = get('EXPIRY_SWEEP_BATCH_SIZE');
   const sweeperBatchSize = sweepBatchRaw ? Number(sweepBatchRaw) : 100;
   if (!Number.isInteger(sweeperBatchSize) || sweeperBatchSize < 1 || sweeperBatchSize > 1000) {
-    throw new Error('EXPIRY_SWEEP_BATCH_SIZE must be an integer in [1, 1000]');
+    throw new SafeMessageError('EXPIRY_SWEEP_BATCH_SIZE must be an integer in [1, 1000]');
   }
 
   const staleSecsRaw = get('EXECUTING_STALE_SECONDS');
   const executingStaleSeconds = staleSecsRaw ? Number(staleSecsRaw) : 300;
   if (!Number.isInteger(executingStaleSeconds) || executingStaleSeconds < 30) {
-    throw new Error('EXECUTING_STALE_SECONDS must be an integer >= 30');
+    throw new SafeMessageError('EXECUTING_STALE_SECONDS must be an integer >= 30');
   }
 
   const retentionRaw = get('RETENTION_DAYS');
   const retentionDays = retentionRaw ? Number(retentionRaw) : 30;
   if (!Number.isInteger(retentionDays) || retentionDays < 1) {
-    throw new Error('RETENTION_DAYS must be an integer >= 1');
+    throw new SafeMessageError('RETENTION_DAYS must be an integer >= 1');
   }
 
   const resultRetentionRaw = get('RESULT_RETENTION_HOURS');
   const resultRetentionHours = resultRetentionRaw ? Number(resultRetentionRaw) : 24;
   if (!Number.isInteger(resultRetentionHours) || resultRetentionHours < 1) {
-    throw new Error('RESULT_RETENTION_HOURS must be an integer >= 1');
+    throw new SafeMessageError('RESULT_RETENTION_HOURS must be an integer >= 1');
   }
 
   const publicUiUrlRaw = get('PUBLIC_UI_URL');
@@ -469,10 +490,10 @@ export function loadConfig(): GatewayConfig {
     try {
       parsed = new URL(publicUiUrlRaw);
     } catch {
-      throw new Error('PUBLIC_UI_URL must be an absolute http(s) URL');
+      throw new SafeMessageError('PUBLIC_UI_URL must be an absolute http(s) URL');
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      throw new Error('PUBLIC_UI_URL must be an absolute http(s) URL');
+      throw new SafeMessageError('PUBLIC_UI_URL must be an absolute http(s) URL');
     }
     publicUiUrl = parsed.origin + parsed.pathname.replace(/\/$/, '');
   }
@@ -480,41 +501,41 @@ export function loadConfig(): GatewayConfig {
   const trustProxyRaw = get('TRUST_PROXY_HOPS');
   const trustProxyHops = trustProxyRaw ? Number(trustProxyRaw) : 0;
   if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
-    throw new Error('TRUST_PROXY_HOPS must be a non-negative integer');
+    throw new SafeMessageError('TRUST_PROXY_HOPS must be a non-negative integer');
   }
 
   const authFailBurstRaw = get('AUTH_FAIL_BURST');
   const authFailBurst = authFailBurstRaw ? Number(authFailBurstRaw) : 10;
   if (!Number.isInteger(authFailBurst) || authFailBurst < 1) {
-    throw new Error('AUTH_FAIL_BURST must be a positive integer');
+    throw new SafeMessageError('AUTH_FAIL_BURST must be a positive integer');
   }
 
   const authFailPerMinRaw = get('AUTH_FAIL_PER_MIN');
   const authFailPerMin = authFailPerMinRaw ? Number(authFailPerMinRaw) : 30;
   if (!Number.isInteger(authFailPerMin) || authFailPerMin < 1) {
-    throw new Error('AUTH_FAIL_PER_MIN must be a positive integer');
+    throw new SafeMessageError('AUTH_FAIL_PER_MIN must be a positive integer');
   }
 
   const hsts = get('HSTS').toLowerCase() === 'on';
 
   const redactionHmacKey = get('REDACTION_HMAC_KEY');
-  if (!redactionHmacKey) throw new Error('Missing required env vars: REDACTION_HMAC_KEY');
-  if (redactionHmacKey.length < 32) throw new Error('REDACTION_HMAC_KEY must be at least 32 characters');
+  if (!redactionHmacKey) throw new SafeMessageError('Missing required env vars: REDACTION_HMAC_KEY');
+  if (redactionHmacKey.length < 32) throw new SafeMessageError('REDACTION_HMAC_KEY must be at least 32 characters');
   for (const [id, v] of auditHmacKeys.keys) {
     if (v === redactionHmacKey) {
-      throw new Error(`REDACTION_HMAC_KEY must differ from AUDIT_HMAC_KEYS entry '${id}'`);
+      throw new SafeMessageError('REDACTION_HMAC_KEY must differ from every AUDIT_HMAC_KEYS entry', { keyId: id });
     }
   }
 
   let tokenHmacPepper: string | undefined;
   if (identityMode === 'db') {
     const raw = get('TOKEN_HMAC_PEPPER');
-    if (!raw) throw new Error('Missing required env vars: TOKEN_HMAC_PEPPER');
-    if (raw.length < 32) throw new Error('TOKEN_HMAC_PEPPER must be at least 32 characters');
+    if (!raw) throw new SafeMessageError('Missing required env vars: TOKEN_HMAC_PEPPER');
+    if (raw.length < 32) throw new SafeMessageError('TOKEN_HMAC_PEPPER must be at least 32 characters');
     for (const [id, v] of auditHmacKeys.keys) {
-      if (v === raw) throw new Error(`TOKEN_HMAC_PEPPER must differ from AUDIT_HMAC_KEYS entry '${id}'`);
+      if (v === raw) throw new SafeMessageError('TOKEN_HMAC_PEPPER must differ from every AUDIT_HMAC_KEYS entry', { keyId: id });
     }
-    if (raw === redactionHmacKey) throw new Error('TOKEN_HMAC_PEPPER must differ from REDACTION_HMAC_KEY');
+    if (raw === redactionHmacKey) throw new SafeMessageError('TOKEN_HMAC_PEPPER must differ from REDACTION_HMAC_KEY');
     tokenHmacPepper = raw;
   }
 
@@ -523,25 +544,25 @@ export function loadConfig(): GatewayConfig {
   const executorPollRaw = get('EXECUTOR_POLL_MS');
   const executorPollMs = executorPollRaw ? Number(executorPollRaw) : 2000;
   if (!Number.isInteger(executorPollMs) || executorPollMs < 500) {
-    throw new Error('EXECUTOR_POLL_MS must be an integer >= 500');
+    throw new SafeMessageError('EXECUTOR_POLL_MS must be an integer >= 500');
   }
 
   const executorBatchRaw = get('EXECUTOR_BATCH_SIZE');
   const executorBatchSize = executorBatchRaw ? Number(executorBatchRaw) : 5;
   if (!Number.isInteger(executorBatchSize) || executorBatchSize < 1) {
-    throw new Error('EXECUTOR_BATCH_SIZE must be a positive integer');
+    throw new SafeMessageError('EXECUTOR_BATCH_SIZE must be a positive integer');
   }
 
   const cbResetRaw = get('CIRCUIT_BREAKER_RESET_SECONDS');
   const circuitBreakerResetSecs = cbResetRaw ? Number(cbResetRaw) : 300;
   if (!Number.isInteger(circuitBreakerResetSecs) || circuitBreakerResetSecs < 1) {
-    throw new Error('CIRCUIT_BREAKER_RESET_SECONDS must be a positive integer');
+    throw new SafeMessageError('CIRCUIT_BREAKER_RESET_SECONDS must be a positive integer');
   }
 
   const executorEnabledRaw = get('EXECUTOR_ENABLED').toLowerCase();
   if (executorEnabledRaw !== '' && executorEnabledRaw !== 'true' && executorEnabledRaw !== 'false') {
-    throw new Error(
-      `EXECUTOR_ENABLED has invalid value '${get('EXECUTOR_ENABLED')}'. Accepted: true | false`,
+    throw new SafeMessageError(
+      'EXECUTOR_ENABLED has an invalid value. Accepted: true | false',
     );
   }
   const executorEnabled = executorEnabledRaw !== 'false';
@@ -549,7 +570,7 @@ export function loadConfig(): GatewayConfig {
   // Boot guard: executor enabled with no token → refuse to boot regardless of NODE_ENV.
   // A missing token means every approved run would get "Bearer undefined" sent to GitHub (401).
   if (executorEnabled && !githubToken) {
-    throw new Error(
+    throw new SafeMessageError(
       'GITHUB_TOKEN or GITHUB_TOKEN_FILE is required when EXECUTOR_ENABLED=true. ' +
       'Set EXECUTOR_ENABLED=false to disable the executor.',
     );
@@ -560,7 +581,7 @@ export function loadConfig(): GatewayConfig {
   const receiptKeysRaw = resolveSecret('RECEIPT_SIGNING_KEYS');
   if (receiptKeysRaw) {
     const receiptActiveId = get('RECEIPT_SIGNING_ACTIVE_KEY_ID');
-    if (!receiptActiveId) throw new Error('RECEIPT_SIGNING_ACTIVE_KEY_ID must be set when RECEIPT_SIGNING_KEYS is set');
+    if (!receiptActiveId) throw new SafeMessageError('RECEIPT_SIGNING_ACTIVE_KEY_ID must be set when RECEIPT_SIGNING_KEYS is set');
     receiptSigningKeys = parseReceiptKeyRing(receiptKeysRaw, receiptActiveId);
   }
 
@@ -568,8 +589,8 @@ export function loadConfig(): GatewayConfig {
   let slack: SlackConfig | undefined;
   const slackEnabledRaw = get('SLACK_CONNECTOR_ENABLED').toLowerCase();
   if (slackEnabledRaw !== '' && slackEnabledRaw !== 'true' && slackEnabledRaw !== 'false') {
-    throw new Error(
-      `SLACK_CONNECTOR_ENABLED has invalid value '${get('SLACK_CONNECTOR_ENABLED')}'. Accepted: true | false`,
+    throw new SafeMessageError(
+      'SLACK_CONNECTOR_ENABLED has an invalid value. Accepted: true | false',
     );
   }
   if (slackEnabledRaw === 'true') {
@@ -577,10 +598,10 @@ export function loadConfig(): GatewayConfig {
     const slackBotToken = resolveSecret('SLACK_BOT_TOKEN');
     const slackChannelId = get('SLACK_NOTIFICATION_CHANNEL_ID');
     const slackApproverMapRaw = get('SLACK_APPROVER_MAP');
-    if (!slackSigningSecret) throw new Error('SLACK_SIGNING_SECRET is required when SLACK_CONNECTOR_ENABLED=true');
-    if (!slackBotToken) throw new Error('SLACK_BOT_TOKEN is required when SLACK_CONNECTOR_ENABLED=true');
-    if (!slackChannelId) throw new Error('SLACK_NOTIFICATION_CHANNEL_ID is required when SLACK_CONNECTOR_ENABLED=true');
-    if (!slackApproverMapRaw) throw new Error('SLACK_APPROVER_MAP is required when SLACK_CONNECTOR_ENABLED=true');
+    if (!slackSigningSecret) throw new SafeMessageError('SLACK_SIGNING_SECRET is required when SLACK_CONNECTOR_ENABLED=true');
+    if (!slackBotToken) throw new SafeMessageError('SLACK_BOT_TOKEN is required when SLACK_CONNECTOR_ENABLED=true');
+    if (!slackChannelId) throw new SafeMessageError('SLACK_NOTIFICATION_CHANNEL_ID is required when SLACK_CONNECTOR_ENABLED=true');
+    if (!slackApproverMapRaw) throw new SafeMessageError('SLACK_APPROVER_MAP is required when SLACK_CONNECTOR_ENABLED=true');
     const slackSigningSecretPrev = resolveSecret('SLACK_SIGNING_SECRET_PREV');
     const approverMap = parseApproverMap(slackApproverMapRaw);
     slack = {
@@ -598,8 +619,8 @@ export function loadConfig(): GatewayConfig {
   if (tier3QuorumRaw !== '') {
     const parsed = Number(tier3QuorumRaw);
     if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new Error(
-        `TIER3_APPROVAL_QUORUM has invalid value '${tier3QuorumRaw}'. Accepted: integer >= 1`,
+      throw new SafeMessageError(
+        'TIER3_APPROVAL_QUORUM has an invalid value. Accepted: integer >= 1',
       );
     }
     tier3ApprovalQuorum = parsed;
@@ -609,9 +630,10 @@ export function loadConfig(): GatewayConfig {
   // be satisfied — every tier-3 run would wait until TTL expiry. Throw at boot
   // rather than silently dead-locking tier-3 runs at runtime.
   if (identityMode === 'env' && tier3ApprovalQuorum > 1) {
-    throw new Error(
-      `TIER3_APPROVAL_QUORUM=${tier3ApprovalQuorum} is incompatible with IDENTITY_TABLE_MODE=env, ` +
-      `which has exactly one approver identity. Set IDENTITY_TABLE_MODE=db, or set TIER3_APPROVAL_QUORUM=1.`,
+    throw new SafeMessageError(
+      'TIER3_APPROVAL_QUORUM > 1 is incompatible with IDENTITY_TABLE_MODE=env, ' +
+      'which has exactly one approver identity. Set IDENTITY_TABLE_MODE=db, or set TIER3_APPROVAL_QUORUM=1.',
+      { tier3ApprovalQuorum },
     );
   }
 

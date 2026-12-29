@@ -4,6 +4,7 @@ import { connectFromPool, isUnavailableError } from '../db/pool';
 import { applyEventTx } from '../state-machine/repository';
 import type { RepoConfig } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
+import { logger } from '../logger';
 
 export interface SweeperConfig {
   sweeperIntervalMs: number;
@@ -101,7 +102,7 @@ export function createSweeper(
     }
 
     stats.durationMs = Math.round(performance.now() - t0);
-    console.log(JSON.stringify({ level: 'info', step: 'sweep_cycle', ...stats }));
+    logger.info({ step: 'sweep_cycle', ...stats }, 'sweep cycle');
 
     if (stats.errors > 0) {
       currentDelay = Math.min(currentDelay * 2, 60_000);
@@ -147,15 +148,9 @@ export function createSweeper(
 }
 
 function logStep(step: string, err: unknown): void {
-  const e = err instanceof Error ? err : new Error(String(err));
-  const isUnavail = isUnavailableError(err);
-  console.log(JSON.stringify({
-    level: isUnavail ? 'warn' : 'error',
-    step,
-    errName: e.name,
-    errCode: (err as { code?: string }).code ?? null,
-    message: e.message,
-  }));
+  const fields = { step, err };
+  if (isUnavailableError(err)) logger.warn(fields, 'sweeper step failed: database unavailable');
+  else logger.error(fields, 'sweeper step failed');
 }
 
 /**

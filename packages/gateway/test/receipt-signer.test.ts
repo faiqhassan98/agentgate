@@ -79,7 +79,11 @@ describe('signReceipt / verifyReceiptSig', () => {
 
   it('signReceipt throws if key_id is not in key ring', () => {
     const receipt = makeReceipt({ key_id: 'missing-key' });
-    expect(() => signReceipt(receipt, keyRing)).toThrow("receipt signer: key ID 'missing-key' not in key ring");
+    expect(() => signReceipt(receipt, keyRing)).toThrow('receipt signer: key ID not in key ring');
+    try { signReceipt(receipt, keyRing); } catch (e) {
+      expect((e as Error).message).not.toContain('missing-key');
+      expect((e as { details?: unknown }).details).toEqual({ keyId: 'missing-key' });
+    }
   });
 
   it('round-trips a rejected receipt', () => {

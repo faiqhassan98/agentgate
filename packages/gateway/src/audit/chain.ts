@@ -1,5 +1,6 @@
 import { canonicalize, hmacHex } from './canonical';
 import type { KeyRing } from '../config';
+import { SafeMessageError } from '../logging/safeError';
 
 export const GENESIS_HASH = '0'.repeat(64);
 
@@ -88,7 +89,7 @@ export function chainEvent(
   now: Date,
 ): ChainedEvent {
   const key = keyRing.keys.get(keyRing.activeKeyId);
-  if (!key) throw new Error(`audit key ring: active key ID '${keyRing.activeKeyId}' not found`);
+  if (!key) throw new SafeMessageError('audit key ring: the active key ID is not in the key ring', { keyId: keyRing.activeKeyId });
   const base = {
     ...input,
     seqNo: head.seqNo + 1,

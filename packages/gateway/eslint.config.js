@@ -26,4 +26,27 @@ module.exports = [
       }],
     },
   },
+  // One logging path (src/logging/): no console.* in server code, no second pino
+  // instance, and no error messages handed to the logger (pass the error itself;
+  // serializeError decides what is safe). CLIs keep their stdout.
+  {
+    files: ['src/**/*.ts'],
+    ignores: ['src/cli/**', 'src/logging/**'],
+    rules: {
+      'no-console': 'error',
+      'no-restricted-imports': ['error', {
+        paths: [
+          { name: 'pino', message: 'Log through src/logger.ts; pino is configured only in src/logging/.' },
+          { name: 'pino-http', message: 'Request logging is configured only in src/logging/http.ts.' },
+        ],
+        patterns: [
+          { group: ['../../*'], message: 'Use @gateway/* path alias instead of deep relative imports.' },
+        ],
+      }],
+      'no-restricted-syntax': ['error', {
+        selector: "CallExpression[callee.object.name='logger'] MemberExpression[property.name='message']",
+        message: 'Pass the error object (err), not its message: messages can quote input or data.',
+      }],
+    },
+  },
 ];

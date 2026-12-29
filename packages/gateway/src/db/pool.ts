@@ -1,10 +1,11 @@
 import type { Pool, PoolClient } from 'pg';
+import { SafeMessageError } from '../logging/safeError';
 
 /** Thrown by connectFromPool when the connection pool is exhausted (timeout). */
-export class PoolTimeoutError extends Error {
+export class PoolTimeoutError extends SafeMessageError {
   readonly cause: Error;
   constructor(original: Error) {
-    super(`pool connection timeout: ${original.message}`);
+    super('pool connection timeout');
     this.name = 'PoolTimeoutError';
     this.cause = original;
   }

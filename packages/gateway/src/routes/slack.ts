@@ -135,7 +135,7 @@ export function slackRouter(
             // Quorum not yet met — update card to show progress and ack.
             if (messageTs) {
               updateMessageProgress(notifyCfg, messageTs, correlationId, identityId, result.votesSoFar, result.quorumThreshold).catch((err: unknown) => {
-                logger.warn({ err: (err as Error).message, correlationId }, 'slack: updateMessageProgress failed');
+                logger.warn({ err: err, correlationId }, 'slack: updateMessageProgress failed');
               });
             }
             res.status(200).json({ text: `Vote recorded (${result.votesSoFar}/${result.quorumThreshold}).` });
@@ -178,7 +178,7 @@ export function slackRouter(
       // Fire-and-forget: update the original Slack card to show the decision.
       if (messageTs) {
         updateMessage(notifyCfg, messageTs, correlationId, decision, identityId).catch((err: unknown) => {
-          logger.warn({ err: (err as Error).message, correlationId }, 'slack: updateMessage failed');
+          logger.warn({ err: err, correlationId }, 'slack: updateMessage failed');
         });
       }
 

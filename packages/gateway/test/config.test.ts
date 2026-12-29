@@ -181,14 +181,16 @@ describe('loadConfig — production boot guards', () => {
   it('throws when IDENTITY_TABLE_MODE is a typo (databse)', () => {
     setEnv({});
     process.env['IDENTITY_TABLE_MODE'] = 'databse';
-    expect(() => loadConfig()).toThrow(/IDENTITY_TABLE_MODE.*databse.*env.*db/i);
+    expect(() => loadConfig()).toThrow(/IDENTITY_TABLE_MODE has an invalid value\. Accepted: env \| db/);
+    // The rejected value is never echoed: config errors reach the logs.
+    expect(() => loadConfig()).not.toThrow(/databse/);
   });
 
   it('throws when IDENTITY_TABLE_MODE is wrong case (DB)', () => {
     // Validation is case-sensitive: 'DB' is not a recognised value.
     setEnv({});
     process.env['IDENTITY_TABLE_MODE'] = 'DB';
-    expect(() => loadConfig()).toThrow(/IDENTITY_TABLE_MODE.*DB.*env.*db/i);
+    expect(() => loadConfig()).toThrow(/IDENTITY_TABLE_MODE has an invalid value\. Accepted: env \| db/);
   });
 
   it('defaults to env when IDENTITY_TABLE_MODE is unset — no throw', () => {
@@ -216,7 +218,8 @@ describe('loadConfig — production boot guards', () => {
   it('throws when EXECUTOR_ENABLED=off', () => {
     setEnv({});
     process.env['EXECUTOR_ENABLED'] = 'off';
-    expect(() => loadConfig()).toThrow(/EXECUTOR_ENABLED.*off.*true.*false/i);
+    expect(() => loadConfig()).toThrow(/EXECUTOR_ENABLED has an invalid value\. Accepted: true \| false/);
+    expect(() => loadConfig()).not.toThrow(/off/);
   });
 
   it('disables executor when EXECUTOR_ENABLED=false — no throw even without GITHUB_TOKEN', () => {

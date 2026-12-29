@@ -1,6 +1,7 @@
 import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import type { KeyRing } from '../config';
 import { bindingHash } from '../audit/canonical';
+import { SafeMessageError } from '../logging/safeError';
 
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -40,7 +41,7 @@ export function encryptPayload(
 ): { ciphertext: Buffer; keyId: string } {
   const keyId = keyRing.activeKeyId;
   const key = keyRing.keys.get(keyId);
-  if (!key) throw new Error(`payload key ring: active key ID '${keyId}' not found`);
+  if (!key) throw new SafeMessageError('payload key ring: the active key ID is not in the key ring', { keyId });
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(Buffer.from(aad, 'utf8'));
@@ -61,9 +62,9 @@ export function decryptPayload(
   aad: string,
 ): string {
   const key = keyRing.keys.get(keyId);
-  if (!key) throw new Error(`payload key ring: key ID '${keyId}' not found`);
+  if (!key) throw new SafeMessageError('payload key ring: key ID not found', { keyId });
   if (ciphertext.length < IV_BYTES + TAG_BYTES) {
-    throw new Error('ciphertext too short');
+    throw new SafeMessageError('ciphertext too short');
   }
   const iv   = ciphertext.subarray(0, IV_BYTES);
   const tag  = ciphertext.subarray(ciphertext.length - TAG_BYTES);

@@ -1,4 +1,9 @@
 import fc from 'fast-check';
+import { logs, clearLogs } from './helpers/logCapture';
+jest.mock('../src/logger', () => ({
+  ...jest.requireActual('../src/logger'),
+  logger: jest.requireActual('./helpers/logCapture').captureLogger,
+}));
 import * as registry from '../src/tools/registry';
 import { ToolCatalog, blocksEveryCall, type ToolDef } from '../src/tools/registry';
 import { resourceAllowlistRule } from '../src/policy/rules/resourceAllowlist';
@@ -133,14 +138,12 @@ describe('blocksEveryCall', () => {
       none:    {},
     };
     for (const [name, extra] of Object.entries(cases)) c.register(name, def(extra));
-    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      c.warnIfMissingAllowlist();
-      const parsed = JSON.parse(warnSpy.mock.calls[0]?.[0] as string) as { tools: string[] };
-      expect(parsed.tools).toEqual(c.listAll().filter(t => blocksEveryCall(t.def)).map(t => t.name));
-      expect(parsed.tools).toEqual(['empty', 'missing']);
-    } finally {
-      warnSpy.mockRestore();
-    }
+    clearLogs();
+    c.warnIfMissingAllowlist();
+    expect(logs()).toHaveLength(1);
+    const parsed = logs()[0] as { level: number; tools: string[] };
+    expect(parsed.level).toBe(40);
+    expect(parsed.tools).toEqual(c.listAll().filter(t => blocksEveryCall(t.def)).map(t => t.name));
+    expect(parsed.tools).toEqual(['empty', 'missing']);
   });
 });

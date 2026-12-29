@@ -20,8 +20,12 @@ describe('parseApproverMap', () => {
 
   it('throws on a malformed entry with no colon', () => {
     expect(() => parseApproverMap('U12345approver-001')).toThrow(
-      "SLACK_APPROVER_MAP: malformed entry 'U12345approver-001'",
+      'SLACK_APPROVER_MAP: malformed entry (expected slackUserId:identityId)',
     );
+    expect(() => parseApproverMap('U12345approver-001')).not.toThrow(/U12345/);
+    try { parseApproverMap('ok:approver-1,U12345approver-001'); } catch (e) {
+      expect((e as { details?: unknown }).details).toEqual({ entry: 2 });
+    }
   });
 
   it('throws on an entry with an empty slack user ID', () => {

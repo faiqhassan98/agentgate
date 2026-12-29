@@ -8,7 +8,8 @@
     "start": "next start -p 3001",
     "typecheck": "tsc --noEmit",
     "lint": "next lint",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:logs": "vitest run --config vitest.logs.config.ts"
   },
   "dependencies": {
     "next": "15.5.31",

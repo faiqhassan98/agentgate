@@ -350,7 +350,7 @@ async function storeOutput(
       sealed = encryptPayload(config.payloadKeys, canonical, makeResultAad(run.id, run.actorId, run.toolName));
     }
   } catch (err) {
-    logger.error({ runId: run.id, err: (err as Error).message }, 'executor: could not seal tool output; run stays executed without it');
+    logger.error({ runId: run.id, err: err }, 'executor: could not seal tool output; run stays executed without it');
     return;
   }
 
@@ -369,6 +369,6 @@ async function storeOutput(
     await client.query('RELEASE SAVEPOINT store_output');
   } catch (err) {
     await client.query('ROLLBACK TO SAVEPOINT store_output');
-    logger.error({ runId: run.id, err: (err as Error).message }, 'executor: could not store tool output; run stays executed without it');
+    logger.error({ runId: run.id, err: err }, 'executor: could not store tool output; run stays executed without it');
   }
 }

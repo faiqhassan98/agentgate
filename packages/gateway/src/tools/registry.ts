@@ -1,4 +1,6 @@
 import Ajv, { ValidateFunction } from 'ajv';
+import { logger } from '../logger';
+import { SafeMessageError } from '../logging/safeError';
 
 const ajv = new Ajv({ allErrors: false, strict: true });
 
@@ -64,8 +66,8 @@ function enforceAdditionalPropertiesFalse(
 
   const isObjectNode = schema.type === 'object' || 'properties' in schema;
   if (isObjectNode && schema.additionalProperties !== false) {
-    throw new Error(
-      `Schema node at '${path}' is an object schema but is missing additionalProperties: false`,
+    throw new SafeMessageError(
+      'a schema node is an object schema but is missing additionalProperties: false', { schemaPath: path },
     );
   }
 
@@ -85,7 +87,7 @@ function enforceAdditionalPropertiesFalse(
     for (let i = 0; i < (schema.prefixItems as unknown[]).length; i++) {
       const sub = (schema.prefixItems as unknown[])[i];
       if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
-        enforceAdditionalPropertiesFalse(sub as Record<string, unknown>, `${path}.prefixItems[${i}]`, seen);
+        enforceAdditionalPropertiesFalse(sub as Record<string, unknown>, `${path}.prefixItems.${i}`, seen);
       }
     }
   }
@@ -96,7 +98,7 @@ function enforceAdditionalPropertiesFalse(
       for (let i = 0; i < arr.length; i++) {
         const sub = arr[i];
         if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
-          enforceAdditionalPropertiesFalse(sub as Record<string, unknown>, `${path}.${keyword}[${i}]`, seen);
+          enforceAdditionalPropertiesFalse(sub as Record<string, unknown>, `${path}.${keyword}.${i}`, seen);
         }
       }
     }
@@ -146,17 +148,17 @@ function enforceBounds(
   seen.add(schema);
 
   if (schema.type === 'string' && schema.maxLength === undefined) {
-    throw new Error(`Schema node at '${path}' has type 'string' but is missing maxLength`);
+    throw new SafeMessageError("a schema node has type 'string' but is missing maxLength", { schemaPath: path });
   }
   if (schema.pattern !== undefined && schema.maxLength === undefined) {
-    throw new Error(`Schema node at '${path}' has 'pattern' but is missing maxLength`);
+    throw new SafeMessageError("a schema node has 'pattern' but is missing maxLength", { schemaPath: path });
   }
   if (schema.type === 'array' && schema.maxItems === undefined) {
-    throw new Error(`Schema node at '${path}' has type 'array' but is missing maxItems`);
+    throw new SafeMessageError("a schema node has type 'array' but is missing maxItems", { schemaPath: path });
   }
   const isObjectNode = schema.type === 'object' || 'properties' in schema;
   if (isObjectNode && schema.maxProperties === undefined) {
-    throw new Error(`Schema node at '${path}' is an object schema but is missing maxProperties`);
+    throw new SafeMessageError('a schema node is an object schema but is missing maxProperties', { schemaPath: path });
   }
 
   if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
@@ -175,7 +177,7 @@ function enforceBounds(
     for (let i = 0; i < (schema.prefixItems as unknown[]).length; i++) {
       const sub = (schema.prefixItems as unknown[])[i];
       if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
-        enforceBounds(sub as Record<string, unknown>, `${path}.prefixItems[${i}]`, seen);
+        enforceBounds(sub as Record<string, unknown>, `${path}.prefixItems.${i}`, seen);
       }
     }
   }
@@ -186,7 +188,7 @@ function enforceBounds(
       for (let i = 0; i < arr.length; i++) {
         const sub = arr[i];
         if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
-          enforceBounds(sub as Record<string, unknown>, `${path}.${keyword}[${i}]`, seen);
+          enforceBounds(sub as Record<string, unknown>, `${path}.${keyword}.${i}`, seen);
         }
       }
     }
@@ -227,7 +229,7 @@ export class ToolCatalog {
    */
   register(name: string, def: ToolDef): void {
     if (this.entries.has(name)) {
-      throw new Error(`tool('${name}') is already registered — duplicate registration is not allowed`);
+      throw new SafeMessageError('tool is already registered — duplicate registration is not allowed', { tool: name });
     }
     if (
       typeof def.schema !== 'object' ||
@@ -235,13 +237,12 @@ export class ToolCatalog {
       def.schema.type !== 'object' ||
       def.schema.additionalProperties !== false
     ) {
-      throw new Error(
-        `tool('${name}') top-level schema must be { type: 'object', additionalProperties: false, ... }` +
-        ` — got type=${JSON.stringify(def.schema?.type)}, additionalProperties=${JSON.stringify((def.schema as Record<string,unknown>)?.additionalProperties)}`,
+      throw new SafeMessageError(
+        "a tool's top-level schema must be { type: 'object', additionalProperties: false, ... }", { tool: name },
       );
     }
-    enforceAdditionalPropertiesFalse(def.schema, `tool('${name}').schema`, new WeakSet());
-    enforceBounds(def.schema, `tool('${name}').schema`, new WeakSet());
+    enforceAdditionalPropertiesFalse(def.schema, `${name}.schema`, new WeakSet());
+    enforceBounds(def.schema, `${name}.schema`, new WeakSet());
     const frozen = deepFreeze(structuredClone(def));
     const validate = ajv.compile(frozen.schema);
     this.entries.set(name, { def: frozen, validate });
@@ -280,11 +281,10 @@ export class ToolCatalog {
       if (blocksEveryCall(def)) tools.push(name);
     }
     if (tools.length > 0) {
-      console.warn(JSON.stringify({
-        level: 'warn',
-        msg: 'tools with resourceField/resourceKey but no resourceAllowlist: all calls to these tools will be blocked (BLOCKED_RESOURCE_NOT_ALLOWED) until an allowlist is configured',
-        tools,
-      }));
+      logger.warn(
+        { tools },
+        'tools with resourceField/resourceKey but no resourceAllowlist: all calls to these tools will be blocked (BLOCKED_RESOURCE_NOT_ALLOWED) until an allowlist is configured',
+      );
     }
   }
 }

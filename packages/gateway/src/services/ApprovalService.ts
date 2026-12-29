@@ -164,7 +164,7 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
         metadata: { approver_id: input.approverId },
       }, config.auditHmacKeys);
     } catch (auditErr) {
-      logger.error({ correlationId: input.correlationId, err: (auditErr as Error).message }, 'detail_viewed audit write failed');
+      logger.error({ correlationId: input.correlationId, err: auditErr }, 'detail_viewed audit write failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       return { kind: 'audit_error' };
     }
@@ -176,7 +176,7 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
       const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
       plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
     } catch (err) {
-      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'decryptPayload failed');
+      logger.error({ correlationId: input.correlationId, err: err }, 'decryptPayload failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       return { kind: 'decrypt_error' };
     }
@@ -185,7 +185,7 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
     try {
       payload = JSON.parse(plaintext);
     } catch (err) {
-      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'JSON.parse failed');
+      logger.error({ correlationId: input.correlationId, err: err }, 'JSON.parse failed');
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       return { kind: 'decrypt_error' };
     }
@@ -243,7 +243,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
         return { kind: 'integrity_failed' };
       }
     } catch (err) {
-      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'integrity check failed on approve');
+      logger.error({ correlationId: input.correlationId, err: err }, 'integrity check failed on approve');
       return { kind: 'integrity_failed' };
     }
 
@@ -290,7 +290,7 @@ async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefin
   if (result.state === 'approved') {
     // Non-blocking: write receipt after the approval is committed.
     writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
-      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'writeReceipt: unexpected error');
+      logger.error({ correlationId: input.correlationId, err: err }, 'writeReceipt: unexpected error');
     });
     return { kind: 'approved' };
   }
@@ -405,7 +405,7 @@ async function reject(pool: Pool, config: GatewayConfig, input: RejectInput): Pr
 
   if (result.state === 'rejected') {
     writeReceipt(pool, config, run, 'rejected', 'rejected', input.approverId).catch((err: unknown) => {
-      logger.error({ correlationId: input.correlationId, err: (err as Error).message }, 'writeReceipt: unexpected error');
+      logger.error({ correlationId: input.correlationId, err: err }, 'writeReceipt: unexpected error');
     });
   }
   return { kind: 'rejected' };
@@ -510,7 +510,7 @@ async function writeReceipt(
   try {
     stored = signReceipt(receipt, config.receiptSigningKeys);
   } catch (err) {
-    logger.error({ runId: run.id, err: (err as Error).message }, 'writeReceipt: sign failed');
+    logger.error({ runId: run.id, err: err }, 'writeReceipt: sign failed');
     await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
     return;
   }
@@ -523,7 +523,7 @@ async function writeReceipt(
       [run.correlation_id, decision, JSON.stringify(stored.receipt), stored.signature, receipt.key_id],
     );
   } catch (err) {
-    logger.error({ runId: run.id, err: (err as Error).message }, 'writeReceipt: DB insert failed');
+    logger.error({ runId: run.id, err: err }, 'writeReceipt: DB insert failed');
     await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
   }
 }
@@ -621,7 +621,7 @@ async function castQuorumVote(
       }
       await client.query('COMMIT');
       writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
-        logger.error({ correlationId: run.correlation_id, err: (err as Error).message }, 'writeReceipt: unexpected error');
+        logger.error({ correlationId: run.correlation_id, err: err }, 'writeReceipt: unexpected error');
       });
       return { kind: 'approved' };
     }
@@ -698,7 +698,7 @@ async function getRunResult(
         output = JSON.parse(plaintext);
         haveOutput = true;
       } catch (err) {
-        logger.error({ correlationId, err: (err as Error).message }, 'getRunResult: stored output failed to decrypt');
+        logger.error({ correlationId, err: err }, 'getRunResult: stored output failed to decrypt');
       }
     }
     if (haveOutput) result.output = output;
@@ -735,7 +735,7 @@ async function appendReceiptFailedEvent(
     await client.query('COMMIT');
   } catch (auditErr) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    logger.error({ runId: run.id, err: (auditErr as Error).message }, 'appendReceiptFailedEvent: audit write also failed');
+    logger.error({ runId: run.id, err: auditErr }, 'appendReceiptFailedEvent: audit write also failed');
   } finally {
     client.release();
   }

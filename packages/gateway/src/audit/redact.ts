@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { hasPiiPattern } from '../policy/rules/piiFieldCheck';
 import type { ToolDef } from '../tools/registry';
+import { SafeMessageError } from '../logging/safeError';
 
 const MAX_DEPTH = 20;
 
@@ -87,7 +88,7 @@ export function redactPayload(
     const entry = stack.pop()!;
     const { value, context, schemaProps, plainKeys, depth, resultSetter } = entry;
 
-    if (depth > MAX_DEPTH) throw new Error('redactPayload: max depth exceeded');
+    if (depth > MAX_DEPTH) throw new SafeMessageError('redactPayload: max depth exceeded');
 
     if (value === null || value === undefined) {
       resultSetter(null);

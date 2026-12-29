@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
+import { SafeMessageError } from '../logging/safeError';
 
 export const MAX_DEPTH = 20;
 export const MAX_BYTES = 256 * 1024;
@@ -8,12 +9,12 @@ export const MAX_BYTES = 256 * 1024;
  * JSON cannot represent faithfully. Same input → same bytes, always.
  */
 export function canonicalize(value: unknown, depth = 0): string {
-  if (depth > MAX_DEPTH) throw new Error('canonicalize: max depth exceeded');
+  if (depth > MAX_DEPTH) throw new SafeMessageError('canonicalize: max depth exceeded');
   if (value === null) return 'null';
   switch (typeof value) {
     case 'boolean': return value ? 'true' : 'false';
     case 'number':
-      if (!Number.isFinite(value)) throw new Error('canonicalize: non-finite number');
+      if (!Number.isFinite(value)) throw new SafeMessageError('canonicalize: non-finite number');
       return JSON.stringify(value);
     case 'string': return JSON.stringify(value);
     case 'object': {
@@ -24,7 +25,7 @@ export function canonicalize(value: unknown, depth = 0): string {
       return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalize(obj[k], depth + 1)).join(',') + '}';
     }
     default:
-      throw new Error(`canonicalize: unsupported type ${typeof value}`);
+      throw new SafeMessageError(`canonicalize: unsupported type ${typeof value}`);
   }
 }
 

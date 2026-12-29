@@ -3,6 +3,7 @@ import type { ToolCatalog } from '@gateway/tools/registry';
 import type { GitHubConnector } from '@gateway/connectors/types';
 import { claimAndRun, type ExecutorConfig } from './worker';
 import { isUnavailableError } from '@gateway/db/pool';
+import { logger } from '@gateway/logger';
 
 export interface Executor {
   start(): void;
@@ -34,8 +35,7 @@ export function createExecutor(
         if (!found) break;
       } catch (err) {
         if (isUnavailableError(err)) break;
-        const msg = err instanceof Error ? err.message : String(err);
-        console.log(JSON.stringify({ level: 'error', step: 'executor_claim_run', message: msg }));
+        logger.error({ step: 'executor_claim_run', err }, 'executor: claim and run failed');
       }
     }
   }

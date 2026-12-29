@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
 import { canonicalize, hmacHex } from './canonical';
+import { SafeMessageError } from '../logging/safeError';
 
 export interface ChainHeadExport {
   seq_no: number;
@@ -41,7 +42,7 @@ export async function exportChainHead(
      LEFT JOIN audit_events ae ON ae.seq_no = h.seq_no
      WHERE h.id = 1`,
   );
-  if (!rows[0]) throw new Error('audit_chain_head missing — run migrations');
+  if (!rows[0]) throw new SafeMessageError('audit_chain_head missing — run migrations');
 
   const row = rows[0];
   const seqNo = Number(row.seq_no);
@@ -51,7 +52,7 @@ export async function exportChainHead(
   const signatureKeyId = auditHmacKeys.activeKeyId;
 
   const signKey = auditHmacKeys.keys.get(signatureKeyId);
-  if (!signKey) throw new Error(`audit key ring: active key ID '${signatureKeyId}' not found`);
+  if (!signKey) throw new SafeMessageError('audit key ring: the active key ID is not in the key ring', { keyId: signatureKeyId });
 
   const canonical = canonicalize({
     event_hash: eventHash,

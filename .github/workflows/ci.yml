@@ -170,6 +170,9 @@ jobs:
       - run: npm test
       - name: build
         run: npm run build
+      - name: test:logs
+        # Starts the built UI with canary secrets and checks everything it prints.
+        run: npm run test:logs
   secret-scan:
     runs-on: ubuntu-latest
     permissions:

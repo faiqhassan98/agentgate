@@ -3,6 +3,7 @@ import type { KeyRing } from '../config';
 import type { Clock } from '../clock';
 import { AuditEventInput, ChainedEvent, chainEvent } from './chain';
 import { assertJsonbSafe } from './jsonbSafe';
+import { SafeMessageError } from '../logging/safeError';
 
 /**
  * Acquires the chain-head FOR UPDATE lock once, computes all HMAC chain links in
@@ -42,7 +43,7 @@ export async function batchFlush(
             (SELECT created_at FROM audit_events WHERE seq_no = h.seq_no) AS prev_created_at
      FROM audit_chain_head h WHERE h.id = 1 FOR UPDATE`,
   );
-  if (rows.length !== 1) throw new Error('audit_chain_head missing — run migrations');
+  if (rows.length !== 1) throw new SafeMessageError('audit_chain_head missing — run migrations');
   const headRow = rows[0]!; // length checked above
 
   let now: Date;
@@ -103,7 +104,7 @@ export async function appendAuditEvent(
   client: PoolClient, input: AuditEventInput, keyRing: KeyRing<string>, clock?: Clock,
 ): Promise<ChainedEvent> {
   const events = await batchFlush(client, [input], keyRing, clock);
-  if (events.length !== 1) throw new Error('batchFlush returned unexpected count');
+  if (events.length !== 1) throw new SafeMessageError('batchFlush returned unexpected count');
   return events[0]!;
 }
 

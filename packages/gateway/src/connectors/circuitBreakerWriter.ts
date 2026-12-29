@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { SafeMessageError } from '../logging/safeError';
 
 export interface BreakerWriteResult {
   nowTripped: boolean;
@@ -59,7 +60,7 @@ export async function recordConnectorFailure(
     [toolName],
   );
   const step1Row = step1[0];
-  if (!step1Row) throw new Error(`recordConnectorFailure: upsert returned no row for ${toolName}`);
+  if (!step1Row) throw new SafeMessageError('recordConnectorFailure: upsert returned no row', { toolName });
   const newCount = step1Row.error_count;
 
   // Step 2: set tripped/tripped_at/reset_at driven off the new count.
@@ -75,6 +76,6 @@ export async function recordConnectorFailure(
     [toolName, newCount, resetSecs],
   );
   const step2Row = step2[0];
-  if (!step2Row) throw new Error(`recordConnectorFailure: update returned no row for ${toolName}`);
+  if (!step2Row) throw new SafeMessageError('recordConnectorFailure: update returned no row', { toolName });
   return { nowTripped: step2Row.tripped, errorCount: step2Row.error_count };
 }

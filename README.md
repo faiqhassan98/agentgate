@@ -75,7 +75,10 @@ EXECUTOR_ENABLED=false
 - Keep `EXECUTOR_ENABLED=false` (the copied file already has it). The default is `true`,
   which needs a `GITHUB_TOKEN` and makes the gateway call GitHub; see
   [Before turning on the executor](#before-turning-on-the-executor).
-- Optional: `PORT` (default `3000`), `HOST` (default `127.0.0.1`), `CATALOG_PATH` (next step).
+- Optional: `PORT` (default `3000`), `HOST` (default `127.0.0.1`), `CATALOG_PATH` (next step),
+  `LOG_LEVEL` (default `info`). Logs are JSON lines on stdout. For what they contain and never
+  contain, and the clean-up needed after upgrading from an earlier version, see
+  [Logging](docs/operations.md#logging).
 
 ### 3. Migrate, build and start
 
@@ -122,8 +125,8 @@ resolved from the directory `npm start` runs in):
 CATALOG_PATH=/home/you/pactra/tools.json
 ```
 
-A value set in the shell wins over the one in `.env`. The log line
-`tool catalog loaded: … (<path>)` shows which file was used. `config/tools.demo.json`
+A value set in the shell wins over the one in `.env`. The `path` field of the
+`tool catalog loaded` log line shows which file was used. `config/tools.demo.json`
 allowlists `demo-org/demo-repo` for all three tools, which is enough to try the approval
 flow without GitHub. Entries are exact matches; see
 [Tool catalog and resource allowlists](#tool-catalog-and-resource-allowlists).

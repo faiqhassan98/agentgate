@@ -1,9 +1,10 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import type { Pool } from 'pg';
-import pinoHttp from 'pino-http';
 import type { GatewayConfig } from './config';
 import { logger } from './logger';
+import { httpLogger, requestId } from './logging/http';
+import { SafeMessageError } from './logging/safeError';
 import { authenticate } from './auth/middleware';
 import { EnvTokenIdentityProvider } from './auth/identity';
 import type { IdentityProvider } from './auth/identity';
@@ -29,24 +30,38 @@ import { authLogger } from './middleware/authLogger';
 import { createIpAuthBucket } from './middleware/ipAuthBucket';
 import { securityHeaders } from './middleware/securityHeaders';
 
-function log5xx(
-  status: number,
-  req: Request,
-  err: { name?: unknown; code?: unknown; message?: unknown; stack?: unknown },
-): void {
-  const stack = typeof err.stack === 'string'
-    ? err.stack.split('\n').slice(0, 5).join('\n')
-    : undefined;
-  logger.error({
-    msg: `${req.method} ${req.path} → ${status}`,
-    method: req.method,
-    path: req.path,
-    status,
-    errName: typeof err.name === 'string' ? err.name : 'Error',
-    errCode: typeof err.code === 'string' ? err.code : undefined,
-    errMessage: typeof err.message === 'string' ? err.message : String(err),
-    stack,
-  });
+/** Errors are logged once, on the request line (pino-http reads res.err). */
+function asError(err: unknown): Error {
+  return err instanceof Error ? err : new SafeMessageError('a non-Error value was thrown', { type: err === null ? 'null' : typeof err });
+}
+
+/** Last-resort error handler, exported for tests. */
+export function errorMiddleware(err: unknown, _req: Request, res: Response, _next: NextFunction): void {
+  // Never hand the error back to Express: its default handler prints the stack,
+  // message included, to stderr. Log it on the request line and close.
+  if (res.headersSent) {
+    res.err = asError(err);
+    res.destroy();
+    return;
+  }
+  const e = err != null && typeof err === 'object'
+    ? err as { type?: unknown; status?: unknown }
+    : {} as Record<string, unknown>;
+  if (e.type === 'entity.too.large') {
+    res.status(413).json({ error: 'PAYLOAD_TOO_LARGE' }); return;
+  }
+  if (e.type === 'entity.parse.failed') {
+    res.status(400).json({ error: 'INVALID_JSON' }); return;
+  }
+  if (isUnavailableError(err)) {
+    res.err = asError(err);
+    res.status(503).set('Retry-After', '1').json({ error: 'UNAVAILABLE' }); return;
+  }
+  if (typeof e.status === 'number' && e.status >= 400 && e.status < 500) {
+    res.status(e.status).json({ error: 'BAD_REQUEST' }); return;
+  }
+  res.err = asError(err);
+  res.status(500).json({ error: 'internal' });
 }
 
 export type AppBundle = express.Application & { stop(): void };
@@ -73,6 +88,11 @@ export function createApp(
 
   app.disable('x-powered-by');
   if (config.trustProxyHops > 0) app.set('trust proxy', config.trustProxyHops);
+
+  // Request ID and the request log line come first, so every request (also
+  // /receipt-keys and /slack below) gets an X-Request-Id and a log line.
+  app.use(requestId());
+  app.use(httpLogger(logger));
 
   // Security headers on every response (before any other middleware).
   app.use(securityHeaders(config));
@@ -105,14 +125,6 @@ export function createApp(
     }
     res.json({ ok: true });
   });
-
-  // Request logging via pino-http (skip /health and /ready to avoid noise).
-  app.use(pinoHttp({
-    logger,
-    autoLogging: {
-      ignore: (req) => req.url === '/health' || req.url === '/ready',
-    },
-  }));
 
   // Pre-auth: reject oversized or non-JSON bodies before reading them.
   app.use(preAuthAdmission());
@@ -148,27 +160,7 @@ export function createApp(
 
   const bundle = Object.assign(app, { stop: () => { ipBucket.stop(); throttle.stop(); } });
 
-  bundle.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (res.headersSent) { next(err); return; }
-    const e = err != null && typeof err === 'object'
-      ? err as { type?: unknown; status?: unknown; name?: unknown; code?: unknown; message?: unknown; stack?: unknown }
-      : {} as Record<string, unknown>;
-    if (e.type === 'entity.too.large') {
-      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE' }); return;
-    }
-    if (e.type === 'entity.parse.failed') {
-      res.status(400).json({ error: 'INVALID_JSON' }); return;
-    }
-    if (isUnavailableError(err)) {
-      log5xx(503, req, e);
-      res.status(503).set('Retry-After', '1').json({ error: 'UNAVAILABLE' }); return;
-    }
-    if (typeof e.status === 'number' && e.status >= 400 && e.status < 500) {
-      res.status(e.status).json({ error: 'BAD_REQUEST' }); return;
-    }
-    log5xx(500, req, e);
-    res.status(500).json({ error: 'internal' });
-  });
+  bundle.use(errorMiddleware);
 
   return bundle;
 }

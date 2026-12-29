@@ -5,6 +5,7 @@ import type { Pool } from 'pg';
 import type { IdentityProvider, Identity, Role } from './identity';
 import { isUnavailableError } from '../db/pool';
 import { logger } from '../logger';
+import { SafeMessageError } from '../logging/safeError';
 
 const AUTH_CACHE_MAX_ENTRIES = 1_000;
 const AUTH_CACHE_TTL_DEFAULT_MS = 5_000;
@@ -24,7 +25,7 @@ function loadCacheTtlMs(): number {
 }
 
 /** Wraps a DB unavailability so the auth middleware can distinguish it from bad credentials. */
-export class DbUnavailableError extends Error {
+export class DbUnavailableError extends SafeMessageError {
   readonly cause: unknown;
   constructor(cause: unknown) {
     super('identity DB unavailable');

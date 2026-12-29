@@ -53,8 +53,9 @@ it('SLACK_CONNECTOR_ENABLED=false → no slack config', () => {
 it('SLACK_CONNECTOR_ENABLED=banana → throws with specific message', () => {
   process.env.SLACK_CONNECTOR_ENABLED = 'banana';
   expect(() => loadConfig()()).toThrow(
-    "SLACK_CONNECTOR_ENABLED has invalid value 'banana'. Accepted: true | false",
+    'SLACK_CONNECTOR_ENABLED has an invalid value. Accepted: true | false',
   );
+  expect(() => loadConfig()()).not.toThrow(/banana/);
 });
 
 it('SLACK_CONNECTOR_ENABLED=true with all required vars → loads SlackConfig', () => {
@@ -121,5 +122,6 @@ it('SLACK_CONNECTOR_ENABLED=true with malformed SLACK_APPROVER_MAP → throws', 
   process.env.SLACK_BOT_TOKEN              = 'xoxb-test-bot-token-placeholder';
   process.env.SLACK_NOTIFICATION_CHANNEL_ID = 'C01234567';
   process.env.SLACK_APPROVER_MAP           = 'U12345-no-colon';
-  expect(() => loadConfig()()).toThrow("SLACK_APPROVER_MAP: malformed entry 'U12345-no-colon'");
+  expect(() => loadConfig()()).toThrow('SLACK_APPROVER_MAP: malformed entry (expected slackUserId:identityId)');
+  expect(() => loadConfig()()).not.toThrow(/U12345/);
 });

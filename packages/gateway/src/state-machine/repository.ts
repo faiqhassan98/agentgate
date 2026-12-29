@@ -6,6 +6,7 @@ import type { TxAudit } from '../audit/TxAudit';
 import { connectFromPool } from '../db/pool';
 import { Event, RepositoryEvent, RunSnapshot, State, TERMINAL_STATES, transition } from './machine';
 import type { Clock } from '../clock';
+import { SafeMessageError } from '../logging/safeError';
 
 /** Config consumed by the repository layer. GatewayConfig satisfies this structurally. */
 export interface RepoConfig {
@@ -30,7 +31,7 @@ interface Row {
  */
 function withDbNow(ev: RepositoryEvent, dbNow: Date): Event {
   if (!(dbNow instanceof Date) || isNaN(dbNow.getTime())) {
-    throw new Error('repository: DB clock unavailable — cannot determine TTL for approve/expire event');
+    throw new SafeMessageError('repository: DB clock unavailable — cannot determine TTL for approve/expire event');
   }
   if (ev.type === 'approve') return { ...ev, now: dbNow };
   if (ev.type === 'expire') return { ...ev, now: dbNow };

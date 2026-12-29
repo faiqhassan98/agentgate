@@ -1,5 +1,9 @@
 import { vi } from 'vitest';
 
+// The real guard rewrites console and stdout/stderr; here only whether it is installed matters.
+const consoleGuard = vi.hoisted(() => ({ installServerConsole: vi.fn() }));
+vi.mock('../lib/serverConsole', () => consoleGuard);
+
 // process.env.NODE_ENV is typed read-only by @types/node; cast through the env object to mutate it.
 const env = process.env as Record<string, string | undefined>;
 
@@ -101,6 +105,34 @@ describe('instrumentation register()', () => {
     env.SESSION_PASSWORD = 'dev-only-password-change-in-production';
     await expect(callRegister()).rejects.toThrow('process.exit(1)');
     expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('[agentgate] Fatal:'));
+  });
+
+  it('installs the server console guard in the nodejs runtime (production and development)', async () => {
+    env.NEXT_RUNTIME = 'nodejs';
+    env.SESSION_PASSWORD = 'a'.repeat(32);
+    env.APP_URL = 'http://localhost:3001';
+    consoleGuard.installServerConsole.mockClear();
+    env.NODE_ENV = 'production';
+    await callRegister();
+    env.NODE_ENV = 'development';
+    await callRegister();
+    expect(consoleGuard.installServerConsole).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not install the console guard in the edge runtime', async () => {
+    env.NEXT_RUNTIME = 'edge';
+    consoleGuard.installServerConsole.mockClear();
+    await callRegister();
+    expect(consoleGuard.installServerConsole).not.toHaveBeenCalled();
+  });
+
+  it('does not install the console guard when the config check fails', async () => {
+    env.NEXT_RUNTIME = 'nodejs';
+    env.NODE_ENV = 'production';
+    delete env.SESSION_PASSWORD;
+    consoleGuard.installServerConsole.mockClear();
+    await expect(callRegister()).rejects.toThrow('process.exit(1)');
+    expect(consoleGuard.installServerConsole).not.toHaveBeenCalled();
   });
 
   it('does not call process.exit when SESSION_PASSWORD is valid in production+nodejs', async () => {

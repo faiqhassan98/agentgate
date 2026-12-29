@@ -10,6 +10,8 @@ import { createGitHubConnector } from './connectors/github';
 import { warnIfTrustProxy } from './warnIfTrustProxy';
 import { DbTokenIdentityProvider } from './auth/dbIdentity';
 import type { IdentityProvider } from './auth/identity';
+import { logger } from './logger';
+import { installProcessHandlers } from './logging/process';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -26,12 +28,12 @@ export async function main(): Promise<void> {
     ?? join(__dirname, '..', 'config', 'tools.json');
   const catalog = loadCatalog(catalogPath);
   config.catalogVersion = catalog.version;
-  console.log(`tool catalog loaded: ${catalog.version.slice(0, 12)}… (${catalogPath})`);
+  logger.info({ catalog_version: catalog.version.slice(0, 12), path: catalogPath }, 'tool catalog loaded');
   catalog.catalog.warnIfMissingAllowlist();
 
   const pool = new Pool({ connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000 });
 
-  pool.on('error', err => console.error('pg pool error', err.message));
+  pool.on('error', err => logger.error({ err }, 'pg pool error'));
 
   // statement_timeout and lock_timeout are set at role level via migration 007_role_timeouts.sql;
   // no per-session SET hook needed.
@@ -43,16 +45,13 @@ export async function main(): Promise<void> {
     );
     rolsuper = rows[0]?.rolsuper ?? false;
   } catch (err) {
-    console.error('Fatal: could not verify DB role —', (err as Error).message);
+    logger.fatal({ err }, 'could not verify DB role');
     process.exit(1);
     return; // unreachable; keeps TypeScript happy
   }
 
   if (rolsuper) {
-    console.error(
-      'Fatal: gateway is connected as a PostgreSQL superuser. ' +
-      'Set DATABASE_URL to use the agentgate_app role instead.',
-    );
+    logger.fatal('gateway is connected as a PostgreSQL superuser. Set DATABASE_URL to use the agentgate_app role instead.');
     process.exit(1);
     return; // unreachable
   }
@@ -64,9 +63,9 @@ export async function main(): Promise<void> {
       `INSERT INTO tool_catalogs (version, content) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
       [catalog.version, catalog.content],
     );
-    console.log(`tool catalog version recorded: ${catalog.version.slice(0, 12)}…`);
+    logger.info({ catalog_version: catalog.version.slice(0, 12) }, 'tool catalog version recorded');
   } catch (err) {
-    console.error('Fatal: could not record catalog version —', (err as Error).message);
+    logger.fatal({ err }, 'could not record catalog version');
     process.exit(1);
     return;
   }
@@ -92,10 +91,10 @@ export async function main(): Promise<void> {
         `SELECT COUNT(*)::text AS cnt FROM identities WHERE role = 'approver' AND disabled_at IS NULL`,
       );
       if (Number(rows[0]?.cnt ?? 0) === 0) {
-        console.warn('WARNING: IDENTITY_TABLE_MODE=db but no active approver identities found — approvals will always fail auth');
+        logger.warn('IDENTITY_TABLE_MODE=db but no active approver identities found: approvals will always fail auth');
       }
     } catch (err) {
-      console.warn('WARNING: could not check approver identity count —', (err as Error).message);
+      logger.warn({ err }, 'could not check approver identity count');
     }
   }
 
@@ -109,14 +108,14 @@ export async function main(): Promise<void> {
   server.keepAliveTimeout = SERVER_TIMEOUTS.keepAliveTimeout;
 
   server.listen(port, host, () => {
-    console.log(`agentgate listening on ${host}:${port}`);
+    logger.info({ host, port }, 'gateway listening');
   });
 
   let shuttingDown = false;
   async function shutdown(signal: string) {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`${signal} received — shutting down`);
+    logger.info({ signal }, 'shutting down');
     // Stop accepting new connections; idle keep-alive connections close immediately.
     server.closeIdleConnections();
     server.close(async () => {
@@ -139,8 +138,9 @@ export async function main(): Promise<void> {
 
 // Only auto-run when executed directly (node dist/server.js), not when imported by tests.
 if (require.main === module) {
+  installProcessHandlers(logger);
   main().catch(err => {
-    console.error('Fatal:', (err as Error).message);
+    logger.fatal({ err }, 'gateway failed to start');
     process.exit(1);
   });
 }

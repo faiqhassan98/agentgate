@@ -12,19 +12,20 @@ import { rateCapRule } from './rules/rateCap';
 import { piiFieldCheckRule } from './rules/piiFieldCheck';
 import { advisorySignalRule } from './rules/advisorySignal';
 import type { PolicyFn, PolicyOutput, PolicyParams, PolicyVerdict } from './types';
+import { SafeMessageError } from '../logging/safeError';
 
 /** Combines all verdicts: any block → block; else any escalate → escalate; else allow. */
 export function combineVerdicts(verdicts: PolicyVerdict[]): Event {
   const blocks = verdicts.filter(v => v.outcome === 'block');
   if (blocks.length > 0) {
     const b = blocks[0]!;
-    if (!b.reason) throw new Error(`block verdict from rule '${b.rule}' has no reason`);
+    if (!b.reason) throw new SafeMessageError('a block verdict has no reason', { rule: b.rule });
     return { type: 'policy_block', reason: b.reason as ReasonCode };
   }
   const escalates = verdicts.filter(v => v.outcome === 'escalate');
   if (escalates.length > 0) {
     const e = escalates[0]!;
-    if (!e.reason) throw new Error(`escalate verdict from rule '${e.rule}' has no reason`);
+    if (!e.reason) throw new SafeMessageError('an escalate verdict has no reason', { rule: e.rule });
     return { type: 'policy_escalate', reason: e.reason as ReasonCode };
   }
   return { type: 'policy_allow' };

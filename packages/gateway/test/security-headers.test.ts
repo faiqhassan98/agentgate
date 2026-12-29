@@ -6,6 +6,11 @@
  */
 
 import request from 'supertest';
+import { logs, rawLogs, clearLogs } from './helpers/logCapture';
+jest.mock('../src/logger', () => ({
+  ...jest.requireActual('../src/logger'),
+  logger: jest.requireActual('./helpers/logCapture').captureLogger,
+}));
 import type { Pool } from 'pg';
 import { loadConfig, GatewayConfig } from '../src/config';
 import { createApp } from '../src/app';
@@ -109,29 +114,27 @@ describe('securityHeaders middleware', () => {
       stubPool,
       new ToolCatalog(),
     );
-    const logLines: string[] = [];
-    const spy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
-      if (typeof args[0] === 'string') logLines.push(args[0]);
-    });
+    clearLogs();
     try {
       await request(tightApp).post('/actions').set('Authorization', 'Bearer bad-token-not-real!!!'); // 401
       await request(tightApp).post('/actions').set('Authorization', 'Bearer bad-token-not-real!!!'); // 429
     } finally {
-      spy.mockRestore();
       tightApp.stop();
     }
 
-    const rateLimitLines = logLines.filter(l => {
-      try { return JSON.parse(l).step === 'auth_rate_limited'; } catch { return false; }
-    });
+    const rateLimitLines = logs()
+      .filter(l => l['step'] === 'auth_rate_limited')
+      .map(l => JSON.stringify(l));
     expect(rateLimitLines).toHaveLength(1);
     const parsed = JSON.parse(rateLimitLines[0]!);
-    expect(parsed.level).toBe('warn');
+    expect(parsed.level).toBe(40);
     expect(parsed.status).toBe(429);
     expect(parsed.ip).toBeDefined();
     expect(parsed.path).toBeDefined();
     // No token or Authorization value in the log line
     expect(rateLimitLines[0]!).not.toContain('bad-token-not-real');
     expect(rateLimitLines[0]!).not.toContain('Authorization');
+    // Nor anywhere else in the output (request lines included).
+    expect(rawLogs()).not.toContain('bad-token-not-real');
   });
 });

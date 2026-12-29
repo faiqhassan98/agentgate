@@ -1,4 +1,7 @@
-export class JsonbUnsafeError extends Error {
+import { SafeMessageError } from '../logging/safeError';
+
+/** Fixed messages; never quotes the value. */
+export class JsonbUnsafeError extends SafeMessageError {
   constructor(message: string) {
     super(message);
     this.name = 'JsonbUnsafeError';

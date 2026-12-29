@@ -2,6 +2,7 @@ import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { canonicalize } from '../audit/canonical';
 import type { ApprovalReceipt, StoredReceipt } from './types';
 import type { KeyRing } from '../config';
+import { SafeMessageError } from '../logging/safeError';
 
 export interface ReceiptKeyPair {
   privateKey: Buffer; // PKCS#8 DER
@@ -14,7 +15,7 @@ export function signReceipt(
 ): StoredReceipt {
   const keyId = receipt.key_id;
   const pair = keyRing.keys.get(keyId);
-  if (!pair) throw new Error(`receipt signer: key ID '${keyId}' not in key ring`);
+  if (!pair) throw new SafeMessageError('receipt signer: key ID not in key ring', { keyId });
   const canonical = canonicalize(receipt);
   const privKey = createPrivateKey({ key: pair.privateKey, format: 'der', type: 'pkcs8' });
   const sigBuf = sign(null, Buffer.from(canonical), privKey);
