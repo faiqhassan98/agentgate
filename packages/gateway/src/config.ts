@@ -164,6 +164,12 @@ export interface GatewayConfig {
   executorBatchSize: number;
   /** Circuit breaker auto-reset cooldown in seconds (CIRCUIT_BREAKER_RESET_SECONDS, default 300). */
   circuitBreakerResetSecs: number;
+  /**
+   * How long an approval stays executable, in seconds (APPROVAL_EXECUTION_WINDOW_SECONDS,
+   * default 900, range 60..86400). Measured with database time from the HMAC'd approval
+   * event; the executor refuses an older approval (EXECUTION_WINDOW_EXPIRED).
+   */
+  approvalExecutionWindowSecs: number;
   /** Whether the executor is enabled (EXECUTOR_ENABLED, default true). */
   executorEnabled: boolean;
   /**
@@ -559,6 +565,12 @@ export function loadConfig(): GatewayConfig {
     throw new SafeMessageError('CIRCUIT_BREAKER_RESET_SECONDS must be a positive integer');
   }
 
+  const windowRaw = get('APPROVAL_EXECUTION_WINDOW_SECONDS');
+  const approvalExecutionWindowSecs = windowRaw ? Number(windowRaw) : 900;
+  if (!Number.isInteger(approvalExecutionWindowSecs) || approvalExecutionWindowSecs < 60 || approvalExecutionWindowSecs > 86400) {
+    throw new SafeMessageError('APPROVAL_EXECUTION_WINDOW_SECONDS must be an integer between 60 and 86400');
+  }
+
   const executorEnabledRaw = get('EXECUTOR_ENABLED').toLowerCase();
   if (executorEnabledRaw !== '' && executorEnabledRaw !== 'true' && executorEnabledRaw !== 'false') {
     throw new SafeMessageError(
@@ -657,7 +669,7 @@ export function loadConfig(): GatewayConfig {
     resultRetentionHours, publicUiUrl,
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,
-    githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, executorEnabled,
+    githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, approvalExecutionWindowSecs, executorEnabled,
     receiptSigningKeys, slack, tier3ApprovalQuorum,
   };
 }

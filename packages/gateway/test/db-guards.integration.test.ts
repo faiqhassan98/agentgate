@@ -19,6 +19,7 @@ import { reconcileRunsWithChain } from '../src/audit/reconcile';
 import { makeKeyRing } from '../src/config';
 import { adminSeed } from './helpers/adminSeed';
 import { testDatabaseUrl } from './helpers/testDb';
+import { insertRawRun } from './helpers/seedRuns';
 
 const DB_URL = testDatabaseUrl();
 const APP_PASS = 'test-app-password-not-for-prod';
@@ -43,7 +44,7 @@ afterAll(async () => {
   await admin.end();
 });
 
-// Helper: insert a run directly as admin, bypassing triggers
+// Helper: insert a run directly as admin, bypassing the INSERT trigger
 async function seedRun(state: string, opts: {
   retentionDeleteAt?: string | null;
   ttlPast?: boolean;
@@ -52,17 +53,19 @@ async function seedRun(state: string, opts: {
     ? `clock_timestamp() - interval '1 second'`
     : `clock_timestamp() + interval '5 minutes'`;
 
-  const { rows } = await admin.query<{ id: string }>(
+  // Only the INSERT bypasses triggers (migration 026 allows inserting 'proposed' rows only);
+  // every UPDATE and DELETE the tests make still goes through them.
+  const { id } = await insertRawRun(admin,
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
         payload_hash, current_state, risk_tier, ttl_expires_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text,
              'test_tool', 'write', 'actor-1',
              repeat('a', 64), $1, 2, ${ttlSql})
-     RETURNING id`,
+     RETURNING id, correlation_id`,
     [state],
   );
-  return rows[0]!.id;
+  return id;
 }
 
 // Helper: bypass triggers with session_replication_role = replica
@@ -108,8 +111,10 @@ describe('DELETE trigger: chk_action_runs_delete', () => {
 
   it('executed with past retention_delete_at: delete succeeds', async () => {
     const id = await seedRun('executed');
+    // Terminal for longer than the minimum retention (migration 026), retention date passed.
     await adminSeed(admin,
-      `UPDATE action_runs SET retention_delete_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [id]);
+      `UPDATE action_runs SET retention_delete_at = clock_timestamp() - interval '1 second',
+                              terminal_at = clock_timestamp() - interval '31 days' WHERE id = $1`, [id]);
     await expect(admin.query(`DELETE FROM action_runs WHERE id = $1`, [id])).resolves.toBeDefined();
     const { rows } = await admin.query(`SELECT id FROM action_runs WHERE id = $1`, [id]);
     expect(rows.length).toBe(0);
@@ -267,7 +272,7 @@ describe('reconcileRunsWithChain', () => {
            (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
             metadata, prev_event_hash, event_hash, hmac_key_id, hash_version, created_at)
          VALUES ($1, $2, 'idempotency_mismatch', 'actor-reconcile', 'test_tool',
-                 repeat('a',64), '{"reason":"test"}'::jsonb, $3, repeat('c',64), 'guards-key', 1,
+                 repeat('a',64), '{"reason":"test","correlation_id":"x"}'::jsonb, $3, repeat('c',64), 'guards-key', 1,
                  clock_timestamp())`,
         [nextSeq, runId, head.event_hash],
       );
@@ -371,7 +376,7 @@ describe('UPDATE trigger: migration 014 guards', () => {
       `UPDATE action_runs SET current_state = 'rejected',
          retention_delete_at = clock_timestamp() - interval '1 second'
        WHERE id = $1`, [id],
-    )).rejects.toThrow(/must be in the future/);
+    )).rejects.toThrow(/minimum retention/);
   });
 
   it('changing retention_delete_at once already set is blocked', async () => {

@@ -21,6 +21,9 @@ const CFG = {
   retentionDays: 30,
   circuitBreakerResetSecs: 60,
   resultRetentionHours: 24,
+  identityMode: 'env' as const,
+  approverId: 'loop-approver',
+  approvalExecutionWindowSecs: 900,
   executorPollMs: 500,
   executorBatchSize: 5,
 };

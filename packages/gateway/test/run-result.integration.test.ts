@@ -8,7 +8,6 @@
 import { Pool } from 'pg';
 import { join } from 'node:path';
 import request from 'supertest';
-import { randomUUID } from 'node:crypto';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, type GatewayConfig } from '../src/config';
@@ -16,13 +15,13 @@ import type { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { claimAndRun, type ExecutorConfig } from '../src/executor/worker';
 import type { GitHubConnector, ConnectorResult } from '../src/connectors/types';
 import { purgeExpiredOutputs, sweepNeverClaimed, sweepStaleExecuting } from '../src/sweeper';
 import { RESULT_MAX_BYTES } from '../src/policy/limits';
 import { testDatabaseUrl } from './helpers/testDb';
+import { adminSeed } from './helpers/adminSeed';
+import { seedRun } from './helpers/seedRuns';
 
 const DB_URL = testDatabaseUrl();
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -44,6 +43,9 @@ function execConfig(overrides: Partial<ExecutorConfig> = {}): ExecutorConfig {
     retentionDays:           config.retentionDays,
     circuitBreakerResetSecs: config.circuitBreakerResetSecs,
     resultRetentionHours:    config.resultRetentionHours,
+    identityMode:            config.identityMode,
+    approverId:              config.approverId,
+    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
     ...overrides,
   };
 }
@@ -67,25 +69,16 @@ async function seedApprovedRun(
   // Default: approved. With unclaimedExecutingAgeSecs: an auto-allowed run sitting in
   // executing, never claimed, whose updated_at is that many seconds old.
   const executing = opts.unclaimedExecutingAgeSecs !== undefined;
-  const idemKey = `key-${randomUUID()}`;
-  const payload = {};
-  const aad = makeAad(actorId, idemKey, toolName, null);
-  const { ciphertext, keyId } = encryptPayload(config.payloadKeys, JSON.stringify(payload), aad);
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state,
-        risk_tier, catalog_version, approved_by, ttl_expires_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, NULL, $10,
-             clock_timestamp() + interval '5 minutes',
-             clock_timestamp() - make_interval(secs => $11))
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), toolName, TOOL_CLASS[toolName], actorId,
-     bindingHash(toolName, null, payload), ciphertext, keyId,
-     executing ? 'executing' : 'approved', executing ? null : APPROVER_ID,
-     opts.unclaimedExecutingAgeSecs ?? 0],
-  );
-  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id };
+  // Genuine chains: an approval, or a policy auto-allow (the executor proves the run from them).
+  const r = await seedRun(pool, config, {
+    state: executing ? 'executing' : 'approved', toolName, actionClass: TOOL_CLASS[toolName],
+    riskTier: 1, actorId, approvedBy: APPROVER_ID, payload: {},
+  });
+  if (executing) {
+    await pool.query(`UPDATE action_runs SET updated_at = clock_timestamp() - make_interval(secs => $2) WHERE id = $1`,
+      [r.id, opts.unclaimedExecutingAgeSecs]);
+  }
+  return { id: r.id, correlationId: r.correlationId };
 }
 
 function connector(result: ConnectorResult): GitHubConnector {
@@ -204,7 +197,8 @@ describe('GET /actions/:id/result — output', () => {
 
   it('past result_expires_at → expired, even before the purge has run', async () => {
     const { id, correlationId } = await execute('test_read', { ok: true, data: OUTPUT });
-    await pool.query(
+    // result_expires_at is set-once (migration 026): rewind it past the trigger.
+    await adminSeed(pool,
       `UPDATE action_runs SET result_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [id],
     );
     expect((await runRow(id)).result_encrypted).not.toBeNull(); // ciphertext still present
@@ -217,7 +211,8 @@ describe('GET /actions/:id/result — output', () => {
   it('purgeExpiredOutputs clears ciphertext and key id, keeps result_expires_at; live outputs untouched', async () => {
     const expiredRun = await execute('test_read', { ok: true, data: OUTPUT });
     const liveRun    = await execute('test_read', { ok: true, data: OUTPUT });
-    await pool.query(
+    // result_expires_at is set-once (migration 026): rewind it past the trigger.
+    await adminSeed(pool,
       `UPDATE action_runs SET result_expires_at = clock_timestamp() - interval '1 hour' WHERE id = $1`,
       [expiredRun.id],
     );
@@ -238,7 +233,8 @@ describe('GET /actions/:id/result — output', () => {
 
   it('executed run with no stored output (pre-migration row) → not_stored', async () => {
     const { id, correlationId } = await execute('test_read', { ok: true, data: OUTPUT });
-    await pool.query(
+    // result_expires_at is set-once (migration 026): rewind it past the trigger.
+    await adminSeed(pool,
       `UPDATE action_runs SET result_encrypted = NULL, result_key_id = NULL, result_expires_at = NULL WHERE id = $1`,
       [id],
     );

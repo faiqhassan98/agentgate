@@ -11,6 +11,8 @@ import { ToolCatalog } from '../src/tools/registry';
 import { applyEvent, type RepoConfig } from '../src/state-machine/repository';
 import { bindingHash } from '../src/audit/canonical';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun as seedGenuineRun } from './helpers/seedRuns';
+import type { State } from '../src/state-machine/machine';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DB_URL           = testDatabaseUrl();
@@ -38,22 +40,18 @@ async function seedRun(opts: {
   actorId?: string;
   riskTier?: number;
 }): Promise<{ id: string; correlationId: string }> {
-  const state    = opts.state    ?? 'pending_approval';
-  const toolName = opts.toolName ?? 'test_write';
-  const actorId  = opts.actorId  ?? AGENT_ID;
-  const riskTier = opts.riskTier ?? 2;
-  const idemKey  = `idem-runs-${randomUUID()}`;
-  const corrId   = randomUUID();
-
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7)
-     RETURNING id, correlation_id`,
-    [idemKey, corrId, toolName, actorId, '0'.repeat(64), state, riskTier],
-  );
-  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id };
+  // Through the state machine, with genuine audit events (migration 026: a run can only be
+  // inserted as a fresh proposal).
+  const r = await seedGenuineRun(pool, config, {
+    state: (opts.state ?? 'pending_approval') as State,
+    toolName: opts.toolName ?? 'test_write', actionClass: 'write', riskTier: opts.riskTier ?? 2,
+    actorId: opts.actorId ?? AGENT_ID, idempotencyKey: `idem-runs-${randomUUID()}`, approvedBy: APPROVER_ID,
+    payloadHash: '0'.repeat(64), noCiphertext: true,
+    // Events dated outside the escalation-cap window, so seeded escalations don't block
+    // the proposals the tests make through POST /actions.
+    clock: { now: () => new Date(Date.now() - 10 * 60_000) },
+  });
+  return { id: r.id, correlationId: r.correlationId };
 }
 
 beforeAll(async () => {

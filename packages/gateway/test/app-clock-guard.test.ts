@@ -25,6 +25,8 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // Receipt writer — converting the DB-returned created_at timestamp to ISO 8601.
   // This is I/O parsing (pg returns a Date from TIMESTAMPTZ), not an app-clock call.
   'receipt/repair.ts:new Date(src.event.createdAt)',
+  // Parse the TTL recorded in the HMAC'd proposed event.
+  'audit/proof.ts:new Date(ttl)',
   // Parses the decision event's stored created_at (a DB timestamp), not "now".
   'receipt/repair.ts:new Date(d.createdAt)',
   // Parses an operator's --since/--until argument, not "now".

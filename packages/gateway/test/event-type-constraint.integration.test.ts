@@ -64,7 +64,7 @@ test('DB accepts every event_type in AUDIT_EVENT_TYPES', async () => {
   const client = await pool.connect();
   try {
     // For action event types (non-identity), we need action_run_id; for identity types, it's null.
-    const identityTypes = new Set(['identity_created', 'identity_rotated', 'identity_committed', 'identity_disabled']);
+    const identityTypes = new Set(['identity_created', 'identity_rotated', 'identity_committed', 'identity_disabled', 'circuit_tripped']);
 
     for (const eventType of AUDIT_EVENT_TYPES) {
       await client.query('BEGIN');
@@ -85,9 +85,11 @@ test('DB accepts every event_type in AUDIT_EVENT_TYPES', async () => {
         client.query(
           `INSERT INTO audit_events
              (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
-              prev_event_hash, event_hash, hmac_key_id, created_at, hash_version)
-           VALUES ($1, $2, $3, 'parity-actor', 'parity-tool', $4, $5, $6, 'k1', clock_timestamp(), 1)`,
-          [nextSeq, runId, eventType, 'a'.repeat(64), head.event_hash, 'b'.repeat(64)],
+              prev_event_hash, event_hash, hmac_key_id, created_at, hash_version, metadata)
+           VALUES ($1, $2, $3, 'parity-actor', 'parity-tool', $4, $5, $6, 'k1', clock_timestamp(), 1, $7::jsonb)`,
+          // Run events must name their correlation_id (migration 026).
+          [nextSeq, runId, eventType, 'a'.repeat(64), head.event_hash, 'b'.repeat(64),
+            runId ? JSON.stringify({ correlation_id: 'parity-corr' }) : null],
         ),
       ).resolves.not.toThrow();
 

@@ -155,6 +155,7 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
       try {
         await appendAuditEvent(client, {
           actionRunId: r.id,
+          correlationId: input.correlationId,
           eventType: 'detail_viewed',
           actorId: input.approverId,
           toolName: r.tool_name,
@@ -345,6 +346,7 @@ async function handleHashMismatch(
       // Append the mismatch event inside this transaction.
       await appendAuditEvent(client, {
         actionRunId: run.id,
+        correlationId: run.correlation_id,
         eventType: 'approval_hash_mismatch',
         actorId: input.approverId,
         toolName: run.tool_name,
@@ -583,6 +585,7 @@ async function castQuorumVote(
       // Append quorum_vote audit event inside the same transaction.
       await appendAuditEvent(client, {
         actionRunId: run.id,
+        correlationId: run.correlation_id,
         eventType: 'quorum_vote',
         actorId: input.approverId,
         toolName: run.tool_name,
@@ -723,6 +726,7 @@ async function appendReceiptFailedEvent(
       await client.query('BEGIN');
       await appendAuditEvent(client, {
         actionRunId: run.id,
+        correlationId: run.correlation_id,
         eventType: 'receipt_write_failed',
         actorId: approverId,
         toolName: run.tool_name,

@@ -13,12 +13,11 @@ import { loadCatalog } from '../src/tools/catalog';
 import type { ToolCatalog } from '../src/tools/registry';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
 import { verifyReceiptSig } from '../src/receipt/signer';
 import type { StoredReceipt } from '../src/receipt/types';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -35,7 +34,6 @@ const AUDIT_KEY      = 'receipt-audit-key-that-is-32ch!!';
 
 const SEED_TOOL        = 'test_write';
 const SEED_PAYLOAD_OBJ = { receipt: true } as const;
-const SEED_PAYLOAD_STR = JSON.stringify(SEED_PAYLOAD_OBJ);
 
 // ---------------------------------------------------------------------------
 // Generate an Ed25519 keypair for receipt signing
@@ -80,24 +78,12 @@ function makeApp(cfg: GatewayConfig = config) {
 async function seedPendingRun(opts: { actorId?: string } = {}): Promise<{
   id: string; correlationId: string; hash: string;
 }> {
-  const actorId        = opts.actorId ?? AGENT_ID;
-  const catalogVersion = null;
-  const idemKey        = uniqueKey();
-  const ttlAt          = new Date(Date.now() + 5 * 60 * 1000);
-  const aad            = makeAad(actorId, idemKey, SEED_TOOL, catalogVersion);
-  const hash           = bindingHash(SEED_TOOL, catalogVersion, SEED_PAYLOAD_OBJ);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, SEED_PAYLOAD_STR, aad);
-
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), SEED_TOOL, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
-  );
-  const { id, correlation_id: correlationId } = rows[0]!;
-  return { id, correlationId, hash };
+  // A genuine proposal and escalation (migration 026: no run can be inserted pending).
+  const r = await seedRun(pool, config, {
+    state: 'pending_approval', toolName: SEED_TOOL, actionClass: 'write', riskTier: 2,
+    actorId: opts.actorId ?? AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...SEED_PAYLOAD_OBJ }, catalogVersion: null,
+  });
+  return { id: r.id, correlationId: r.correlationId, hash: r.hash };
 }
 
 // ---------------------------------------------------------------------------

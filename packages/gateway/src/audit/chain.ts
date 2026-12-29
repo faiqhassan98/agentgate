@@ -17,17 +17,21 @@ export type AuditEventType =
   | 'evidence_exported'
   | 'receipt_write_failed'
   | 'identity_created' | 'identity_rotated' | 'identity_committed' | 'identity_disabled'
-  | 'quorum_vote';
+  | 'quorum_vote'
+  | 'execution_claimed'
+  | 'circuit_tripped';
 
 /** Sorted array for parity tests (DB constraint vs TypeScript union). */
 export const AUDIT_EVENT_TYPES: readonly AuditEventType[] = [
   'approval_hash_mismatch',
   'approved',
   'blocked',
+  'circuit_tripped',
   'detail_viewed',
   'escalated',
   'evidence_exported',
   'executed',
+  'execution_claimed',
   'executing',
   'expired',
   'failed',
@@ -44,9 +48,7 @@ export const AUDIT_EVENT_TYPES: readonly AuditEventType[] = [
   'rejected',
 ];
 
-export interface AuditEventInput {
-  /** null only for identity_created / identity_rotated / identity_committed / identity_disabled events */
-  actionRunId: string | null;
+interface AuditEventFields {
   eventType: string;
   actorId: string;
   toolName: string;
@@ -55,7 +57,21 @@ export interface AuditEventInput {
   metadata?: unknown;
 }
 
-export interface ChainedEvent extends AuditEventInput {
+/**
+ * An event to append. A run's event names the run twice: by id (action_run_id)
+ * and by correlation_id, which chainEvent writes into the HMAC'd metadata. A
+ * run row deleted and re-inserted under another correlation_id then no longer
+ * matches its own events (receipt repair and the executor check this).
+ */
+export type AuditEventInput = AuditEventFields & (
+  | { actionRunId: string; correlationId: string }
+  /** No run: identity_created / identity_rotated / identity_committed / identity_disabled, circuit_tripped. */
+  | { actionRunId: null; correlationId?: undefined }
+);
+
+export interface ChainedEvent extends AuditEventFields {
+  /** null only for events that belong to no run (identity events, circuit_tripped). */
+  actionRunId: string | null;
   seqNo: number;
   prevEventHash: string;
   eventHash: string;
@@ -90,8 +106,23 @@ export function chainEvent(
 ): ChainedEvent {
   const key = keyRing.keys.get(keyRing.activeKeyId);
   if (!key) throw new SafeMessageError('audit key ring: the active key ID is not in the key ring', { keyId: keyRing.activeKeyId });
+  const { correlationId, ...fields } = input;
+  let metadata = fields.metadata;
+  if (fields.actionRunId !== null) {
+    // Runtime guard as well as the type: an unbound run event must never be written.
+    if (typeof correlationId !== 'string' || correlationId === '') {
+      throw new SafeMessageError('audit event for a run without its correlation_id', { eventType: fields.eventType });
+    }
+    const m = metadata ?? {};
+    if (typeof m !== 'object' || m === null || Array.isArray(m)) {
+      throw new SafeMessageError('audit event metadata must be an object', { eventType: fields.eventType });
+    }
+    // Placed last: nothing else in the metadata can override it.
+    metadata = { ...(m as Record<string, unknown>), correlation_id: correlationId };
+  }
   const base = {
-    ...input,
+    ...fields,
+    metadata,
     seqNo: head.seqNo + 1,
     prevEventHash: head.eventHash,
     hmacKeyId: keyRing.activeKeyId,

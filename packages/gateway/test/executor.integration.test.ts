@@ -5,7 +5,6 @@
 import { Pool } from 'pg';
 import { join } from 'node:path';
 import request from 'supertest';
-import { randomUUID } from 'node:crypto';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, type GatewayConfig } from '../src/config';
@@ -14,7 +13,6 @@ import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { createPolicyEngine } from '../src/policy/engine';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
 import { bindingHash } from '../src/audit/canonical';
 import { applyEvent } from '../src/state-machine/repository';
 import { claimAndRun } from '../src/executor/worker';
@@ -22,6 +20,7 @@ import type { GitHubConnector, ConnectorResult } from '../src/connectors/types';
 import { sweepExpiredApprovals } from '../src/sweeper';
 import type { RepoConfig } from '../src/state-machine/repository';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 
 // ---------------------------------------------------------------------------
 // Config + pool
@@ -49,6 +48,9 @@ function execConfig() {
     retentionDays:           config.retentionDays,
     circuitBreakerResetSecs: config.circuitBreakerResetSecs,
     resultRetentionHours:    config.resultRetentionHours,
+    identityMode:            config.identityMode,
+    approverId:              config.approverId,
+    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
   };
 }
 
@@ -78,34 +80,20 @@ function makeApp(policy: PolicyFn = escalatePolicy) {
 // ---------------------------------------------------------------------------
 async function seedApprovedRun(opts: {
   toolName?: string;
-  payload?: unknown;
+  payload?: Record<string, unknown>;
   actorId?: string;
   approvedBy?: string;
   catalogVersion?: string | null;
 }): Promise<{ id: string; correlationId: string; hash: string }> {
-  const toolName       = opts.toolName       ?? 'test_read';
-  const payload        = opts.payload        ?? {};
-  const actorId        = opts.actorId        ?? AGENT_ID;
-  const approvedBy     = opts.approvedBy     ?? APPROVER_ID;
-  const catalogVersion = opts.catalogVersion !== undefined ? opts.catalogVersion : null;
-  const idemKey        = uniqueKey();
-  const aad            = makeAad(actorId, idemKey, toolName, catalogVersion);
-  const plaintext      = JSON.stringify(payload);
-  const hash           = bindingHash(toolName, catalogVersion, payload as Record<string, unknown>);
-  const { ciphertext, keyId } = encryptPayload(config.payloadKeys, plaintext, aad);
-
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state,
-        risk_tier, catalog_version, approved_by, ttl_expires_at)
-     VALUES ($1, $2, $3, 'read', $4, $5, $6, $7, 'approved', 1, $8, $9,
-             clock_timestamp() + interval '5 minutes')
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), toolName, actorId, hash, ciphertext, keyId, catalogVersion, approvedBy],
-  );
-  const row = rows[0]!;
-  return { id: row.id, correlationId: row.correlation_id, hash };
+  // A genuine proposal, escalation and approval (the executor proves the run from them).
+  const r = await seedRun(pool, config, {
+    state: 'approved',
+    toolName: opts.toolName ?? 'test_read', actionClass: 'read', riskTier: 1,
+    payload: opts.payload ?? {}, actorId: opts.actorId ?? AGENT_ID,
+    approvedBy: opts.approvedBy ?? APPROVER_ID,
+    catalogVersion: opts.catalogVersion !== undefined ? opts.catalogVersion : null,
+  });
+  return { id: r.id, correlationId: r.correlationId, hash: r.hash };
 }
 
 // ---------------------------------------------------------------------------
@@ -268,23 +256,10 @@ describe('failure-injection: PII escalation', () => {
 describe('failure-injection: TTL expiry', () => {
   it('expired pending_approval run → expired state; executor does not pick it up', async () => {
     // Seed a pending_approval run with TTL already past.
-    const idemKey = uniqueKey();
-    const aad = makeAad(AGENT_ID, idemKey, 'test_read', null);
-    const payload = {};
-    const hash = bindingHash('test_read', null, payload);
-    const { ciphertext, keyId } = encryptPayload(config.payloadKeys, JSON.stringify(payload), aad);
-
-    const { rows } = await pool.query<{ id: string }>(
-      `INSERT INTO action_runs
-         (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier,
-          ttl_expires_at)
-       VALUES ($1, $2, 'test_read', 'read', $3, $4, $5, $6, 'pending_approval', 1,
-               clock_timestamp() - interval '1 second')
-       RETURNING id`,
-      [idemKey, randomUUID(), AGENT_ID, hash, ciphertext, keyId],
-    );
-    const { id } = rows[0]!;
+    const { id } = await seedRun(pool, config, {
+      state: 'pending_approval', toolName: 'test_read', actionClass: 'read', riskTier: 1,
+      actorId: AGENT_ID, payload: {}, ttlSeconds: -1,
+    });
 
     // Run the sweeper to expire it.
     await sweepExpiredApprovals(pool, {

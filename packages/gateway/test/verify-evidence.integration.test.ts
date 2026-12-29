@@ -18,7 +18,6 @@ import { loadCatalog } from '../src/tools/catalog';
 import type { ToolCatalog } from '../src/tools/registry';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
 import { bindingHash } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
 import { signReceipt } from '../src/receipt/signer';
@@ -28,6 +27,7 @@ import { runVerifyEvidence } from '../src/cli/verify-evidence';
 import { signBundle } from '../src/services/EvidenceService';
 import type { EvidenceBundle } from '../src/services/EvidenceService';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DIST_CLI = join(__dirname, '../dist/cli/verify-evidence.js');
@@ -241,22 +241,11 @@ afterAll(async () => { await pool?.end(); });
 // Helper: seed a pending_approval run, then approve it
 // ---------------------------------------------------------------------------
 async function createApprovedRun(): Promise<{ correlationId: string }> {
-  const catalogVersion = null;
-  const idemKey        = uniqueKey();
-  const ttlAt          = new Date(Date.now() + 5 * 60 * 1000);
-  const aad            = makeAad(AGENT_ID, idemKey, SEED_TOOL, catalogVersion);
-  const hash           = bindingHash(SEED_TOOL, catalogVersion, SEED_PAYLOAD);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(SEED_PAYLOAD), aad);
-
-  const { rows } = await pool!.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), SEED_TOOL, AGENT_ID, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
-  );
-  const { correlation_id: correlationId } = rows[0]!;
+  // A genuine proposal and escalation (migration 026: no run can be inserted pending).
+  const { correlationId, hash } = await seedRun(pool!, config, {
+    state: 'pending_approval', toolName: SEED_TOOL, actionClass: 'write', riskTier: 2,
+    actorId: AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...SEED_PAYLOAD }, catalogVersion: null,
+  });
 
   const approveRes = await request(makeApp())
     .post(`/approval/${correlationId}/approve`)

@@ -8,8 +8,6 @@ import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { createApprovalService } from '../src/services/ApprovalService';
 import type { Clock } from '../src/clock';
 import { randomUUID } from 'node:crypto';
@@ -17,6 +15,7 @@ import { adminSeed } from './helpers/adminSeed';
 import { appendAuditEvent, loadChain } from '../src/audit/writer';
 import { verifyChain } from '../src/audit/chain';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -55,7 +54,6 @@ function makeApp(policy: PolicyFn = escalatePolicy) {
 // ---------------------------------------------------------------------------
 const SEED_TOOL        = 'test_write';
 const SEED_PAYLOAD_OBJ = { seeded: true } as const;
-const SEED_PAYLOAD_STR = JSON.stringify(SEED_PAYLOAD_OBJ);
 
 async function seedPendingRun(opts: {
   actorId?: string;
@@ -64,29 +62,17 @@ async function seedPendingRun(opts: {
   catalogVersion?: string | null;
   toolName?: string;
 }): Promise<{ id: string; correlationId: string; hash: string }> {
-  const actorId        = opts.actorId        ?? AGENT_ID;
-  const toolName       = opts.toolName       ?? SEED_TOOL;
-  const catalogVersion = opts.catalogVersion !== undefined ? opts.catalogVersion : null;
-  const idemKey        = uniqueKey();
-  const ttlMs          = opts.ttlOffsetMs ?? 5 * 60 * 1000;
-  const ttlAt          = new Date(Date.now() + ttlMs);
-
-  // Build AAD covering (actorId, idemKey, toolName, catalogVersion)
-  const aad  = makeAad(actorId, idemKey, toolName, catalogVersion);
-  // Binding hash covers { v:1, catalog_version, payload, tool_name }
-  const hash = opts.hash ?? bindingHash(toolName, catalogVersion, SEED_PAYLOAD_OBJ);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, SEED_PAYLOAD_STR, aad);
-
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), toolName, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
-  );
-  const { id, correlation_id: correlationId } = rows[0]!;
-  return { id, correlationId, hash };
+  // A genuine proposal and escalation (migration 026: no run can be inserted pending).
+  const r = await seedRun(pool, config, {
+    state: 'pending_approval',
+    toolName: opts.toolName ?? SEED_TOOL, actionClass: 'write', riskTier: 2,
+    actorId: opts.actorId ?? AGENT_ID, idempotencyKey: uniqueKey(),
+    payload: { ...SEED_PAYLOAD_OBJ },
+    catalogVersion: opts.catalogVersion !== undefined ? opts.catalogVersion : null,
+    ...(opts.hash !== undefined ? { payloadHash: opts.hash } : {}),
+    ttlSeconds: Math.floor((opts.ttlOffsetMs ?? 5 * 60 * 1000) / 1000),
+  });
+  return { id: r.id, correlationId: r.correlationId, hash: r.hash };
 }
 
 // adminSeed is imported from ./helpers/adminSeed and bound to this test's pool
@@ -569,7 +555,7 @@ describe('rejection_note', () => {
         ['approval_hash_mismatch', { approver_id: APPROVER_ID }],
       ] as const) {
         await appendAuditEvent(client, {
-          actionRunId: id, eventType, actorId: APPROVER_ID,
+          actionRunId: id, correlationId: 'test-correlation', eventType, actorId: APPROVER_ID,
           toolName: SEED_TOOL, payloadHash: hash, metadata,
         }, config.auditHmacKeys);
       }

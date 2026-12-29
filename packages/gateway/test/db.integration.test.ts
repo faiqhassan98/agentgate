@@ -27,7 +27,9 @@ async function newPendingRun(actor = 'agent-1') {
     `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id,
        payload_hash, current_state, risk_tier, ttl_expires_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'github.create_pull_request', 'write', $1,
-       repeat('a',64), 'pending_approval', 2, NOW() + interval '5 minutes') RETURNING id`, [actor]);
+       repeat('a',64), 'proposed', 2, NOW() + interval '5 minutes') RETURNING id`, [actor]);
+  // Migration 026: a run is inserted as a fresh proposal; the row then moves to pending_approval.
+  await admin.query(`UPDATE action_runs SET current_state = 'pending_approval' WHERE id = $1`, [rows[0]!.id]);
   return rows[0]!.id as string;
 }
 
@@ -36,7 +38,7 @@ test('100 concurrent appends produce one valid, gap-free chain', async () => {
     const c = await gw.connect();
     try {
       await c.query('BEGIN');
-      await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'proposed',
+      await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', correlationId: 'test-correlation', eventType: 'proposed',
         actorId: `a${i}`, toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, systemClock);
       await c.query('COMMIT');
     } finally { c.release(); }
@@ -52,9 +54,9 @@ test('100 concurrent appends produce one valid, gap-free chain', async () => {
 
 test('batchFlush: 3 events get consecutive seq_nos, correct chain, verifyChain passes', async () => {
   const inputs = [
-    { actionRunId: '00000000-0000-0000-0000-000000000001', eventType: 'proposed', actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
-    { actionRunId: '00000000-0000-0000-0000-000000000002', eventType: 'escalated', actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
-    { actionRunId: '00000000-0000-0000-0000-000000000003', eventType: 'executed',  actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000001', correlationId: 'test-correlation', eventType: 'proposed', actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000002', correlationId: 'test-correlation', eventType: 'escalated', actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
+    { actionRunId: '00000000-0000-0000-0000-000000000003', correlationId: 'test-correlation', eventType: 'executed',  actorId: 'b1', toolName: 't', payloadHash: 'a'.repeat(64) },
   ];
   const c = await gw.connect();
   try {
@@ -89,7 +91,7 @@ test('batchFlush: empty batch is a no-op — head lock not taken even when anoth
 });
 
 test('concurrent batchFlush calls produce non-decreasing created_at in seq_no order', async () => {
-  const baseInput = { eventType: 'proposed', toolName: 't', payloadHash: 'a'.repeat(64) };
+  const baseInput = { eventType: 'proposed', toolName: 't', payloadHash: 'a'.repeat(64), correlationId: 'test-correlation' };
   // Record seq_no before so we only check events this test adds.
   const before = await gw.query<{ seq_no: string }>('SELECT seq_no FROM audit_chain_head WHERE id = 1');
   const startSeq = Number(before.rows[0]!.seq_no);
@@ -124,7 +126,7 @@ test('rolled-back append leaves no gap', async () => {
   const c = await gw.connect();
   try {
     await c.query('BEGIN');
-    await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', eventType: 'proposed',
+    await appendAuditEvent(c, { actionRunId: '00000000-0000-0000-0000-000000000000', correlationId: 'test-correlation', eventType: 'proposed',
       actorId: 'a', toolName: 't', payloadHash: 'a'.repeat(64) }, KEY, systemClock);
     await c.query('ROLLBACK');
     expect(verifyChain(await loadChain(c), KEY).valid).toBe(true);
@@ -195,7 +197,7 @@ test('appendAuditEvent stamps clock AFTER the FOR UPDATE lock', async () => {
     await cB.query('BEGIN');
     try {
       await appendAuditEvent(cB, {
-        actionRunId: '00000000-0000-0000-0000-000000000000',
+        actionRunId: '00000000-0000-0000-0000-000000000000', correlationId: 'test-correlation',
         eventType: 'proposed',
         actorId: 'stamp-after-lock',
         toolName: 't',
@@ -231,7 +233,7 @@ test('assertJsonbSafe guard fires BEFORE the FOR UPDATE lock (no lock contention
 
     // Must throw JsonbUnsafeError, NOT a lock_timeout error.
     await expect(batchFlush(cB, [{
-      actionRunId: '00000000-0000-0000-0000-000000000000',
+      actionRunId: '00000000-0000-0000-0000-000000000000', correlationId: 'test-correlation',
       eventType: 'proposed',
       actorId: 'guard-test',
       toolName: 't',
@@ -257,7 +259,7 @@ test('batchFlush with lone-surrogate metadata throws JsonbUnsafeError, DB unchan
   try {
     await c.query('BEGIN');
     await expect(batchFlush(c, [{
-      actionRunId: '00000000-0000-0000-0000-000000000000',
+      actionRunId: '00000000-0000-0000-0000-000000000000', correlationId: 'test-correlation',
       eventType: 'proposed',
       actorId: 'unsafe-actor',
       toolName: 't',
@@ -300,9 +302,11 @@ test('property: arbitrary JSON-safe metadata round-trips and verifyChain stays v
       const c = await gw.connect();
       try {
         await c.query('BEGIN');
+        // A run-less event: run events must carry object metadata (it holds the bound
+        // correlation_id), so arbitrary JSON is round-tripped on an identity event.
         await batchFlush(c, [{
-          actionRunId: '00000000-0000-0000-0000-000000000000',
-          eventType: 'proposed',
+          actionRunId: null,
+          eventType: 'identity_created',
           actorId: 'prop-meta',
           toolName: 't',
           payloadHash: 'a'.repeat(64),
@@ -342,9 +346,10 @@ describe('batchFlush: edge-case metadata/payloadRedacted round-trips', () => {
     const c = await gw.connect();
     try {
       await c.query('BEGIN');
+      // Run-less event: arbitrary metadata (see the property test above).
       await batchFlush(c, [{
-        actionRunId: '00000000-0000-0000-0000-000000000000',
-        eventType: 'proposed',
+        actionRunId: null,
+        eventType: 'identity_created',
         actorId: 'example-actor',
         toolName: 't',
         payloadHash: 'a'.repeat(64),

@@ -69,7 +69,7 @@ async function appendOne(runId: string, eventType = 'proposed'): Promise<void> {
   try {
     await client.query('BEGIN');
     await appendAuditEvent(client, {
-      actionRunId: runId,
+      actionRunId: runId, correlationId: 'test-correlation',
       eventType,
       actorId: 'test-actor',
       toolName: 'get_issue',
@@ -449,7 +449,7 @@ describe('reconcileRunsWithChain', () => {
     try {
       await client.query('BEGIN');
       await appendAuditEvent(client, {
-        actionRunId: runId,
+        actionRunId: runId, correlationId: 'test-correlation',
         eventType: 'approved',
         actorId: 'approver',
         toolName: 'get_issue',
@@ -642,7 +642,7 @@ describe('runVerify integration', () => {
     try {
       await client.query('BEGIN');
       await appendAuditEvent(client, {
-        actionRunId: runId,
+        actionRunId: runId, correlationId: 'test-correlation',
         eventType: 'approved',
         actorId: 'approver',
         toolName: 'get_issue',
@@ -823,7 +823,7 @@ describe('chain was replaced', () => {
         for (let i = 0; i < 3; i++) {
           await client.query('BEGIN');
           await appendAuditEvent(client, {
-            actionRunId: newRunId,
+            actionRunId: newRunId, correlationId: 'test-correlation',
             eventType: 'proposed',
             actorId: 'replacement-actor',
             toolName: 'close_issue',

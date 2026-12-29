@@ -81,6 +81,31 @@ export async function main(): Promise<void> {
   // already dropped it and opens a new one when needed; checked-out clients are covered by withClient.
   pool.on('error', err => logger.warn({ err }, 'idle database connection lost'));
 
+  // Migration 026 must be applied, and RETENTION_DAYS can't be below the database's minimum
+  // retention (the delete trigger would refuse such purges anyway; better to say so now).
+  try {
+    const { rows } = await pool.query<{ min_days: number; cutoff: string | null }>(
+      `SELECT min_days, (SELECT seq_no FROM audit_binding_cutoff WHERE id = 1) AS cutoff
+         FROM retention_policy WHERE id = 1`,
+    );
+    const floor = rows[0];
+    if (!floor || floor.cutoff === null) {
+      logger.fatal('database schema is out of date: apply migration 026 (npm run migrate)');
+      process.exit(1);
+      return;
+    }
+    if (config.retentionDays < floor.min_days) {
+      logger.fatal({ retention_days: config.retentionDays, minimum_days: floor.min_days },
+        'RETENTION_DAYS is below the minimum retention set in the database (retention_policy.min_days)');
+      process.exit(1);
+      return;
+    }
+  } catch (err) {
+    logger.fatal({ err }, 'could not read the retention policy (apply migration 026)');
+    process.exit(1);
+    return;
+  }
+
   // Record this catalog version if it's new. ON CONFLICT DO NOTHING is safe
   // because tool_catalogs is append-only and version is the PK.
   try {

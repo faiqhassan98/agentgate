@@ -337,6 +337,10 @@ export async function purgeTerminalRuns(
            SELECT id FROM action_runs
            WHERE current_state IN ('executed', 'failed', 'blocked', 'rejected', 'expired')
              AND retention_delete_at <= clock_timestamp()
+             -- The database's minimum retention (migration 026): the delete trigger refuses
+             -- younger runs, and one refused row would fail the whole batch.
+             AND terminal_at + make_interval(days => (SELECT min_days FROM retention_policy WHERE id = 1))
+                 <= clock_timestamp()
            LIMIT $1
          ) RETURNING 1
        ) SELECT count(*) AS cnt FROM deleted`,

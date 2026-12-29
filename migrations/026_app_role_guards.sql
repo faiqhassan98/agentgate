@@ -1,0 +1,442 @@
+-- 026 — guards against the gateway's own database login (agentgate_app).
+--
+-- Threat model: an attacker holds the agentgate_app login but none of the
+-- keys (audit HMAC, payload, receipt signing). Before this migration that role
+-- could, among other things:
+--   * delete a run (after setting retention_delete_at = now + 1 second) and
+--     insert a new row with the same id and another correlation_id, so receipt
+--     repair signed a second receipt for the same audit event;
+--   * insert a run in any state (e.g. 'approved' or 'executing').
+-- The executor and repair now prove every run from the HMAC-verified audit
+-- chain (src/audit/proof.ts). This migration adds the database half:
+--
+--  1. audit_binding_cutoff: the chain head when this migration ran. Events
+--     after it carry the run's correlation_id in their HMAC'd metadata; events
+--     at or before it are "legacy" and never authorise an execution.
+--  2. New event types: execution_claimed (one per run, unique index) and
+--     circuit_tripped (no run).
+--  3. Every new run event must carry metadata.correlation_id (NOT VALID: old
+--     rows are left as they are).
+--  4. Retention floor: retention_policy.min_days (default 30). terminal_at is
+--     set by the trigger when a run reaches a terminal state; retention_delete_at
+--     can't be earlier than terminal_at + min_days, and a run can't be deleted
+--     before then either.
+--  5. INSERT guard on action_runs: a new row is a fresh proposal ('proposed',
+--     no decision or execution columns), its id has never been used by any
+--     audit event, and its correlation_id has never been used by a receipt or a
+--     bound event. A deleted run can't come back.
+--  6. execution_claimed_at and result_expires_at can be set once.
+--  7. approval_receipts: at most one receipt per decision event
+--     (decision_seq_no, unique), and a new receipt must name an existing
+--     decision event of the same type, hash and correlation_id. Aborts if
+--     existing receipts already share a decision event: resolve them first
+--     (docs/operations.md, "Upgrading to migration 026").
+--  8. No role can create objects in the public schema or temporary tables
+--     (a temporary table named audit_events would otherwise shadow the real
+--     one inside an unqualified trigger query). All functions here use
+--     schema-qualified names and a pinned search_path anyway.
+--
+-- Stop EVERY gateway instance before applying it: older gateway code writes
+-- run events without correlation_id, which the new constraint rejects.
+
+-- ---------------------------------------------------------------------------
+-- 1. Correlation binding cutoff
+-- ---------------------------------------------------------------------------
+CREATE TABLE audit_binding_cutoff (
+  id         INT         PRIMARY KEY CHECK (id = 1),
+  seq_no     BIGINT      NOT NULL CHECK (seq_no >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+INSERT INTO audit_binding_cutoff (id, seq_no) SELECT 1, seq_no FROM audit_chain_head WHERE id = 1;
+GRANT SELECT ON audit_binding_cutoff TO gateway_role, agentgate_verifier;
+
+-- ---------------------------------------------------------------------------
+-- 2. Event types
+-- ---------------------------------------------------------------------------
+ALTER TABLE audit_events DROP CONSTRAINT IF EXISTS chk_audit_events_event_type;
+ALTER TABLE audit_events
+  ADD CONSTRAINT chk_audit_events_event_type CHECK (event_type IN (
+    'approval_hash_mismatch','approved','blocked','circuit_tripped','detail_viewed','escalated',
+    'evidence_exported',
+    'executed','execution_claimed','executing','expired','failed','idempotency_mismatch',
+    'idempotency_mismatch_capped','identity_committed','identity_created',
+    'identity_disabled','identity_rotated','outcome_unknown','proposed',
+    'quorum_vote',
+    'receipt_write_failed','rejected'
+  ));
+
+ALTER TABLE audit_events DROP CONSTRAINT IF EXISTS chk_audit_run_id_null;
+ALTER TABLE audit_events
+  ADD CONSTRAINT chk_audit_run_id_null
+  CHECK (
+    action_run_id IS NOT NULL
+    OR event_type IN (
+      'identity_created', 'identity_rotated', 'identity_committed', 'identity_disabled',
+      'circuit_tripped'
+    )
+  );
+
+-- One execution claim per run, ever (a replayed claim can't be recorded).
+CREATE UNIQUE INDEX audit_events_one_execution_claim
+  ON audit_events (action_run_id) WHERE event_type = 'execution_claimed';
+
+-- ---------------------------------------------------------------------------
+-- 3. Run events carry correlation_id (new rows only)
+-- ---------------------------------------------------------------------------
+ALTER TABLE audit_events
+  ADD CONSTRAINT chk_audit_run_correlation
+  CHECK (action_run_id IS NULL OR COALESCE(jsonb_typeof(metadata->'correlation_id') = 'string', false))
+  NOT VALID;
+
+CREATE INDEX audit_events_correlation_idx
+  ON audit_events ((metadata->>'correlation_id'))
+  WHERE metadata ? 'correlation_id';
+
+-- ---------------------------------------------------------------------------
+-- 4. Retention floor
+-- ---------------------------------------------------------------------------
+CREATE TABLE retention_policy (
+  id       INT PRIMARY KEY CHECK (id = 1),
+  min_days INT NOT NULL CHECK (min_days BETWEEN 1 AND 3650)
+);
+INSERT INTO retention_policy (id, min_days) VALUES (1, 30);
+GRANT SELECT ON retention_policy TO gateway_role, agentgate_verifier;
+
+ALTER TABLE action_runs ADD COLUMN terminal_at TIMESTAMPTZ NULL;
+-- Existing terminal runs: the last update is when they became terminal (they can't change after).
+UPDATE action_runs SET terminal_at = updated_at
+ WHERE current_state IN ('executed', 'failed', 'blocked', 'rejected', 'expired');
+
+CREATE OR REPLACE FUNCTION chk_action_runs_delete()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  floor_days INT;
+BEGIN
+  IF OLD.current_state = 'outcome_unknown' THEN
+    RAISE EXCEPTION
+      'action_runs: run % in state outcome_unknown may not be deleted', OLD.id
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  SELECT min_days INTO floor_days FROM public.retention_policy WHERE id = 1;
+  IF floor_days IS NULL THEN
+    RAISE EXCEPTION 'action_runs: retention_policy is missing; no run may be deleted'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  IF OLD.current_state NOT IN ('executed', 'failed', 'blocked', 'rejected', 'expired')
+     OR OLD.retention_delete_at IS NULL
+     OR OLD.retention_delete_at > clock_timestamp()
+     OR OLD.terminal_at IS NULL
+     OR OLD.terminal_at + make_interval(days => floor_days) > clock_timestamp()
+  THEN
+    RAISE EXCEPTION
+      'action_runs: illegal delete of run % in state % (retention_delete_at=%, terminal_at=%, minimum retention % days)',
+      OLD.id, OLD.current_state, OLD.retention_delete_at, OLD.terminal_at, floor_days
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  RETURN OLD;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 4 + 6. UPDATE trigger: everything from 022, plus terminal_at, the retention
+--        floor, and set-once execution_claimed_at / result_expires_at.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION chk_action_runs_update()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  floor_days INT;
+BEGIN
+  -- ---- Immutable columns: once written at INSERT they must never change ----
+  IF NEW.id                 IS DISTINCT FROM OLD.id
+  OR NEW.payload_hash       IS DISTINCT FROM OLD.payload_hash
+  OR NEW.tool_name          IS DISTINCT FROM OLD.tool_name
+  OR NEW.actor_id           IS DISTINCT FROM OLD.actor_id
+  OR NEW.idempotency_key    IS DISTINCT FROM OLD.idempotency_key
+  OR NEW.catalog_version    IS DISTINCT FROM OLD.catalog_version
+  OR NEW.correlation_id     IS DISTINCT FROM OLD.correlation_id
+  OR NEW.created_at         IS DISTINCT FROM OLD.created_at
+  OR NEW.ttl_expires_at     IS DISTINCT FROM OLD.ttl_expires_at
+  OR NEW.action_class       IS DISTINCT FROM OLD.action_class
+  OR NEW.risk_tier          IS DISTINCT FROM OLD.risk_tier
+  OR NEW.quorum_threshold   IS DISTINCT FROM OLD.quorum_threshold
+  THEN
+    RAISE EXCEPTION
+      'action_runs: immutable column modified on run %', OLD.id
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  -- ---- payload_encrypted may only change to NULL (erasure on terminal transition) ----
+  IF NEW.payload_encrypted IS NOT NULL
+     AND NEW.payload_encrypted IS DISTINCT FROM OLD.payload_encrypted
+  THEN
+    RAISE EXCEPTION
+      'action_runs: payload_encrypted may only be changed to NULL (run %)', OLD.id
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  -- ---- approved_by: only changes in pending_approval → approved transition ----
+  IF NEW.approved_by IS DISTINCT FROM OLD.approved_by THEN
+    IF NOT (OLD.current_state = 'pending_approval' AND NEW.current_state = 'approved') THEN
+      RAISE EXCEPTION
+        'action_runs: approved_by violates no_self_approval or immutability on run %', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+  END IF;
+
+  -- ---- terminal_at: set here, by the database, when the run becomes terminal ----
+  IF NEW.current_state IS DISTINCT FROM OLD.current_state
+     AND NEW.current_state IN ('executed', 'failed', 'blocked', 'rejected', 'expired')
+  THEN
+    NEW.terminal_at := clock_timestamp();
+  ELSIF NEW.terminal_at IS DISTINCT FROM OLD.terminal_at THEN
+    RAISE EXCEPTION
+      'action_runs: terminal_at is set by the database and is immutable (run %)', OLD.id
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  -- ---- retention_delete_at: set once, in a terminal transition, not before the floor ----
+  IF NEW.retention_delete_at IS DISTINCT FROM OLD.retention_delete_at THEN
+    IF OLD.retention_delete_at IS NOT NULL THEN
+      RAISE EXCEPTION
+        'action_runs: retention_delete_at is immutable once set (run %)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+
+    IF NEW.current_state IS NOT DISTINCT FROM OLD.current_state
+       OR NEW.current_state NOT IN ('executed', 'failed', 'blocked', 'rejected', 'expired')
+    THEN
+      RAISE EXCEPTION
+        'action_runs: retention_delete_at may only be set in a terminal state transition (run %)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+
+    SELECT min_days INTO floor_days FROM public.retention_policy WHERE id = 1;
+    -- One minute of slack: the gateway computes its value a moment before this trigger runs.
+    IF floor_days IS NULL
+       OR NEW.retention_delete_at IS NULL
+       OR NEW.retention_delete_at < NEW.terminal_at + make_interval(days => floor_days) - interval '1 minute'
+    THEN
+      RAISE EXCEPTION
+        'action_runs: retention_delete_at is before the minimum retention of % days (run %)', floor_days, OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+  END IF;
+
+  -- ---- execution_claimed_at: set once, on an executing run (a claim can't be undone) ----
+  IF NEW.execution_claimed_at IS DISTINCT FROM OLD.execution_claimed_at THEN
+    IF OLD.execution_claimed_at IS NOT NULL
+       OR NEW.execution_claimed_at IS NULL
+       OR NEW.current_state <> 'executing'
+    THEN
+      RAISE EXCEPTION
+        'action_runs: execution_claimed_at can be set once, while executing (run %)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+  END IF;
+
+  -- ---- result_expires_at: set once ----
+  IF NEW.result_expires_at IS DISTINCT FROM OLD.result_expires_at
+     AND OLD.result_expires_at IS NOT NULL
+  THEN
+    RAISE EXCEPTION
+      'action_runs: result_expires_at is immutable once set (run %)', OLD.id
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  -- ---- State must follow the legal transition table (must match machine.ts exactly) ----
+  IF NEW.current_state IS DISTINCT FROM OLD.current_state THEN
+    IF OLD.current_state = 'outcome_unknown' THEN
+      IF NEW.current_state NOT IN ('executed', 'failed') THEN
+        RAISE EXCEPTION
+          'action_runs: illegal transition outcome_unknown -> % on run %',
+          NEW.current_state, OLD.id
+          USING ERRCODE = 'integrity_constraint_violation';
+      END IF;
+      RETURN NEW;
+    END IF;
+
+    IF OLD.current_state IN ('executed', 'failed', 'blocked', 'rejected', 'expired') THEN
+      RAISE EXCEPTION
+        'action_runs: attempted transition from terminal state % on run %',
+        OLD.current_state, OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+
+    IF NOT (
+      (OLD.current_state = 'proposed'          AND NEW.current_state IN ('pending_approval', 'executing', 'blocked'))
+      OR (OLD.current_state = 'pending_approval' AND NEW.current_state IN ('approved', 'rejected', 'expired', 'failed'))
+      OR (OLD.current_state = 'approved'         AND NEW.current_state IN ('executing', 'failed'))
+      OR (OLD.current_state = 'executing'        AND NEW.current_state IN ('executed', 'failed', 'outcome_unknown'))
+    ) THEN
+      RAISE EXCEPTION
+        'action_runs: illegal transition % -> % on run %',
+        OLD.current_state, NEW.current_state, OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 5. INSERT guard: a new run is a fresh proposal with a never-used id
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION chk_action_runs_insert()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  IF NEW.current_state IS DISTINCT FROM 'proposed'
+     OR NEW.approved_by          IS NOT NULL
+     OR NEW.retention_delete_at  IS NOT NULL
+     OR NEW.terminal_at          IS NOT NULL
+     OR NEW.execution_claimed_at IS NOT NULL
+     OR NEW.execution_result     IS NOT NULL
+     OR NEW.result_encrypted     IS NOT NULL
+     OR NEW.result_key_id        IS NOT NULL
+     OR NEW.result_expires_at    IS NOT NULL
+     OR NEW.result_too_large     IS DISTINCT FROM false
+     OR NEW.failure_status       IS NOT NULL
+     OR NEW.failure_message      IS NOT NULL
+  THEN
+    RAISE EXCEPTION
+      'action_runs: a new run must be inserted as a fresh proposal (state proposed, no decision or execution columns)'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM public.audit_events WHERE action_run_id = NEW.id) THEN
+    RAISE EXCEPTION
+      'action_runs: run id % already has audit events; a deleted run cannot be re-created', NEW.id
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM public.approval_receipts WHERE correlation_id = NEW.correlation_id)
+     OR EXISTS (SELECT 1 FROM public.audit_events
+                 WHERE metadata ? 'correlation_id' AND metadata->>'correlation_id' = NEW.correlation_id)
+  THEN
+    RAISE EXCEPTION
+      'action_runs: correlation_id was already used by another run'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trig_action_runs_insert
+  BEFORE INSERT ON action_runs
+  FOR EACH ROW EXECUTE FUNCTION chk_action_runs_insert();
+
+-- ---------------------------------------------------------------------------
+-- 7. One receipt per decision event
+-- ---------------------------------------------------------------------------
+ALTER TABLE approval_receipts
+  ADD COLUMN decision_seq_no BIGINT GENERATED ALWAYS AS (
+    CASE WHEN jsonb_typeof(receipt_json->'audit_seq_no') = 'number'
+              AND (receipt_json->>'audit_seq_no') ~ '^[0-9]{1,18}$'
+         THEN (receipt_json->>'audit_seq_no')::bigint
+    END
+  ) STORED;
+
+DO $$
+DECLARE
+  dup BIGINT;
+  n   INT;
+BEGIN
+  SELECT decision_seq_no, count(*) INTO dup, n
+    FROM approval_receipts
+   WHERE decision_seq_no IS NOT NULL
+   GROUP BY decision_seq_no
+  HAVING count(*) > 1
+   LIMIT 1;
+  IF dup IS NOT NULL THEN
+    RAISE EXCEPTION
+      'migration 026: % receipts name audit event #%; at most one receipt per decision is allowed. Resolve them first (docs/operations.md, "Upgrading to migration 026").',
+      n, dup;
+  END IF;
+END $$;
+
+CREATE UNIQUE INDEX approval_receipts_one_per_decision ON approval_receipts (decision_seq_no);
+
+CREATE OR REPLACE FUNCTION chk_approval_receipts_insert()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  e   public.audit_events%ROWTYPE;
+  seq BIGINT;
+BEGIN
+  -- Same expression as the generated column (generated columns are computed after BEFORE triggers).
+  seq := CASE WHEN jsonb_typeof(NEW.receipt_json->'audit_seq_no') = 'number'
+                   AND (NEW.receipt_json->>'audit_seq_no') ~ '^[0-9]{1,18}$'
+              THEN (NEW.receipt_json->>'audit_seq_no')::bigint
+         END;
+  IF seq IS NULL THEN
+    RAISE EXCEPTION 'approval_receipts: the receipt names no decision event (audit_seq_no)'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  IF NEW.receipt_json->>'correlation_id' IS DISTINCT FROM NEW.correlation_id
+     OR NEW.receipt_json->>'decision'    IS DISTINCT FROM NEW.decision
+     OR NEW.receipt_json->>'key_id'      IS DISTINCT FROM NEW.key_id
+  THEN
+    RAISE EXCEPTION 'approval_receipts: the row and its receipt_json disagree'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  SELECT * INTO e FROM public.audit_events WHERE seq_no = seq;
+  IF NOT FOUND
+     OR e.event_type <> NEW.decision
+     OR e.event_hash <> NEW.receipt_json->>'audit_event_hash'
+  THEN
+    RAISE EXCEPTION 'approval_receipts: audit event #% is not this decision', seq
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  IF e.metadata ? 'correlation_id' THEN
+    IF e.metadata->>'correlation_id' IS DISTINCT FROM NEW.correlation_id THEN
+      RAISE EXCEPTION 'approval_receipts: audit event #% is for another correlation_id', seq
+        USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+  ELSIF NOT EXISTS (SELECT 1 FROM public.action_runs
+                     WHERE id = e.action_run_id AND correlation_id = NEW.correlation_id) THEN
+    RAISE EXCEPTION 'approval_receipts: audit event #% is for another run', seq
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER approval_receipts_insert_check
+  BEFORE INSERT ON approval_receipts
+  FOR EACH ROW EXECUTE FUNCTION chk_approval_receipts_insert();
+
+-- ---------------------------------------------------------------------------
+-- 8. No object creation by the gateway's roles
+-- ---------------------------------------------------------------------------
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+DO $$ BEGIN
+  EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
+END $$;
+
+-- Pin search_path on every function in the schema (the older trigger functions too).
+DO $$
+DECLARE
+  f regprocedure;
+BEGIN
+  FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
+            WHERE p.pronamespace = 'public'::regnamespace AND p.prokind = 'f'
+              AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'plpgsql')
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+  LOOP
+    EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, public, pg_temp', f);
+  END LOOP;
+END $$;

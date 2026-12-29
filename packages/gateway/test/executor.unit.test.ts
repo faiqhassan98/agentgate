@@ -9,6 +9,7 @@ import { ToolCatalog } from '../src/tools/registry';
 import { encryptPayload, makeAad } from '../src/crypto/payload';
 import { bindingHash } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
+import { chainEvent, GENESIS_HASH, type ChainedEvent } from '../src/audit/chain';
 
 // ---- Minimal config --------------------------------------------------------
 
@@ -26,7 +27,43 @@ const baseConfig = {
   retentionDays: 30,
   circuitBreakerResetSecs: 300,
   resultRetentionHours: 24,
+  identityMode: 'env' as const,
+  approverId: 'approver-001',
+  approvalExecutionWindowSecs: 900,
 };
+
+// ---- The run's audit chain (the executor proves every run from it) ---------
+
+/** Genuine events per run id, HMAC'd with the audit key: proposed, escalated, approved. */
+const chains = new Map<string, ChainedEvent[]>();
+
+function eventRow(e: ChainedEvent): Record<string, unknown> {
+  return {
+    seq_no: String(e.seqNo), action_run_id: e.actionRunId, event_type: e.eventType, actor_id: e.actorId,
+    tool_name: e.toolName, payload_hash: e.payloadHash, payload_redacted: e.payloadRedacted ?? null,
+    metadata: e.metadata ?? null, prev_event_hash: e.prevEventHash, event_hash: e.eventHash,
+    hmac_key_id: e.hmacKeyId, created_at: new Date(e.createdAt), hash_version: e.hashVersion,
+  };
+}
+
+function genuineChain(run: { id: string; correlation_id: string; actor_id: string; tool_name: string; payload_hash: string;
+  idempotency_key: string; catalog_version: string | null; ttl_expires_at: Date }): ChainedEvent[] {
+  const now = Date.now();
+  let head = { seqNo: 0, eventHash: GENESIS_HASH };
+  const out: ChainedEvent[] = [];
+  const add = (eventType: string, actorId: string, metadata: Record<string, unknown>, at: number) => {
+    const e = chainEvent({ actionRunId: run.id, correlationId: run.correlation_id, eventType, actorId,
+      toolName: run.tool_name, payloadHash: run.payload_hash, metadata }, head, auditHmacKeys, new Date(at));
+    out.push(e);
+    head = { seqNo: e.seqNo, eventHash: e.eventHash };
+  };
+  add('proposed', run.actor_id, { idempotency_key: run.idempotency_key, action_class: 'read', risk_tier: 1,
+    ...(run.catalog_version !== null ? { catalog_version: run.catalog_version } : {}),
+    ttl_expires_at: run.ttl_expires_at.toISOString(), quorum_threshold: 1 }, now - 3000);
+  add('escalated', run.actor_id, { from: 'proposed', to: 'pending_approval', reason: null }, now - 2000);
+  add('approved', baseConfig.approverId, { from: 'pending_approval', to: 'approved', reason: null }, now - 1000);
+  return out;
+}
 
 // ---- Catalog ---------------------------------------------------------------
 
@@ -74,6 +111,7 @@ function makeMockClient(runRow: Record<string, unknown> | null, queryLog: MockQu
     current_state: runRow.current_state,
     ttl_expires_at: null,
     approved_by: null,
+    correlation_id: runRow.correlation_id,
     db_now: new Date(),
   } : null;
 
@@ -85,6 +123,18 @@ function makeMockClient(runRow: Record<string, unknown> | null, queryLog: MockQu
       if (/COMMIT/.test(t)) return { rows: [], rowCount: 0 };
       if (/ROLLBACK/.test(t)) return { rows: [], rowCount: 0 };
       if (/FROM action_runs ar/.test(t)) return { rows: runRow ? [runRow] : [], rowCount: runRow ? 1 : 0 };
+      // The executor's proof (src/audit/proof.ts) reads the run's chain.
+      if (/FROM public\.audit_binding_cutoff/.test(t)) return { rows: [{ seq_no: '0' }], rowCount: 1 };
+      if (/SELECT clock_timestamp\(\) AS now/.test(t)) return { rows: [{ now: new Date() }], rowCount: 1 };
+      const chain = runRow ? chains.get(String(runRow.id)) ?? [] : [];
+      if (/FROM public\.audit_events WHERE action_run_id/.test(t)) return { rows: chain.map(eventRow), rowCount: chain.length };
+      if (/FROM public\.audit_chain_head h/.test(t)) {
+        const seqs = ((values?.[0] ?? []) as number[]).map(Number);
+        const last = chain[chain.length - 1]!;
+        const head = { head_seq: String(last.seqNo), head_hash: last.eventHash };
+        const near = chain.filter(e => seqs.includes(e.seqNo)).map(e => ({ ...eventRow(e), ...head }));
+        return { rows: near.length > 0 ? near : [{ seq_no: null, ...head }], rowCount: Math.max(near.length, 1) };
+      }
       if (/FROM audit_chain_head/.test(t)) return chainHeadLock;
       if (/INSERT INTO audit_events/.test(t)) return auditRows;
       // recordOutcome: lock the run under this claim.
@@ -124,10 +174,11 @@ function makeEncryptedRun(
   payload: unknown,
   catalogVersion: string | null = null,
 ): {
-  id: string; tool_name: string; current_state: string;
+  id: string; correlation_id: string; tool_name: string; action_class: string; risk_tier: number; current_state: string;
   payload_encrypted: Buffer; payload_key_id: string;
   payload_hash: string; actor_id: string;
   idempotency_key: string; catalog_version: string | null;
+  ttl_expires_at: Date; quorum_threshold: number; approved_by: string;
 } {
   const id = randomUUID();
   const actorId = 'actor-001';
@@ -136,9 +187,12 @@ function makeEncryptedRun(
   const plaintext = JSON.stringify(payload);
   const { ciphertext, keyId } = encryptPayload(payloadKeys, plaintext, aad);
   const hash = bindingHash(toolName, catalogVersion, payload as Record<string, unknown>);
-  return {
+  const run = {
     id,
+    correlation_id: randomUUID(),
     tool_name: toolName,
+    action_class: 'read',
+    risk_tier: 1,
     current_state: 'approved',
     payload_encrypted: ciphertext,
     payload_key_id: keyId,
@@ -146,7 +200,12 @@ function makeEncryptedRun(
     actor_id: actorId,
     idempotency_key: idemKey,
     catalog_version: catalogVersion,
+    ttl_expires_at: new Date(Math.floor(Date.now() / 1000) * 1000 + 3600_000),
+    quorum_threshold: 1,
+    approved_by: baseConfig.approverId,
   };
+  chains.set(id, genuineChain(run));
+  return run;
 }
 
 // ---- Tests ------------------------------------------------------------------

@@ -14,10 +14,9 @@ import { loadCatalog } from '../src/tools/catalog';
 import type { ToolCatalog } from '../src/tools/registry';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { randomUUID } from 'node:crypto';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -71,52 +70,27 @@ function makeApp(cfg: GatewayConfig = config) {
 async function seedPendingRun(opts: { actorId?: string; toolName?: string } = {}): Promise<{
   id: string; correlationId: string; hash: string;
 }> {
-  const actorId        = opts.actorId  ?? AGENT_ID;
-  const toolName       = opts.toolName ?? SEED_TOOL;
-  const catalogVersion = null;
-  const idemKey        = uniqueKey();
-  const ttlAt          = new Date(Date.now() + 5 * 60 * 1000);
-  const aad            = makeAad(actorId, idemKey, toolName, catalogVersion);
-  const hash           = bindingHash(toolName, catalogVersion, SEED_PAYLOAD);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(SEED_PAYLOAD), aad);
-
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), toolName, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion],
-  );
-  const { id, correlation_id: correlationId } = rows[0]!;
-  return { id, correlationId, hash };
+  // A genuine proposal and escalation (migration 026: no run can be inserted pending).
+  const r = await seedRun(pool, config, {
+    state: 'pending_approval', toolName: opts.toolName ?? SEED_TOOL, actionClass: 'write', riskTier: 2,
+    actorId: opts.actorId ?? AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...SEED_PAYLOAD }, catalogVersion: null,
+  });
+  return { id: r.id, correlationId: r.correlationId, hash: r.hash };
 }
 
 // ---------------------------------------------------------------------------
-// Helper: seed a run directly in a terminal state (bypassing state machine)
+// Helper: seed a run in a terminal state (through the state machine: migration 026 allows no other way)
 // ---------------------------------------------------------------------------
 async function seedTerminalRun(opts: {
   state: 'blocked' | 'rejected' | 'executed' | 'failed' | 'expired';
   actorId?: string;
 }): Promise<{ id: string; correlationId: string; hash: string }> {
-  const actorId        = opts.actorId ?? AGENT_ID;
-  const catalogVersion = null;
-  const idemKey        = uniqueKey();
-  const ttlAt          = new Date(Date.now() + 5 * 60 * 1000);
-  const hash           = bindingHash(SEED_TOOL, catalogVersion, SEED_PAYLOAD);
-  const aad            = makeAad(actorId, idemKey, SEED_TOOL, catalogVersion);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(SEED_PAYLOAD), aad);
-
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, $8, 2, $9, $10)
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), SEED_TOOL, actorId, hash, encrypted, payloadKeyId, opts.state, ttlAt, catalogVersion],
-  );
-  const { id, correlation_id: correlationId } = rows[0]!;
-  return { id, correlationId, hash };
+  const r = await seedRun(pool, config, {
+    state: opts.state, toolName: SEED_TOOL, actionClass: 'write', riskTier: 2,
+    actorId: opts.actorId ?? AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...SEED_PAYLOAD }, catalogVersion: null,
+    approvedBy: APPROVER_ID,
+  });
+  return { id: r.id, correlationId: r.correlationId, hash: r.hash };
 }
 
 // ---------------------------------------------------------------------------

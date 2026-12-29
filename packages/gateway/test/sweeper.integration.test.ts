@@ -18,6 +18,8 @@ import { applyEvent } from '../src/state-machine/repository';
 import type { RepoConfig } from '../src/state-machine/repository';
 import { randomUUID } from 'node:crypto';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun, insertRawRun } from './helpers/seedRuns';
+import { adminSeed } from './helpers/adminSeed';
 
 const DB_URL   = testDatabaseUrl();
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
@@ -73,18 +75,12 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 
 async function insertExpiredPending(actor = 'swp-agent'): Promise<{ id: string; correlationId: string }> {
-  const { rows } = await admin.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, ttl_expires_at)
-     VALUES (gen_random_uuid()::text, $1, 'github.create_pull_request', 'write', $2,
-             repeat('a',64), 'pending_approval', 2,
-             clock_timestamp() - interval '1 second')
-     RETURNING id, correlation_id`,
-    [randomUUID(), actor],
-  );
-  const run = rows[0]!;
-  return { id: run.id, correlationId: run.correlation_id };
+  // A genuine proposal and escalation, TTL already past (migration 026: no run can be inserted pending).
+  const r = await seedRun(admin, config, {
+    state: 'pending_approval', toolName: 'github.create_pull_request', actionClass: 'write', riskTier: 2,
+    actorId: actor, ttlSeconds: -1,
+  });
+  return { id: r.id, correlationId: r.correlationId };
 }
 
 // claimed (default true): the executor has claimed the run (execution_claimed_at set), so a
@@ -96,16 +92,13 @@ async function insertExecutingRun(
     ? `clock_timestamp() - interval '${SWEEP_CFG.executingStaleSeconds + 10} seconds'`
     : `clock_timestamp()`;
   const claimedAt = (opts.claimed ?? true) ? updatedAt : 'NULL';
-  const { rows } = await admin.query<{ id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, updated_at, execution_claimed_at)
-     VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'github.create_pull_request', 'write', $1,
-             repeat('a',64), 'executing', 2, ${updatedAt}, ${claimedAt})
-     RETURNING id`,
-    [opts.actor ?? 'swp-exec-actor'],
-  );
-  return rows[0]!.id;
+  // A genuine auto-allowed run, then the timing columns the sweeper looks at.
+  const r = await seedRun(admin, config, {
+    state: 'executing', toolName: 'github.create_pull_request', actionClass: 'write', riskTier: 2,
+    actorId: opts.actor ?? 'swp-exec-actor',
+  });
+  await admin.query(`UPDATE action_runs SET updated_at = ${updatedAt}, execution_claimed_at = ${claimedAt} WHERE id = $1`, [r.id]);
+  return r.id;
 }
 
 async function countAuditEvents(runId: string, eventType: string): Promise<number> {
@@ -188,6 +181,11 @@ test('two concurrent sweepers over 50 runs: exactly one expired audit event per 
 // ---------------------------------------------------------------------------
 
 test('poison pill trigger: two good runs expire despite one throwing run', async () => {
+  // Seed first: seeding moves the rows through UPDATEs, which the poison trigger would block.
+  const good1 = await insertExpiredPending('good-actor-1');
+  const good2 = await insertExpiredPending('good-actor-2');
+  const poison = await insertExpiredPending('poison-pill-actor');
+
   // Create a BEFORE UPDATE trigger that raises for actor_id LIKE 'poison-pill-%'.
   await admin.query(`
     CREATE OR REPLACE FUNCTION raise_for_poison_pill()
@@ -207,9 +205,6 @@ test('poison pill trigger: two good runs expire despite one throwing run', async
   `);
 
   try {
-    const good1 = await insertExpiredPending('good-actor-1');
-    const good2 = await insertExpiredPending('good-actor-2');
-    const poison = await insertExpiredPending('poison-pill-actor');
 
     const count = await sweepExpiredApprovals(gw, SWEEP_CFG);
     // Good runs expired; poison pill threw (SAVEPOINT rollback) and was skipped.
@@ -241,18 +236,11 @@ test('stale executing run transitions to outcome_unknown', async () => {
 });
 
 test('non-expired pending run is NOT swept by sweepExpiredApprovals', async () => {
-  // Insert a run with TTL 10 minutes in the future.
-  const { rows } = await admin.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, ttl_expires_at)
-     VALUES (gen_random_uuid()::text, $1, 'github.create_pull_request', 'write', 'swp-nonexp',
-             repeat('a',64), 'pending_approval', 2,
-             clock_timestamp() + interval '10 minutes')
-     RETURNING id, correlation_id`,
-    [randomUUID()],
-  );
-  const { id } = rows[0]!;
+  // A run with TTL 10 minutes in the future.
+  const { id } = await seedRun(admin, config, {
+    state: 'pending_approval', toolName: 'github.create_pull_request', actionClass: 'write', riskTier: 2,
+    actorId: 'swp-nonexp', ttlSeconds: 600,
+  });
 
   await sweepExpiredApprovals(gw, SWEEP_CFG);
   // Run must still be pending_approval — TTL has not expired.
@@ -384,27 +372,23 @@ test('purgeRateCap deletes rows older than 1 hour', async () => {
 // ---------------------------------------------------------------------------
 
 test('purgeTerminalRuns purges past-retention terminal runs but never outcome_unknown', async () => {
-  // Insert a past-retention expired run.
-  const { rows: expiredRows } = await admin.query<{ id: string }>(
+  // A past-retention expired run that became terminal before the minimum retention (migration 026).
+  const { id: expiredId } = await insertRawRun(admin,
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, retention_delete_at)
+        payload_hash, current_state, risk_tier, retention_delete_at, terminal_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'test', 'read', 'purge-actor',
-             repeat('a',64), 'expired', 1, clock_timestamp() - interval '1 day')
-     RETURNING id`,
-  );
-  const expiredId = expiredRows[0]!.id;
+             repeat('a',64), 'expired', 1, clock_timestamp() - interval '1 day', clock_timestamp() - interval '31 days')
+     RETURNING id, correlation_id`, []);
 
-  // Insert an outcome_unknown run with old retention_delete_at.
-  const { rows: unknownRows } = await admin.query<{ id: string }>(
+  // An outcome_unknown run with old retention_delete_at.
+  const { id: unknownId } = await insertRawRun(admin,
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
         payload_hash, current_state, risk_tier, retention_delete_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'test', 'read', 'purge-actor',
              repeat('a',64), 'outcome_unknown', 1, clock_timestamp() - interval '1 day')
-     RETURNING id`,
-  );
-  const unknownId = unknownRows[0]!.id;
+     RETURNING id, correlation_id`, []);
 
   const deleted = await purgeTerminalRuns(gw, 30, 100);
   expect(deleted).toBeGreaterThanOrEqual(1);
@@ -427,21 +411,23 @@ test('purgeTerminalRuns purges past-retention terminal runs but never outcome_un
 // ---------------------------------------------------------------------------
 
 async function insertPastRetention(state: string): Promise<{ id: string; correlationId: string }> {
-  const { rows } = await admin.query<{ id: string; correlation_id: string }>(
+  // Raw row (trigger bypass): past retention, terminal for longer than the minimum retention.
+  const r = await insertRawRun(admin,
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, retention_delete_at)
+        payload_hash, current_state, risk_tier, retention_delete_at, terminal_at)
      VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'test', 'write', 'purge-actor',
-             repeat('a',64), $1, 3, clock_timestamp() - interval '1 day')
+             repeat('a',64), $1, 3, clock_timestamp() - interval '1 day', clock_timestamp() - interval '31 days')
      RETURNING id, correlation_id`,
     [state],
   );
-  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id };
+  return { id: r.id, correlationId: r.correlation_id };
 }
 
 test('purgeTerminalRuns purges runs that have a receipt or quorum votes; the receipt outlives the run', async () => {
   const withReceipt = await insertPastRetention('rejected');
-  await admin.query(
+  // A placeholder receipt row (trigger bypass: it names no decision event).
+  await adminSeed(admin,
     `INSERT INTO approval_receipts (correlation_id, decision, receipt_json, signature, key_id)
      VALUES ($1, 'rejected', '{"v":1}'::jsonb, 'sig', 'k1')`,
     [withReceipt.correlationId],
@@ -496,16 +482,11 @@ describe('API surface for outcome_unknown', () => {
   });
 
   async function insertOutcomeUnknown(): Promise<{ id: string; correlationId: string }> {
-    const { rows } = await admin.query<{ id: string; correlation_id: string }>(
-      `INSERT INTO action_runs
-         (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, current_state, risk_tier)
-       VALUES (gen_random_uuid()::text, $1, 'github.create_pull_request', 'write', $2,
-               repeat('a',64), 'outcome_unknown', 2)
-       RETURNING id, correlation_id`,
-      [randomUUID(), AGENT_ID],
-    );
-    return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id };
+    const r = await seedRun(admin, config, {
+      state: 'outcome_unknown', toolName: 'github.create_pull_request', actionClass: 'write', riskTier: 2,
+      actorId: AGENT_ID, payloadHash: 'a'.repeat(64),
+    });
+    return { id: r.id, correlationId: r.correlationId };
   }
 
   test('GET /approval/:id returns 200 with status outcome_unknown', async () => {
@@ -530,14 +511,10 @@ describe('API surface for outcome_unknown', () => {
   test('idempotent replay of outcome_unknown returns outcome_unknown status', async () => {
     // Insert an outcome_unknown run with a known idempotency key.
     const idemKey = `swp-idem-${randomUUID()}`;
-    await admin.query(
-      `INSERT INTO action_runs
-         (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, current_state, risk_tier)
-       VALUES ($1, gen_random_uuid()::text, 'github.create_pull_request', 'write', $2,
-               repeat('a',64), 'outcome_unknown', 2)`,
-      [idemKey, AGENT_ID],
-    );
+    await seedRun(admin, config, {
+      state: 'outcome_unknown', toolName: 'github.create_pull_request', actionClass: 'write', riskTier: 2,
+      actorId: AGENT_ID, idempotencyKey: idemKey, payloadHash: 'a'.repeat(64),
+    });
 
     // The GET status should reflect outcome_unknown.
     const { rows: found } = await admin.query<{ correlation_id: string }>(
@@ -581,20 +558,18 @@ describe('API surface for outcome_unknown', () => {
 // ---------------------------------------------------------------------------
 
 async function insertExecutingWithPayload(): Promise<string> {
-  const { rows } = await admin.query<{ id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, current_state, risk_tier, updated_at, execution_claimed_at, payload_encrypted)
-     VALUES (gen_random_uuid()::text, gen_random_uuid()::text,
-             'github.create_pull_request', 'write', 'swp-pay-actor',
-             repeat('a',64), 'executing', 2,
-             clock_timestamp() - make_interval(secs => $1),
-             clock_timestamp() - make_interval(secs => $1),
-             decode('deadbeef', 'hex'))
-     RETURNING id`,
-    [SWEEP_CFG.executingStaleSeconds + 10],
+  // A genuine auto-allowed run with its ciphertext, claimed and stale.
+  const r = await seedRun(admin, config, {
+    state: 'executing', toolName: 'github.create_pull_request', actionClass: 'write', riskTier: 2,
+    actorId: 'swp-pay-actor',
+  });
+  await admin.query(
+    `UPDATE action_runs SET updated_at = clock_timestamp() - make_interval(secs => $2),
+                            execution_claimed_at = clock_timestamp() - make_interval(secs => $2)
+      WHERE id = $1`,
+    [r.id, SWEEP_CFG.executingStaleSeconds + 10],
   );
-  return rows[0]!.id;
+  return r.id;
 }
 
 test('late execution_succeeded on outcome_unknown writes audit event with late:true', async () => {

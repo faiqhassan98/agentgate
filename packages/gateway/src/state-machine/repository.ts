@@ -17,7 +17,7 @@ export interface RepoConfig {
 interface Row {
   id: string; tool_name: string; actor_id: string; payload_hash: string;
   current_state: State; ttl_expires_at: Date | null; approved_by: string | null;
-  db_now: Date;
+  correlation_id: string; db_now: Date;
 }
 
 /**
@@ -64,7 +64,7 @@ export async function applyEventTx(
 ): Promise<ApplyResult> {
   const { rows } = await client.query<Row>(
     `SELECT id, tool_name, actor_id, payload_hash, current_state, ttl_expires_at, approved_by,
-            clock_timestamp() AS db_now
+            correlation_id, clock_timestamp() AS db_now
      FROM action_runs WHERE id = $1`,
     [runId],
   );
@@ -101,7 +101,7 @@ export async function applyEventTx(
   // Inject {late: true} when the run was in outcome_unknown before this event.
   const isLate = run.current_state === 'outcome_unknown';
   const auditInput = {
-    actionRunId: runId, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
+    actionRunId: runId, correlationId: run.correlation_id, eventType: res.auditEvent, actorId: actorFor(ev, run.actor_id),
     toolName: run.tool_name, payloadHash: run.payload_hash,
     // Built-in fields (from/to/reason) are placed LAST so extraMetadata cannot overwrite them.
     metadata: {

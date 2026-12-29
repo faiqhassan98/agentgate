@@ -16,6 +16,8 @@ import { applyEventTx } from '@gateway/state-machine/repository';
 import { redactPayload } from '@gateway/audit/redact';
 import { recordConnectorFailure } from '@gateway/connectors/circuitBreakerWriter';
 import { ReasonCode } from '@gateway/errors/codes';
+import { appendAuditEvent } from '@gateway/audit/writer';
+import { attempt, proveExecution, RUN_ROW_COLUMNS, type ProofCheck, type RunRow } from '@gateway/audit/proof';
 
 export interface ExecutorConfig {
   payloadKeys: GatewayConfig['payloadKeys'];
@@ -24,21 +26,37 @@ export interface ExecutorConfig {
   retentionDays: number;
   circuitBreakerResetSecs: number;
   resultRetentionHours: number;
+  /** Who may approve (the proof checks every approver). */
+  identityMode: GatewayConfig['identityMode'];
+  approverId: string;
+  /** An approval older than this (DB time from its audit event) is not executed. */
+  approvalExecutionWindowSecs: number;
 }
 
+/**
+ * A run the executor claimed. Every field was proven from the HMAC-verified
+ * audit chain (src/audit/proof.ts) before the claim committed: the connector is
+ * only ever called with these values.
+ */
 interface ClaimedRun {
   id: string;
+  correlationId: string;
   toolName: string;
   actionClass: ActionClass;
   currentState: 'approved' | 'executing';
-  payloadEncrypted: Buffer;
-  payloadKeyId: string;
   payloadHash: string;
   actorId: string;
   idempotencyKey: string;
   catalogVersion: string | null;
-  quorumThreshold: number;
 }
+
+/** The locked run row, as stored. Nothing here is trusted until proveExecution passes. */
+type LockedRow = RunRow & {
+  current_state: 'approved' | 'executing';
+  approved_by: string | null;
+  payload_encrypted: Buffer | null;
+  payload_key_id: string | null;
+};
 
 const BREAKER_ALLOW = `
   (cb.tool_name IS NULL OR cb.tripped = false
@@ -51,19 +69,10 @@ async function findOne(
   state: 'approved' | 'executing',
   extraWhere: string,
   failedIds: string[],
-): Promise<ClaimedRun | null> {
-  const { rows } = await client.query<{
-    id: string; tool_name: string; action_class: ActionClass; current_state: string;
-    payload_encrypted: Buffer; payload_key_id: string;
-    payload_hash: string; actor_id: string;
-    idempotency_key: string; catalog_version: string | null;
-    quorum_threshold: number;
-  }>(
-    `SELECT ar.id, ar.tool_name, ar.action_class, ar.current_state,
-            ar.payload_encrypted, ar.payload_key_id,
-            ar.payload_hash, ar.actor_id,
-            ar.idempotency_key, ar.catalog_version,
-            ar.quorum_threshold
+): Promise<LockedRow | null> {
+  const cols = RUN_ROW_COLUMNS.split(', ').map(c => `ar.${c}`).join(', ');
+  const { rows } = await client.query<LockedRow>(
+    `SELECT ${cols}, ar.current_state, ar.approved_by, ar.payload_encrypted, ar.payload_key_id
      FROM action_runs ar
      LEFT JOIN circuit_breaker cb ON cb.tool_name = ar.tool_name
      WHERE ar.current_state = $1
@@ -76,19 +85,7 @@ async function findOne(
   );
   const row = rows[0];
   if (!row) return null;
-  return {
-    id: row.id,
-    toolName: row.tool_name,
-    actionClass: row.action_class,
-    currentState: state,
-    payloadEncrypted: row.payload_encrypted,
-    payloadKeyId: row.payload_key_id,
-    payloadHash: row.payload_hash,
-    actorId: row.actor_id,
-    idempotencyKey: row.idempotency_key,
-    catalogVersion: row.catalog_version,
-    quorumThreshold: Number(row.quorum_threshold),
-  };
+  return { ...row, risk_tier: Number(row.risk_tier), quorum_threshold: Number(row.quorum_threshold) };
 }
 
 async function isBreakerTripped(pool: Pool, toolName: string): Promise<boolean> {
@@ -318,6 +315,32 @@ async function recordOrQueue(
 }
 
 /**
+ * The run could not be proven: record it as failed (audited, in the claim
+ * transaction) and log it. The connector is not called.
+ */
+async function refuseUnproven(
+  client: PoolClient, config: ExecutorConfig, row: LockedRow, check: ProofCheck, detail: string,
+): Promise<void> {
+  const expired = check === 'approval_window';
+  const reason = expired ? ReasonCode.EXECUTION_WINDOW_EXPIRED : ReasonCode.AUDIT_PROOF_FAILED;
+  if (expired) {
+    logger.warn({ step: 'executor_approval_expired', runId: row.id, correlationId: row.correlation_id, detail },
+      'executor: the approval is older than the execution window; connector not called');
+  } else {
+    logger.error({ step: 'executor_proof_refused', security: true, runId: row.id, correlationId: row.correlation_id, check, detail },
+      'executor: the run could not be proven from the audit log; connector not called');
+  }
+  await applyEventTx(
+    client, row.id,
+    { type: 'execution_failed', error: expired ? 'approval older than the execution window' : 'not proven from the audit log' },
+    config,
+    { source: 'executor', reason, check },
+    undefined, undefined,
+    reason,
+  );
+}
+
+/**
  * Claims and runs one action run.
  * Returns true if a run was found and processed, false if the queue was empty.
  * Outcomes that could not be recorded because the database went away are put
@@ -338,21 +361,54 @@ export async function claimAndRun(
       await client.query('BEGIN');
 
       // Try approved first, then unclaimed executing.
-      const run = await findOne(client, 'approved', '', failedIds)
+      const row = await findOne(client, 'approved', '', failedIds)
          ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds);
 
-      if (!run) {
+      if (!row) {
         await client.query('ROLLBACK');
         return 'empty';
       }
 
-      const aad = makeAad(run.actorId, run.idempotencyKey, run.toolName, run.catalogVersion);
+      // The gate. On this transaction's client, with the row locked: prove from the
+      // HMAC-verified audit chain that this exact run is authorised now. Nothing the
+      // row says is used unless the chain proves it.
+      const { rows: nowRows } = await client.query<{ now: Date }>('SELECT clock_timestamp() AS now');
+      const proof = await attempt(() => proveExecution(
+        client, config.auditHmacKeys,
+        { identityMode: config.identityMode, approverId: config.approverId, approvalWindowSecs: config.approvalExecutionWindowSecs },
+        row, row.current_state, nowRows[0]!.now,
+      ));
+      if (!proof.ok) {
+        await refuseUnproven(client, config, row, proof.check, proof.detail);
+        await client.query('COMMIT');
+        return 'done';
+      }
+      const p = proof.value.proposal;
+      const run: ClaimedRun = {
+        id: p.runId,
+        correlationId: p.correlationId,
+        toolName: p.toolName,
+        actionClass: p.actionClass as ActionClass,
+        currentState: row.current_state,
+        payloadHash: p.payloadHash,
+        actorId: p.actorId,
+        idempotencyKey: p.idempotencyKey,
+        catalogVersion: p.catalogVersion,
+      };
 
-      // Decrypt payload (throws if GCM auth tag fails — ciphertext tampered).
+      // The payload: decrypted with associated data built from the proven values, so a
+      // ciphertext from any other run (or with any other binding) fails here.
+      const aad = makeAad(run.actorId, run.idempotencyKey, run.toolName, run.catalogVersion);
+      const keyId = row.payload_key_id ?? config.payloadKeys.activeKeyId;
       let plaintext: string;
+      let rehashed: string;
       try {
-        plaintext = decryptPayload(config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad);
+        if (!row.payload_encrypted) throw new SafeMessageError('no stored payload');
+        plaintext = decryptPayload(config.payloadKeys, keyId, row.payload_encrypted, aad);
+        rehashed = rehashStoredPayload(config.payloadKeys, keyId, row.payload_encrypted, aad, run.toolName, run.catalogVersion);
       } catch {
+        logger.error({ step: 'executor_payload_refused', security: true, runId: run.id, correlationId: run.correlationId },
+          'executor: the stored payload does not decrypt for this run; connector not called');
         await applyEventTx(
           client, run.id,
           { type: 'execution_failed', error: 'ciphertext integrity check failed' },
@@ -366,35 +422,8 @@ export async function claimAndRun(
       }
       const payload: unknown = JSON.parse(plaintext);
 
-      // Recompute binding hash to verify payload was not tampered after encryption.
-      const rehashed = rehashStoredPayload(
-        config.payloadKeys, run.payloadKeyId, run.payloadEncrypted, aad,
-        run.toolName, run.catalogVersion,
-      );
-
       // For approved runs: start_execution event (state machine verifies payloadHash).
       if (run.currentState === 'approved') {
-        // Defense in depth: re-validate quorum is still met before execution begins.
-        if (run.quorumThreshold > 1) {
-          const { rows: voteRows } = await client.query<{ cnt: string }>(
-            `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
-            [run.id],
-          );
-          const voteCount = Number(voteRows[0]!.cnt);
-          if (voteCount < run.quorumThreshold) {
-            await applyEventTx(
-              client, run.id,
-              { type: 'execution_failed', error: 'quorum not met at execution time' },
-              config,
-              { source: 'executor', reason: ReasonCode.QUORUM_NOT_MET },
-              undefined, undefined,
-              ReasonCode.QUORUM_NOT_MET,
-            );
-            await client.query('COMMIT');
-            return 'done';
-          }
-        }
-
         const startRes = await applyEventTx(
           client, run.id,
           { type: 'start_execution', payloadHash: rehashed },
@@ -406,8 +435,13 @@ export async function claimAndRun(
           await client.query('COMMIT');
           return 'done';
         }
+        if (startRes.state !== 'executing') {
+          // The state machine failed the run (the payload hash differs): no claim, no call.
+          await client.query('COMMIT');
+          return 'done';
+        }
       } else {
-        // executing (auto-allow path): verify rehash matches stored payloadHash.
+        // executing (auto-allow path): verify rehash matches the proven payloadHash.
         if (rehashed !== run.payloadHash) {
           await applyEventTx(
             client, run.id,
@@ -450,6 +484,13 @@ export async function claimAndRun(
       );
       const claimedAt = claimRows[0]?.claimed_at;
       if (!claimedAt) throw new SafeMessageError('executor: claim update matched no row');
+      // The claim is in the audit chain too, at most once per run (unique index): a later
+      // claim of the same run, whatever the row says, is refused as a replay.
+      await appendAuditEvent(client, {
+        actionRunId: run.id, correlationId: run.correlationId, eventType: 'execution_claimed',
+        actorId: run.actorId, toolName: run.toolName, payloadHash: run.payloadHash,
+        metadata: { claimed_at: claimedAt, authorised_by_seq: proof.value.authorisedBySeq, authorisation: proof.value.authorisation.kind },
+      }, config.auditHmacKeys);
 
       try {
         await client.query('COMMIT');

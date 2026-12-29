@@ -18,12 +18,11 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 import { loadConfig, type GatewayConfig } from '../src/config';
 import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { claimAndRun, OutcomeQueue } from '../src/executor/worker';
 import { createExecutor } from '../src/executor';
 import type { GitHubConnector, ConnectorResult } from '../src/connectors/types';
@@ -41,24 +40,18 @@ function execConfig() {
     payloadKeys: config.payloadKeys, auditHmacKeys: config.auditHmacKeys, redactionHmacKey: config.redactionHmacKey,
     retentionDays: config.retentionDays, circuitBreakerResetSecs: config.circuitBreakerResetSecs,
     resultRetentionHours: config.resultRetentionHours,
+    identityMode: config.identityMode, approverId: config.approverId,
+    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
   };
 }
 
 async function seedApprovedRun(): Promise<{ id: string }> {
-  const tool = 'test_read';
-  const payload = { q: randomUUID().slice(0, 8) };
-  const idem = `retry-${randomUUID()}`;
-  const { ciphertext, keyId } = encryptPayload(config.payloadKeys, JSON.stringify(payload), makeAad('retry-agent', idem, tool, null));
-  const { rows } = await pool.query<{ id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, payload_encrypted,
-        payload_key_id, current_state, risk_tier, catalog_version, approved_by, ttl_expires_at)
-     VALUES ($1, $2, $3, 'read', 'retry-agent', $4, $5, $6, 'approved', 1, NULL, 'retry-approver',
-             clock_timestamp() + interval '5 minutes')
-     RETURNING id`,
-    [idem, randomUUID(), tool, bindingHash(tool, null, payload), ciphertext, keyId],
-  );
-  return rows[0]!;
+  // A genuine proposal, escalation and approval (the executor proves the run from them).
+  const r = await seedRun(pool, config, {
+    state: 'approved', toolName: 'test_read', actionClass: 'read', riskTier: 1,
+    actorId: 'retry-agent', approvedBy: config.approverId, payload: { q: randomUUID().slice(0, 8) },
+  });
+  return { id: r.id };
 }
 
 async function stateOf(id: string): Promise<string> {

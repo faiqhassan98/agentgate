@@ -27,9 +27,11 @@
  */
 import type { Pool } from 'pg';
 import type { GatewayConfig, KeyRing } from '../config';
+import { CURRENT_HASH_VERSION, type ChainedEvent } from '../audit/chain';
 import {
-  CURRENT_HASH_VERSION, chainedEventFromRow, eventHashProblem, linkProblem, type ChainedEvent,
-} from '../audit/chain';
+  attempt, ChainProof, loadBindingCutoff, loadRunEvents, metaOf, proveDecisionEvent, proveProposal, refuse,
+  requireCorrelation, type ProofCheck, type RunRow,
+} from '../audit/proof';
 import { ReasonCode } from '../errors/codes';
 import { makeAad, rehashStoredPayload } from '../crypto/payload';
 import { isUnavailableError } from '../db/pool';
@@ -43,8 +45,6 @@ export const RECEIPT_REPAIR_LOOKBACK_DAYS = 7;
 export const RECEIPT_REPAIR_MIN_AGE_SECONDS = 120;
 /** A decision that could not be processed (not a refusal) is tried again after this long. */
 const RETRY_AFTER_ERROR_MS = 10 * 60_000;
-/** A genuine decision can be stamped a moment after the TTL check that allowed it. */
-const TTL_SLACK_MS = 60_000;
 
 export interface ReceiptSource {
   correlationId: string;
@@ -127,111 +127,19 @@ export function repairContext(
 }
 
 /** The check a decision failed. Each one is a reason not to sign. */
-export type RefusalCheck =
-  | 'event_hmac'           // an event's own HMAC (or key ID / hash version) is wrong
-  | 'chain_link'           // an event doesn't link to its neighbours / the chain head
-  | 'decision'             // the decision event isn't an approval or an approver rejection
-  | 'proposed_event'       // no single verified 'proposed' event, or the run row doesn't match it
-  | 'tool_name'
-  | 'payload_hash'
-  | 'catalog_version'
-  | 'payload_ciphertext'   // the stored ciphertext doesn't decrypt to the proposed payload
-  | 'marker'               // no receipt marker (signing was off), and no operator backfill
-  | 'ttl'
-  | 'quorum_threshold'
-  | 'quorum_votes'
-  | 'self_approval'
-  | 'approver_not_allowed';
+export type RefusalCheck = ProofCheck;
 
 export type ProofResult =
   | { ok: true; receipt: ApprovalReceipt }
   | { ok: false; check: RefusalCheck; detail: string };
 
-class Refusal {
-  constructor(readonly check: RefusalCheck, readonly detail: string) {}
-}
-function refuse(check: RefusalCheck, detail: string): never {
-  throw new Refusal(check, detail);
-}
-
 /** A decision with no receipt, as the tables describe it. Only a starting point: nothing here is trusted. */
-export interface Candidate {
-  id: string;
-  correlation_id: string;
-  actor_id: string;
-  idempotency_key: string;
-  tool_name: string;
-  catalog_version: string | null;
-  payload_hash: string;
+export interface Candidate extends RunRow {
   payload_encrypted: Buffer | null;
   payload_key_id: string | null;
-  ttl_expires_at: Date | null;
-  quorum_threshold: number;
   decision_seq: string;
   decision_at: Date;
   db_now: Date;
-}
-
-// SELECT * from audit_events; chainedEventFromRow reads it.
-type EventRow = Parameters<typeof chainedEventFromRow>[0];
-
-/** Verifies events against the chain with the chain's own code; caches what passed. */
-class ChainProof {
-  private readonly ok = new Set<number>();
-  constructor(private readonly pool: Pool, private readonly keys: KeyRing<string>) {}
-
-  /** Each event's HMAC, and its links to the events before and after it (or to the chain head). */
-  async verify(events: ChainedEvent[]): Promise<void> {
-    const todo = events.filter(e => !this.ok.has(e.seqNo));
-    if (todo.length === 0) return;
-    for (const e of todo) {
-      const why = eventHashProblem(e, this.keys);
-      if (why) refuse('event_hmac', `audit event #${e.seqNo}: ${why}`);
-    }
-    const seqs = [...new Set(todo.flatMap(e => [e.seqNo - 1, e.seqNo + 1]).filter(n => n > 0))];
-    // One statement, one snapshot: an append commits its event and the head together.
-    const { rows } = await this.pool.query<Record<string, unknown> & { head_seq: string; head_hash: string }>(
-      `SELECT e.*, h.seq_no AS head_seq, h.event_hash AS head_hash
-         FROM audit_chain_head h
-         LEFT JOIN audit_events e ON e.seq_no = ANY($1::bigint[])
-        WHERE h.id = 1`,
-      [seqs],
-    );
-    const first = rows[0];
-    if (!first) refuse('chain_link', 'audit_chain_head missing');
-    const head = { seqNo: Number(first.head_seq), eventHash: first.head_hash };
-    const near = new Map<number, ChainedEvent>();
-    for (const r of rows) {
-      if (r['seq_no'] === null) continue;
-      const ev = chainedEventFromRow(r as unknown as EventRow);
-      near.set(ev.seqNo, ev);
-    }
-
-    for (const e of todo) {
-      const before = e.seqNo === 1 ? null : near.get(e.seqNo - 1);
-      if (before === undefined) refuse('chain_link', `audit event #${e.seqNo}: the event before it is missing`);
-      if (before) {
-        const why = eventHashProblem(before, this.keys);
-        if (why) refuse('chain_link', `audit event #${before.seqNo} (before #${e.seqNo}): ${why}`);
-      }
-      const link = linkProblem(before, e);
-      if (link) refuse('chain_link', `audit event #${e.seqNo}: ${link}`);
-
-      const after = near.get(e.seqNo + 1);
-      if (after) {
-        const why = eventHashProblem(after, this.keys) ?? linkProblem(e, after);
-        if (why) refuse('chain_link', `audit event #${after.seqNo} (after #${e.seqNo}): ${why}`);
-      } else if (head.seqNo !== e.seqNo || head.eventHash !== e.eventHash) {
-        refuse('chain_link', `audit event #${e.seqNo}: no event follows it and it is not the chain head`);
-      }
-    }
-    for (const e of todo) this.ok.add(e.seqNo);
-  }
-}
-
-function metaOf(e: ChainedEvent): Record<string, unknown> {
-  return typeof e.metadata === 'object' && e.metadata !== null && !Array.isArray(e.metadata)
-    ? e.metadata as Record<string, unknown> : {};
 }
 
 function markerOf(e: ChainedEvent): DecisionReceiptMarker | null {
@@ -247,180 +155,94 @@ function markerOf(e: ChainedEvent): DecisionReceiptMarker | null {
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
 /**
- * Proves one decision from the audit chain and returns the receipt to sign, or
- * the first check it failed. Nothing taken from action_runs or quorum_votes is
- * used unless a verified event says the same.
+ * Proves one decision from the audit chain (src/audit/proof.ts, the same code
+ * the executor uses) and returns the receipt to sign, or the first check it
+ * failed. Nothing taken from action_runs is used unless a verified event says
+ * the same; quorum_votes rows are not used at all.
  *
- *  1. The decision event: own HMAC, linked to its neighbours (event_hmac, chain_link).
- *  2. It is an approval from pending_approval, or a rejection for REJECTED_BY_APPROVER (decision).
- *  3. The run's one 'proposed' event, verified the same way; the run row's
- *     proposer and idempotency key match it (proposed_event).
- *  4. Tool name, payload hash and catalog version: the decision event, the
- *     proposed event and the run row agree (tool_name, payload_hash, catalog_version).
- *  5. Where the ciphertext is still stored, it decrypts (bound to the proposed
- *     event's proposer, idempotency key, tool and catalog) to that payload hash (payload_ciphertext).
- *  6. The receipt marker in the decision event (marker); with it, TTL and quorum
- *     threshold are proven (ttl, quorum_threshold). Without it (operator
- *     backfill only) they come from the run row and are listed as unverified.
- *  7. Quorum: the verified quorum_vote events, distinct, for this payload,
- *     agree with quorum_votes, reach the threshold, end with the completing
- *     approver; no votes on a single-approver run (quorum_votes).
- *  8. Every approver is not the proposer (self_approval) and was allowed to
- *     approve when they acted (approver_not_allowed): env mode, the configured
- *     approver; db mode, a verified identity_created event with role approver
- *     before the vote/decision, no verified identity_disabled before it, and
- *     the identities row with role approver.
+ *  1. The decision event: its own HMAC (event_hmac); made after correlation
+ *     binding (legacy). Its neighbours in the chain only raise alerts.
+ *  2. The run's one verified 'proposed' event; the row's proposer, idempotency
+ *     key, tool, payload hash, catalog version, correlation_id, TTL and quorum
+ *     threshold match it (proposed_event, tool_name, ..., correlation_id, ttl,
+ *     quorum_threshold). Every bound event of the run names the row's correlation_id.
+ *  3. The decision itself, its votes and its approvers (proveDecisionEvent:
+ *     decision, quorum_votes, self_approval, approver_not_allowed, ttl).
+ *  4. Where the ciphertext is still stored, it decrypts (bound to the proven
+ *     proposer, idempotency key, tool and catalog) to that payload hash (payload_ciphertext).
+ *  5. The receipt marker in the decision event (marker): proves signing was on.
+ *     Without it (operator backfill only) the receipt is still fully proven
+ *     when the proposal is bound; a legacy proposal's TTL and quorum threshold
+ *     are then listed as unverified.
  */
 export async function proveDecision(
   pool: Pool, ctx: RepairContext, cand: Candidate, opts: { allowUnmarked: boolean },
 ): Promise<ProofResult> {
-  try {
-    return { ok: true, receipt: await prove(pool, ctx, cand, opts) };
-  } catch (err) {
-    if (err instanceof Refusal) return { ok: false, check: err.check, detail: err.detail };
-    throw err;
-  }
+  const r = await attempt(() => prove(pool, ctx, cand, opts));
+  return r.ok ? { ok: true, receipt: r.value } : r;
 }
 
 async function prove(pool: Pool, ctx: RepairContext, cand: Candidate, opts: { allowUnmarked: boolean }): Promise<ApprovalReceipt> {
-  const chain = new ChainProof(pool, ctx.auditKeys);
-  const { rows } = await pool.query<EventRow>(
-    'SELECT * FROM audit_events WHERE action_run_id = $1 ORDER BY seq_no', [cand.id]);
-  const events = rows.map(chainedEventFromRow);
+  const chain = new ChainProof(pool, ctx.auditKeys, { step: 'receipt_repair', runId: cand.id });
+  const cutoff = await loadBindingCutoff(pool);
+  const all = await loadRunEvents(pool, cand.id);
 
-  // 1–2. The decision.
+  // 1. The decision event.
   const decisionSeq = Number(cand.decision_seq);
-  const d = events.find(e => e.seqNo === decisionSeq);
+  const d = all.find(e => e.seqNo === decisionSeq);
   if (!d || d.actionRunId !== cand.id) refuse('decision', `no decision event #${decisionSeq} for this run`);
-  await chain.verify([d]);
-  const dm = metaOf(d);
-  if (d.eventType === 'approved') {
-    if (dm['from'] !== 'pending_approval' || dm['to'] !== 'approved') refuse('decision', `audit event #${d.seqNo} is not an approval of a pending run`);
-  } else if (d.eventType === 'rejected') {
-    if (dm['to'] !== 'rejected' || dm['reason'] !== ReasonCode.REJECTED_BY_APPROVER) refuse('decision', `audit event #${d.seqNo} is not a rejection by an approver`);
-  } else {
-    refuse('decision', `audit event #${d.seqNo} is a '${d.eventType}' event`);
-  }
-  const decision = d.eventType as 'approved' | 'rejected';
+  chain.require([d]);
+  if (d.seqNo <= cutoff) refuse('legacy', `the decision (audit event #${d.seqNo}) predates correlation binding (migration 026)`);
 
-  // 3. The proposal.
-  const proposals = events.filter(e => e.eventType === 'proposed');
-  if (proposals.length !== 1) refuse('proposed_event', `the run has ${proposals.length} proposed events`);
-  const p = proposals[0]!;
-  if (p.seqNo >= d.seqNo) refuse('proposed_event', 'the proposed event comes after the decision');
-  await chain.verify([p]);
-  const pm = metaOf(p);
-  if (cand.actor_id !== p.actorId || cand.idempotency_key !== pm['idempotency_key']) {
-    refuse('proposed_event', 'the run row does not match its proposed event (proposer or idempotency key)');
-  }
+  // 2. The proposal, and the correlation_id of every bound event.
+  const verified = chain.keepValid(all);
+  const proposal = proveProposal(cand, verified, cutoff);
+  requireCorrelation(verified, cand.correlation_id, cutoff);
 
-  // 4. What was decided.
-  if (d.toolName !== p.toolName || cand.tool_name !== p.toolName) refuse('tool_name', 'tool name differs between the proposed event, the decision event and the run row');
-  if (d.payloadHash !== p.payloadHash || cand.payload_hash !== p.payloadHash) refuse('payload_hash', 'payload hash differs between the proposed event, the decision event and the run row');
-  const pcv = pm['catalog_version'];
-  if (pcv !== undefined && typeof pcv !== 'string') refuse('catalog_version', 'the proposed event has an invalid catalog_version');
-  const catalogVersion = pcv ?? null;
-  if (cand.catalog_version !== catalogVersion) refuse('catalog_version', 'catalog version differs between the proposed event and the run row');
+  // 3. The decision, votes and approvers.
+  const decided = await proveDecisionEvent(pool, chain, ctx, proposal, verified, d, cutoff);
 
-  // 5. The stored payload, while it still exists.
+  // 4. The stored payload, while it still exists.
   if (cand.payload_encrypted) {
     let rehashed: string | null = null;
     try {
       rehashed = rehashStoredPayload(
         ctx.payloadKeys, cand.payload_key_id ?? ctx.payloadKeys.activeKeyId, cand.payload_encrypted,
-        makeAad(p.actorId, String(pm['idempotency_key']), p.toolName, catalogVersion),
-        p.toolName, catalogVersion,
+        makeAad(proposal.actorId, proposal.idempotencyKey, proposal.toolName, proposal.catalogVersion),
+        proposal.toolName, proposal.catalogVersion,
       );
     } catch { /* refused below */ }
-    if (rehashed !== p.payloadHash) refuse('payload_ciphertext', 'the stored ciphertext does not decrypt to the proposed payload');
+    if (rehashed !== proposal.payloadHash) refuse('payload_ciphertext', 'the stored ciphertext does not decrypt to the proposed payload');
   }
 
-  // 6. Marker: TTL and quorum threshold.
+  // 5. Marker: TTL and quorum threshold.
   const marker = markerOf(d);
   let unverified: UnverifiedReceiptField[] | undefined;
   if (marker) {
-    if (marker.ttl_expires_at !== iso(cand.ttl_expires_at)) refuse('ttl', 'the run row TTL differs from the one recorded in the decision event');
-    if (marker.quorum_threshold !== cand.quorum_threshold) refuse('quorum_threshold', 'the run row quorum threshold differs from the one recorded in the decision event');
+    if (marker.ttl_expires_at !== iso(proposal.ttlExpiresAt)) refuse('ttl', 'the run TTL differs from the one recorded in the decision event');
+    if (marker.quorum_threshold !== proposal.quorumThreshold) refuse('quorum_threshold', 'the run quorum threshold differs from the one recorded in the decision event');
   } else {
     if (!opts.allowUnmarked) refuse('marker', 'the decision event has no receipt marker (receipt signing was off, or the decision predates markers)');
-    unverified = ['quorum_threshold', 'ttl_expires_at'];
-    // What can still be checked without a marker.
-    if (pm['risk_tier'] !== 3 && cand.quorum_threshold !== 1) refuse('quorum_threshold', 'only tier-3 runs can have a quorum');
+    if (proposal.legacy) {
+      unverified = ['quorum_threshold', 'ttl_expires_at'];
+      if (proposal.riskTier !== 3 && proposal.quorumThreshold !== 1) refuse('quorum_threshold', 'only tier-3 runs can have a quorum');
+    }
   }
-  if (cand.ttl_expires_at && new Date(d.createdAt).getTime() > cand.ttl_expires_at.getTime() + TTL_SLACK_MS) {
-    refuse('ttl', 'the decision was recorded after the run expired');
-  }
-
-  // 7. Votes.
-  const threshold = cand.quorum_threshold;
-  const votes = events.filter(e => e.eventType === 'quorum_vote');
-  if (votes.some(v => v.seqNo > d.seqNo)) refuse('quorum_votes', 'a vote is recorded after the decision');
-  await chain.verify(votes);
-  const voters = votes.map(v => v.actorId);
-  if (votes.some(v => metaOf(v)['approver_id'] !== v.actorId || v.payloadHash !== p.payloadHash)) {
-    refuse('quorum_votes', 'a vote event names another approver or another payload');
-  }
-  if (new Set(voters).size !== voters.length) refuse('quorum_votes', 'an approver voted twice');
-  const tableVoters = await fetchApproverIds(pool, cand.id);
-  if (tableVoters.length !== voters.length || [...tableVoters].sort().join('\n') !== [...voters].sort().join('\n')) {
-    refuse('quorum_votes', 'quorum_votes does not match the vote events in the audit log');
-  }
-  if (threshold <= 1 && voters.length > 0) refuse('quorum_votes', 'votes on a single-approver run');
-  if (threshold > 1 && decision === 'approved') {
-    if (voters.length < threshold) refuse('quorum_votes', `${voters.length} verified votes, ${threshold} needed`);
-    if (voters[voters.length - 1] !== d.actorId) refuse('quorum_votes', 'the approval is not by the approver who cast the last vote');
-  }
-
-  // 8. Approvers.
-  const acts: Array<{ id: string; seqNo: number }> = [...votes.map(v => ({ id: v.actorId, seqNo: v.seqNo })), { id: d.actorId, seqNo: d.seqNo }];
-  for (const a of acts) if (a.id === p.actorId) refuse('self_approval', `approver '${a.id}' proposed this run`);
-  await checkApproversAllowed(pool, ctx, chain, acts);
 
   const receipt = buildReceipt({
-    correlationId: cand.correlation_id,
-    toolName: p.toolName,
-    catalogVersion,
-    payloadHash: p.payloadHash,
-    ttlExpiresAt: cand.ttl_expires_at,
-    quorumThreshold: threshold,
-    decision,
-    approverId: d.actorId,
+    correlationId: proposal.correlationId,
+    toolName: proposal.toolName,
+    catalogVersion: proposal.catalogVersion,
+    payloadHash: proposal.payloadHash,
+    ttlExpiresAt: proposal.ttlExpiresAt,
+    quorumThreshold: proposal.quorumThreshold,
+    decision: decided.decision,
+    approverId: decided.approverId,
     event: { seqNo: d.seqNo, eventHash: d.eventHash, createdAt: new Date(d.createdAt) },
-    // Same order as the normal path (vote time); the set was checked against the chain above.
-    ...(threshold > 1 ? { approverIds: tableVoters } : {}),
+    // Vote order as recorded in the chain.
+    ...(proposal.quorumThreshold > 1 ? { approverIds: decided.approverIds } : {}),
   }, ctx.receiptKeys.activeKeyId);
   return { ...receipt, repaired_at: cand.db_now.toISOString(), ...(unverified ? { unverified } : {}) };
-}
-
-async function checkApproversAllowed(
-  pool: Pool, ctx: RepairContext, chain: ChainProof, acts: Array<{ id: string; seqNo: number }>,
-): Promise<void> {
-  if (ctx.identityMode === 'env') {
-    for (const a of acts) {
-      if (a.id !== ctx.approverId) refuse('approver_not_allowed', `'${a.id}' is not the configured approver`);
-    }
-    return;
-  }
-  const ids = [...new Set(acts.map(a => a.id))];
-  const { rows: idRows } = await pool.query<{ id: string; role: string }>(
-    'SELECT id, role FROM identities WHERE id = ANY($1::text[])', [ids]);
-  const { rows: evRows } = await pool.query<EventRow>(
-    `SELECT * FROM audit_events
-      WHERE action_run_id IS NULL AND event_type IN ('identity_created', 'identity_disabled')
-        AND metadata->>'identity_id' = ANY($1::text[])
-      ORDER BY seq_no`, [ids]);
-  const idEvents = evRows.map(chainedEventFromRow);
-  await chain.verify(idEvents);
-  for (const a of acts) {
-    const row = idRows.find(r => r.id === a.id);
-    const created = idEvents.some(e => e.eventType === 'identity_created' && e.seqNo < a.seqNo
-      && metaOf(e)['identity_id'] === a.id && metaOf(e)['role'] === 'approver');
-    const disabled = idEvents.some(e => e.eventType === 'identity_disabled' && e.seqNo < a.seqNo
-      && metaOf(e)['identity_id'] === a.id);
-    if (!row || row.role !== 'approver' || !created || disabled) {
-      refuse('approver_not_allowed', `'${a.id}' was not an active approver identity at audit event #${a.seqNo}`);
-    }
-  }
 }
 
 // ── Finding candidates ───────────────────────────────────────────────────────
@@ -447,7 +269,7 @@ export interface CandidateQuery {
 export async function findCandidates(pool: Pool, q: CandidateQuery): Promise<Candidate[]> {
   const { rows } = await pool.query<Candidate>(
     `SELECT ar.id, ar.correlation_id, ar.actor_id, ar.idempotency_key, ar.tool_name, ar.catalog_version,
-            ar.payload_hash, ar.payload_encrypted, ar.payload_key_id, ar.ttl_expires_at, ar.quorum_threshold,
+            ar.action_class, ar.risk_tier, ar.payload_hash, ar.payload_encrypted, ar.payload_key_id, ar.ttl_expires_at, ar.quorum_threshold,
             ev.seq_no AS decision_seq, ev.created_at AS decision_at, clock_timestamp() AS db_now
        FROM action_runs ar
        CROSS JOIN LATERAL (
@@ -466,12 +288,14 @@ export async function findCandidates(pool: Pool, q: CandidateQuery): Promise<Can
         AND ($6::boolean OR ev.metadata ? 'receipt')
         AND NOT (ar.correlation_id::text = ANY($7::text[]))
         AND ($8::timestamptz IS NULL OR (ev.created_at, ar.id::text) > ($8::timestamptz, $9::text))
+        -- Decisions from before correlation binding (migration 026) can't be proven: not candidates.
+        AND ev.seq_no > (SELECT seq_no FROM audit_binding_cutoff WHERE id = 1)
       ORDER BY ev.created_at, ar.id::text
       LIMIT $10`,
     [q.since, RECEIPT_REPAIR_LOOKBACK_DAYS, q.until, q.minAgeSeconds ?? RECEIPT_REPAIR_MIN_AGE_SECONDS, ReasonCode.REJECTED_BY_APPROVER,
       q.includeUnmarked, q.skip, q.after?.decidedAt ?? null, q.after?.id ?? null, q.limit],
   );
-  return rows.map(r => ({ ...r, quorum_threshold: Number(r.quorum_threshold) }));
+  return rows.map(r => ({ ...r, quorum_threshold: Number(r.quorum_threshold), risk_tier: Number(r.risk_tier) }));
 }
 
 // ── Automatic repair (startup and sweeper) ───────────────────────────────────

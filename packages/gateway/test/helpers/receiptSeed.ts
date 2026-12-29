@@ -16,6 +16,8 @@ import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '@gateway/config';
 import type { Clock } from '@gateway/clock';
 import { appendAuditEvent } from '@gateway/audit/writer';
+import { applyEventTx } from '@gateway/state-machine/repository';
+import { ReasonCode } from '@gateway/errors/codes';
 import { bindingHash } from '@gateway/audit/canonical';
 import { encryptPayload, makeAad } from '@gateway/crypto/payload';
 import { createApprovalService } from '@gateway/services/ApprovalService';
@@ -73,10 +75,14 @@ export interface SeededRun {
   ciphertext: Buffer;
 }
 
-/** A pending run and its 'proposed' event, as ActionService writes them. */
+/**
+ * A pending run as ActionService writes it: the row inserted as 'proposed', its
+ * 'proposed' event (binding correlation_id, TTL and quorum threshold), and the
+ * policy escalation to pending_approval through the state machine.
+ */
 export async function seedProposal(app: Pool, config: GatewayConfig, opts: {
   actor?: string; riskTier?: 1 | 2 | 3; quorumThreshold?: number; at?: Clock;
-} = {}): Promise<SeededRun> {
+} = {}): Promise<SeededRun & { idem: string }> {
   const tool = 'create_pull_request';
   const actor = opts.actor ?? AGENT;
   const idem = `seed-${randomUUID()}`;
@@ -84,22 +90,30 @@ export async function seedProposal(app: Pool, config: GatewayConfig, opts: {
   const hash = bindingHash(tool, CATALOG_VERSION, payload);
   const { ciphertext, keyId } = encryptPayload(config.payloadKeys, JSON.stringify(payload), makeAad(actor, idem, tool, CATALOG_VERSION));
   const riskTier = opts.riskTier ?? (opts.quorumThreshold && opts.quorumThreshold > 1 ? 3 : 2);
+  const quorumThreshold = opts.quorumThreshold ?? 1;
+  const at = opts.at ?? ago(40);
   return tx(app, async c => {
-    const { rows } = await c.query<{ id: string; correlation_id: string }>(
+    const { rows } = await c.query<{ id: string; correlation_id: string; ttl_expires_at: Date }>(
       `INSERT INTO action_runs
          (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, payload_encrypted,
           payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold)
-       VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', $8,
-               clock_timestamp() + interval '1 hour', $9, $10)
-       RETURNING id, correlation_id`,
-      [idem, randomUUID(), tool, actor, hash, ciphertext, keyId, riskTier, CATALOG_VERSION, opts.quorumThreshold ?? 1],
+       VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'proposed', $8,
+               date_trunc('milliseconds', clock_timestamp() + interval '1 hour'), $9, $10)
+       RETURNING id, correlation_id, ttl_expires_at`,
+      [idem, randomUUID(), tool, actor, hash, ciphertext, keyId, riskTier, CATALOG_VERSION, quorumThreshold],
     );
     const run = rows[0]!;
     await appendAuditEvent(c, {
-      actionRunId: run.id, eventType: 'proposed', actorId: actor, toolName: tool, payloadHash: hash,
-      metadata: { idempotency_key: idem, action_class: 'write', risk_tier: riskTier, catalog_version: CATALOG_VERSION },
-    }, config.auditHmacKeys, opts.at ?? ago(40));
-    return { id: run.id, correlationId: run.correlation_id, hash, ciphertext };
+      actionRunId: run.id, correlationId: run.correlation_id, eventType: 'proposed', actorId: actor, toolName: tool, payloadHash: hash,
+      metadata: {
+        idempotency_key: idem, action_class: 'write', risk_tier: riskTier, catalog_version: CATALOG_VERSION,
+        ttl_expires_at: run.ttl_expires_at.toISOString(), quorum_threshold: quorumThreshold,
+      },
+    }, config.auditHmacKeys, at);
+    const esc = await applyEventTx(c, run.id, { type: 'policy_escalate', reason: ReasonCode.ESCALATED_WRITE_ACTION }, config,
+      { policy: [{ rule: 'seed', outcome: 'escalate' }] }, undefined, at);
+    if (!esc.ok) throw new Error(`seedProposal: ${esc.reason}`);
+    return { id: run.id, correlationId: run.correlation_id, hash, ciphertext, idem };
   });
 }
 
@@ -167,21 +181,24 @@ export async function insertRawEvent(app: Pool, ev: {
   });
 }
 
-/** app: a brand-new run row in a decided state (any values the role may insert). */
-export async function insertDecidedRun(app: Pool, opts: { approver: string; state?: 'approved' | 'executed' | 'rejected'; actor?: string }): Promise<{ id: string; correlationId: string; hash: string; idem: string }> {
-  const idem = `fake-${randomUUID()}`;
-  const hash = 'a'.repeat(64);
+/**
+ * app: a run decided without any decision event. The role can no longer insert a
+ * run in a decided state (migration 026), so this takes a genuine pending run and
+ * moves the row to 'approved' (or 'rejected') with plain UPDATEs, which the triggers allow.
+ */
+export async function insertDecidedRun(app: Pool, config: GatewayConfig, opts: { approver: string; state?: 'approved' | 'executed' | 'rejected'; actor?: string }): Promise<{ id: string; correlationId: string; hash: string; idem: string }> {
+  const run = await seedProposal(app, config, opts.actor ? { actor: opts.actor } : {});
   const state = opts.state ?? 'executed';
-  const { rows } = await app.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, payload_encrypted,
-        payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold, approved_by)
-     VALUES ($1, $2, 'create_pull_request', 'write', $3, $4, NULL, 'k1', $5, 2,
-             clock_timestamp() + interval '1 hour', $6, 1, $7)
-     RETURNING id, correlation_id`,
-    [idem, randomUUID(), opts.actor ?? AGENT, hash, state, CATALOG_VERSION, state === 'rejected' ? null : opts.approver],
-  );
-  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id, hash, idem };
+  if (state === 'rejected') {
+    await app.query(`UPDATE action_runs SET current_state = 'rejected' WHERE id = $1`, [run.id]);
+  } else {
+    await app.query(`UPDATE action_runs SET current_state = 'approved', approved_by = $2 WHERE id = $1`, [run.id, opts.approver]);
+    if (state === 'executed') {
+      await app.query(`UPDATE action_runs SET current_state = 'executing' WHERE id = $1`, [run.id]);
+      await app.query(`UPDATE action_runs SET current_state = 'executed' WHERE id = $1`, [run.id]);
+    }
+  }
+  return { id: run.id, correlationId: run.correlationId, hash: run.hash, idem: run.idem };
 }
 
 /** owner: changes run columns the triggers protect. */

@@ -101,6 +101,7 @@ const svcConfig: GatewayConfig = {
   executorBatchSize: 5,
   circuitBreakerResetSecs: 300,
   resultRetentionHours: 24,
+  approvalExecutionWindowSecs: 900,
   executorEnabled: false,
   tier3ApprovalQuorum: 1,
 };
@@ -132,7 +133,7 @@ test('monotonic clamp: batch stamped after a future-dated head does not go backw
   try {
     await c1.query('BEGIN');
     seedEvents = await batchFlush(c1, [{
-      actionRunId: '00000000-0000-0000-0000-000000000000',
+      actionRunId: '00000000-0000-0000-0000-000000000000', correlationId: 'test-correlation',
       eventType: 'proposed',
       actorId: 'clamp-seed',
       toolName: 't',
@@ -149,7 +150,7 @@ test('monotonic clamp: batch stamped after a future-dated head does not go backw
   try {
     await c2.query('BEGIN');
     events = await batchFlush(c2, [{
-      actionRunId: '00000000-0000-0000-0000-000000000001',
+      actionRunId: '00000000-0000-0000-0000-000000000001', correlationId: 'test-correlation',
       eventType: 'proposed',
       actorId: 'clamp-next',
       toolName: 't',
@@ -185,7 +186,7 @@ test('injected Clock.now() wins over DB time when explicitly provided', async ()
   try {
     await c.query('BEGIN');
     events = await batchFlush(c, [{
-      actionRunId: '00000000-0000-0000-0000-000000000002',
+      actionRunId: '00000000-0000-0000-0000-000000000002', correlationId: 'test-correlation',
       eventType: 'proposed',
       actorId: 'injected-clock-actor',
       toolName: 't',
@@ -266,8 +267,8 @@ test('flush with DB time (no injected clock), loadChain, verifyChain valid', asy
   try {
     await c.query('BEGIN');
     flushed = await batchFlush(c, [
-      { actionRunId: '00000000-0000-0000-0000-000000000003', eventType: 'proposed', actorId: 'chain-db-ts', toolName: 't', payloadHash: 'a'.repeat(64) },
-      { actionRunId: '00000000-0000-0000-0000-000000000004', eventType: 'escalated', actorId: 'chain-db-ts', toolName: 't', payloadHash: 'a'.repeat(64) },
+      { actionRunId: '00000000-0000-0000-0000-000000000003', correlationId: 'test-correlation', eventType: 'proposed', actorId: 'chain-db-ts', toolName: 't', payloadHash: 'a'.repeat(64) },
+      { actionRunId: '00000000-0000-0000-0000-000000000004', correlationId: 'test-correlation', eventType: 'escalated', actorId: 'chain-db-ts', toolName: 't', payloadHash: 'a'.repeat(64) },
     ], KEY /* no clock — production path */);
     await c.query('COMMIT');
   } finally { c.release(); }
@@ -395,7 +396,7 @@ async function seedAuditEvents(
   const seedClock: Clock = { now: () => seedTime };
 
   const inputs = Array.from({ length: count }, (_, i) => ({
-    actionRunId: `00000000-0000-0000-0001-${String(i).padStart(12, '0')}`,
+    actionRunId: `00000000-0000-0000-0001-${String(i).padStart(12, '0')}`, correlationId: 'test-correlation',
     eventType,
     actorId,
     toolName: 'dbc_write',

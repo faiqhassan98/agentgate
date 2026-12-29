@@ -57,7 +57,7 @@ test('agentgate_app can INSERT into audit_events via appendAuditEvent', async ()
     const ev = await appendAuditEvent(
       client,
       {
-        actionRunId: '00000000-0000-0000-0000-000000000001',
+        actionRunId: '00000000-0000-0000-0000-000000000001', correlationId: 'test-correlation',
         eventType: 'proposed',
         actorId: 'app-role-test-actor',
         toolName: 'test_tool',

@@ -209,7 +209,7 @@ describe('repairMissingReceipts', () => {
       get(target, prop, recv) {
         if (prop !== 'query') return Reflect.get(target, prop, recv) as unknown;
         return (sql: unknown, params?: unknown[]) => {
-          if (typeof sql === 'string' && sql.includes('FROM audit_events WHERE action_run_id = $1') && params?.[0] === bad.id) {
+          if (typeof sql === 'string' && sql.includes('audit_events WHERE action_run_id = $1') && params?.[0] === bad.id) {
             return Promise.reject(err);
           }
           return target.query(sql as string, params);
@@ -244,7 +244,7 @@ describe('repairMissingReceipts', () => {
       get(target, prop, recv) {
         if (prop !== 'query') return Reflect.get(target, prop, recv) as unknown;
         return (sql: unknown, params?: unknown[]) => (
-          typeof sql === 'string' && sql.includes('FROM audit_events WHERE action_run_id = $1')
+          typeof sql === 'string' && sql.includes('audit_events WHERE action_run_id = $1')
             ? Promise.reject(down) : target.query(sql as string, params));
       },
     });
@@ -308,8 +308,12 @@ describe('repair-receipts CLI', () => {
     // Decisions in their own window, 10 days ago: outside the automatic look-back as well.
     const at = (m: number) => ago(14_400 + m);
     const okApprove = await seedProposal(pool, unsigned, { at: at(10) });
-    await decide(pool, unsigned, okApprove, 'approve', ['appr-1'], at(9));
     const okReject = await seedProposal(pool, unsigned, { at: at(8) });
+    // These two proposals predate correlation binding (as if proposed before migration 026,
+    // decided after it): their TTL and quorum threshold can't be proven, so a backfilled
+    // receipt lists them as unverified. Proposals after the cutoff prove both.
+    await pool.query('UPDATE audit_binding_cutoff SET seq_no = (SELECT seq_no FROM audit_chain_head WHERE id = 1) WHERE id = 1');
+    await decide(pool, unsigned, okApprove, 'approve', ['appr-1'], at(9));
     await decide(pool, unsigned, okReject, 'reject', ['appr-2'], at(7));
     const noIdentity = await seedProposal(pool, unsigned, { at: at(6) });
     await decide(pool, unsigned, noIdentity, 'approve', ['nobody'], at(5));
@@ -403,5 +407,17 @@ describe('repair-receipts CLI', () => {
     expect(JSON.parse(ve.output).repaired_receipts).toEqual([
       { correlation_id: okReject.correlationId, repaired_at: expect.any(String), unverified: ['quorum_threshold', 'ttl_expires_at'] },
     ]);
+    await pool.query('UPDATE audit_binding_cutoff SET seq_no = 0 WHERE id = 1');
+  });
+
+  it('backfill of an unmarked decision on a bound proposal proves TTL and quorum (nothing unverified)', async () => {
+    const at = (m: number) => ago(14_600 + m);
+    const run = await seedProposal(pool, unsigned, { at: at(2) });
+    await decide(pool, unsigned, run, 'approve', ['appr-1'], at(1));
+    const res = await runRepairReceipts(pool, ctx, { mode: 'confirm', includeUnmarked: true, limit: 1000, since: at(3).now(), until: at(0).now() });
+    expect(JSON.parse(res.output).signed.map((x: { correlation_id: string }) => x.correlation_id)).toEqual([run.correlationId]);
+    const r = (await receiptOf(pool, run.correlationId))!;
+    expect(r.receipt_json.unverified).toBeUndefined();
+    expect(r.receipt_json).toMatchObject({ ttl_expires_at: expect.any(String), repaired_at: expect.any(String) });
   });
 });

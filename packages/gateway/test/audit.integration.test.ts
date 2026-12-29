@@ -41,7 +41,7 @@ async function seedAuditEvent(opts: {
     try {
       await client.query('BEGIN');
       const ev = await appendAuditEvent(client, {
-        actionRunId: opts.actionRunId ?? randomUUID(),
+        actionRunId: opts.actionRunId ?? randomUUID(), correlationId: 'test-correlation',
         eventType:   opts.eventType,
         actorId:     opts.actorId  ?? AGENT_ID,
         toolName:    opts.toolName ?? 'test_write',
@@ -395,14 +395,14 @@ describe('GET /audit — order', () => {
 // GET /audit — correlation_id filter
 // ---------------------------------------------------------------------------
 
-/** Inserts a minimal action_runs row and returns its id and correlation_id. */
+/** Inserts a minimal action_runs row (a fresh proposal: migration 026) and returns its id and correlation_id. */
 async function insertRun(): Promise<{ id: string; correlationId: string }> {
   const { rows } = await pool.query<{ id: string; correlation_id: string }>(
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
         payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier,
         ttl_expires_at, catalog_version)
-     VALUES ($1, $2, 'test_write', 'write', $3, $4, '\\x00', 'k1', 'pending_approval', 2,
+     VALUES ($1, $2, 'test_write', 'write', $3, $4, '\\x00', 'k1', 'proposed', 2,
              now() + interval '5 minutes', 'v-test')
      RETURNING id, correlation_id`,
     [randomUUID(), randomUUID(), AGENT_ID, '0'.repeat(64)],

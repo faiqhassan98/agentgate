@@ -26,7 +26,7 @@ function build(n: number): ChainedEvent[] {
   const out: ChainedEvent[] = [];
   let head = { seqNo: 0, eventHash: GENESIS_HASH };
   for (let i = 0; i < n; i++) {
-    const e = chainEvent({ actionRunId: `r${i}`, eventType: 'executed', actorId: 'a', toolName: 't', payloadHash: 'p' },
+    const e = chainEvent({ actionRunId: `r${i}`, correlationId: 'test-correlation', eventType: 'executed', actorId: 'a', toolName: 't', payloadHash: 'p' },
       head, KEY_RING, new Date(Date.UTC(2026, 0, 1, 0, 0, i)));
     out.push(e);
     head = { seqNo: e.seqNo, eventHash: e.eventHash };
@@ -78,6 +78,38 @@ describe('hash_version', () => {
     expect(verifyChain(events, KEY_RING)).toMatchObject({
       valid: false, brokenAtSeq: 2,
     });
+  });
+});
+
+describe('correlation_id binding (migration 026)', () => {
+  const head = { seqNo: 0, eventHash: GENESIS_HASH };
+  const now = new Date('2026-01-01T00:00:00Z');
+  const base = { actionRunId: 'r1', eventType: 'approved' as const, actorId: 'a', toolName: 't', payloadHash: 'p' };
+
+  it('a run event carries its correlation_id in the HMAC\'d metadata', () => {
+    const e = chainEvent({ ...base, correlationId: 'c-1', metadata: { from: 'pending_approval', to: 'approved' } }, head, KEY_RING, now);
+    expect(e.metadata).toEqual({ from: 'pending_approval', to: 'approved', correlation_id: 'c-1' });
+    expect(verifyChain([e], KEY_RING)).toMatchObject({ valid: true });
+    // Moving the event to another run's correlation_id breaks its HMAC.
+    expect(verifyChain([{ ...e, metadata: { ...(e.metadata as object), correlation_id: 'c-2' } }], KEY_RING)).toMatchObject({ valid: false });
+  });
+
+  it('metadata cannot override the correlation_id', () => {
+    const e = chainEvent({ ...base, correlationId: 'c-1', metadata: { correlation_id: 'c-evil' } }, head, KEY_RING, now);
+    expect((e.metadata as Record<string, unknown>)['correlation_id']).toBe('c-1');
+  });
+
+  it.each([undefined, ''])('throws for a run event with correlationId %p', correlationId => {
+    expect(() => chainEvent({ ...base, correlationId } as never, head, KEY_RING, now)).toThrow(/without its correlation_id/);
+  });
+
+  it.each([[['a']], ['text'], [42]])('throws for run-event metadata that is not an object: %p', metadata => {
+    expect(() => chainEvent({ ...base, correlationId: 'c-1', metadata } as never, head, KEY_RING, now)).toThrow(/metadata must be an object/);
+  });
+
+  it('run-less events are unchanged (no correlation_id added)', () => {
+    const e = chainEvent({ actionRunId: null, eventType: 'identity_created', actorId: 'a', toolName: 't', payloadHash: 'p', metadata: ['x'] }, head, KEY_RING, now);
+    expect(e.metadata).toEqual(['x']);
   });
 });
 

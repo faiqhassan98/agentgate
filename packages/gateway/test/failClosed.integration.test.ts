@@ -18,14 +18,13 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 import { createApp } from '../src/app';
 import { loadConfig, type GatewayConfig } from '../src/config';
 import { loadCatalog } from '../src/tools/catalog';
 import type { ToolCatalog } from '../src/tools/registry';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { OutcomeQueue, type PendingOutcome } from '../src/executor/worker';
 
 const DB_URL = testDatabaseUrl();
@@ -160,20 +159,9 @@ describe('queued executor outcomes apply only to their own claim', () => {
 
   /** A run executing under a claim made at CLAIM (no audit trail needed for these checks). */
   async function executingRun(state: 'executing' | 'outcome_unknown' = 'executing'): Promise<string> {
-    const idem = `claim-${randomUUID()}`;
-    const payload = {};
-    const aad = makeAad(AGENT_ID, idem, 'test_write', null);
-    const { ciphertext, keyId } = encryptPayload(config.payloadKeys, JSON.stringify(payload), aad);
-    const { rows } = await admin.query<{ id: string }>(
-      `INSERT INTO action_runs
-         (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, payload_encrypted,
-          payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, execution_claimed_at)
-       VALUES ($1, $2, 'test_write', 'write', $3, $4, $5, $6, 'executing', 2,
-               clock_timestamp() + interval '5 minutes', NULL, $7::timestamptz)
-       RETURNING id`,
-      [idem, randomUUID(), AGENT_ID, bindingHash('test_write', null, payload), ciphertext, keyId, CLAIM],
-    );
-    const id = rows[0]!.id;
+    const r = await seedRun(admin, config, { state: 'executing', toolName: 'test_write', actionClass: 'write', actorId: AGENT_ID });
+    const id = r.id;
+    await admin.query(`UPDATE action_runs SET execution_claimed_at = $2::timestamptz WHERE id = $1`, [id, CLAIM]);
     if (state === 'outcome_unknown') await admin.query(`UPDATE action_runs SET current_state = 'outcome_unknown' WHERE id = $1`, [id]);
     return id;
   }
@@ -219,9 +207,8 @@ describe('queued executor outcomes apply only to their own claim', () => {
   it('a queued result for this claim lands as a late result on outcome_unknown', async () => {
     const id = await executingRun('outcome_unknown');
     const run = {
-      id, toolName: 'test_write', actionClass: 'write' as const, currentState: 'executing' as const,
-      payloadEncrypted: Buffer.alloc(0), payloadKeyId: 'k1', payloadHash: '0'.repeat(64), actorId: AGENT_ID,
-      idempotencyKey: 'x', catalogVersion: null, quorumThreshold: 1,
+      id, correlationId: 'test-correlation', toolName: 'test_write', actionClass: 'write' as const, currentState: 'executing' as const,
+      payloadHash: '0'.repeat(64), actorId: AGENT_ID, idempotencyKey: 'x', catalogVersion: null,
     };
     await flushOne({ kind: 'result', run, claimedAt: CLAIM, result: { ok: true, data: { n: 1 } } });
     expect((await stateAndReason(id)).state).toBe('executed');

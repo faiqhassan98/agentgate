@@ -372,6 +372,7 @@ async function appendEvidenceExportedEvents(
           client,
           runs.map(run => ({
             actionRunId: run.id,
+            correlationId: run.correlation_id,
             eventType: 'evidence_exported',
             actorId: exporterId,
             toolName: run.tool_name,

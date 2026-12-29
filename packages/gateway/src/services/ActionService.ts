@@ -99,7 +99,8 @@ async function propose(
            (idempotency_key, correlation_id, tool_name, action_class, actor_id,
             payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9,
-                 ${coalesceNow('$10')} + ${intervalSecs('$11')}, $12, $13)
+                 -- Millisecond precision so the TTL in the HMAC'd proposed event is exact.
+                 date_trunc('milliseconds', ${coalesceNow('$10')} + ${intervalSecs('$11')}), $12, $13)
          ON CONFLICT (actor_id, idempotency_key) DO NOTHING
          RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
         [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
@@ -115,8 +116,12 @@ async function propose(
       const txAudit = new TxAudit(clock);
 
       // Collect 'proposed' event — will be flushed just before COMMIT.
+      // The proposal binds every field the executor later relies on (correlation_id is
+      // added by chainEvent): the run's TTL and quorum are proven from this HMAC'd event,
+      // never trusted from the row alone (audit/proof.ts).
       txAudit.collect({
         actionRunId: run.id,
+        correlationId: run.correlation_id,
         eventType: 'proposed',
         actorId,
         toolName,
@@ -127,6 +132,8 @@ async function propose(
           action_class: toolDef.actionClass,
           risk_tier: toolDef.riskTier,
           ...(catalogVersion !== null ? { catalog_version: catalogVersion } : {}),
+          ttl_expires_at: run.ttl_expires_at.toISOString(),
+          quorum_threshold: quorumThreshold,
         },
       });
 
@@ -266,6 +273,7 @@ async function handleIdempotentConflict(
         try {
           await appendAuditEvent(client, {
             actionRunId: ex.id,
+            correlationId: ex.correlation_id,
             eventType: 'idempotency_mismatch_capped',
             actorId,
             toolName: ex.tool_name,
@@ -289,6 +297,7 @@ async function handleIdempotentConflict(
     try {
       await appendAuditEvent(client, {
         actionRunId: ex.id,
+        correlationId: ex.correlation_id,
         eventType: 'idempotency_mismatch',
         actorId,
         toolName: ex.tool_name,

@@ -15,7 +15,7 @@
  * The same file runs against an older build (PACTRA_SERVER_JS) to show which
  * of these it got wrong.
  */
-import { createHmac, createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
+import { createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -57,6 +57,9 @@ const genuine = new Map<string, { run: SeededRun; normal: StoredRow }>();
 const refused = new Map<string, { correlationId: string; check: string }>();
 const notCandidates = new Map<string, string>();
 let late: { run: SeededRun; normal: StoredRow } | null = null;
+/** Genuine decisions next to junk: repaired (migration 026 design: junk is an alert, never a refusal). */
+let nextToJunk: { run: SeededRun; junkSeq: number } | null = null;
+let extraVoteRun: SeededRun | null = null;
 
 function env(over: Record<string, string | undefined> = {}): Record<string, string | undefined> {
   const save = { ...process.env };
@@ -184,11 +187,11 @@ beforeAll(async () => {
     refused.set('stored ciphertext swapped for another run\'s', { correlationId: run.correlationId, check: 'payload_ciphertext' });
   }
 
-  // ── app: an extra vote row ───────────────────────────────────────────────
+  // ── app: an extra vote row (proofs count verified vote events only; the row changes nothing) ──
   {
     const run = await targetGap('approve', ['appr-a', 'appr-b'], { quorumThreshold: 2 });
     await app.query(`INSERT INTO quorum_votes (action_run_id, approver_id, via, payload_hash) VALUES ($1, 'appr-gone', NULL, $2)`, [run.id, run.hash]);
-    refused.set('extra quorum_votes row', { correlationId: run.correlationId, check: 'quorum_votes' });
+    extraVoteRun = run;
   }
 
   // ── key: events that verify but must still be refused ───────────────────
@@ -214,41 +217,45 @@ beforeAll(async () => {
     await tx(app, async c => {
       await c.query(`UPDATE action_runs SET current_state = 'approved', approved_by = 'appr-a' WHERE id = $1`, [run.id]);
       await appendAuditEvent(c, {
-        actionRunId: run.id, eventType: 'approved', actorId: 'appr-a', toolName: 'create_pull_request', payloadHash: run.hash,
+        actionRunId: run.id, correlationId: run.correlationId, eventType: 'approved', actorId: 'appr-a', toolName: 'create_pull_request', payloadHash: run.hash,
         metadata: { from: 'approved', to: 'approved', reason: null, receipt: { key_id: 'rk1', ttl_expires_at: null, quorum_threshold: 1 } },
       }, signing.auditHmacKeys, ago(45));
     });
     refused.set('approved event that is not an approval of a pending run', { correlationId: run.correlationId, check: 'decision' });
   }
 
-  // ── The last genuine decision before the fake events below ──────────────
-  // Its successor will be a fake event, so it no longer links into the chain.
+  // ── A genuine decision whose successor in the chain is a junk row ───────
+  // Before migration 026 this refused the decision (chain_link): one junk insert
+  // blocked a genuine receipt forever. Now the junk row is a security alert and the
+  // decision, proven by its own HMAC, is repaired.
   {
     const run = await targetGap();
-    refused.set('next event in the chain is fake', { correlationId: run.correlationId, check: 'chain_link' });
+    const junkSeq = await insertRawEvent(app, { runId: randomUUID(), type: 'detail_viewed', actor: 'junk', tool: 'junk',
+      payloadHash: '0'.repeat(64), metadata: { correlation_id: 'junk' } });
+    nextToJunk = { run, junkSeq };
   }
 
   // ── app: fake and replayed events ────────────────────────────────────────
   const marker = { key_id: 'rk1', ttl_expires_at: null, quorum_threshold: 1 };
   {
     // The reported attack: an executed run and an 'approved' event whose hash is all f's.
-    const fake = await insertDecidedRun(app, { approver: 'appr-a' });
+    const fake = await insertDecidedRun(app, signing, { approver: 'appr-a' });
     await insertRawEvent(app, { runId: fake.id, type: 'proposed', actor: 'agent-seed', tool: 'create_pull_request', payloadHash: fake.hash,
-      metadata: { idempotency_key: fake.idem, action_class: 'write', risk_tier: 2, catalog_version: CATALOG_VERSION } });
+      metadata: { idempotency_key: fake.idem, action_class: 'write', risk_tier: 2, catalog_version: CATALOG_VERSION, correlation_id: fake.correlationId } });
     await insertRawEvent(app, { runId: fake.id, type: 'approved', actor: 'appr-a', tool: 'create_pull_request', payloadHash: fake.hash,
-      metadata: { from: 'pending_approval', to: 'approved', reason: null, receipt: marker } });
+      metadata: { from: 'pending_approval', to: 'approved', reason: null, receipt: marker, correlation_id: fake.correlationId } });
     refused.set('fake approved event (all-f hash)', { correlationId: fake.correlationId, check: 'event_hmac' });
   }
   {
-    const fake = await insertDecidedRun(app, { approver: 'appr-a' });
+    const fake = await insertDecidedRun(app, signing, { approver: 'appr-a' });
     await insertRawEvent(app, { runId: fake.id, type: 'approved', actor: 'appr-a', tool: 'create_pull_request', payloadHash: fake.hash,
-      metadata: { from: 'pending_approval', to: 'approved', reason: null, receipt: marker }, keyId: 'zz' });
+      metadata: { from: 'pending_approval', to: 'approved', reason: null, receipt: marker, correlation_id: fake.correlationId }, keyId: 'zz' });
     refused.set('fake approved event (unknown key ID)', { correlationId: fake.correlationId, check: 'event_hmac' });
   }
   {
     // A genuine decision's events, HMACs and all, replayed onto another run.
     const src = genuine.get('single approval')!.run;
-    const fake = await insertDecidedRun(app, { approver: 'appr-a' });
+    const fake = await insertDecidedRun(app, signing, { approver: 'appr-a' });
     for (const e of await eventsOf(admin, src.id)) {
       if (e['event_type'] !== 'proposed' && e['event_type'] !== 'approved') continue;
       await insertRawEvent(app, {
@@ -266,7 +273,7 @@ beforeAll(async () => {
   await dropReceipt(admin, late!.run.correlationId); // the sweeper's job now
 
   await waitFor('genuine gaps repaired', async () => {
-    for (const { run } of [...genuine.values(), late!]) if (!(await receiptOf(admin, run.correlationId))) return false;
+    for (const { run } of [...genuine.values(), late!, { run: nextToJunk!.run }, { run: extraVoteRun! }]) if (!(await receiptOf(admin, run.correlationId))) return false;
     return true;
   }, 60_000, 250);
   // Every refusal is logged once per instance; wait until both have seen them all.
@@ -322,8 +329,6 @@ describe('what must not be signed', () => {
     'fake approved event (all-f hash)',
     'fake approved event (unknown key ID)',
     'genuine event HMAC replayed onto another run',
-    'next event in the chain is fake',
-    'extra quorum_votes row',
     'run row proposer changed',
     'tool name changed',
     'payload hash changed',
@@ -343,6 +348,25 @@ describe('what must not be signed', () => {
       expect(lines).toHaveLength(1); // once per instance, not every cycle
       expect(lines[0]).toMatchObject({ level: 50, security: true, check });
     }
+  });
+
+  it('a genuine decision next to a junk row is repaired; the junk row is a security alert, not a refusal', async () => {
+    const { run, junkSeq } = nextToJunk!;
+    const r = (await receiptOf(admin, run.correlationId))!;
+    expect(r.receipt_json.repaired_at).toEqual(expect.any(String));
+    expect(verifyReceiptSig(r.receipt_json, r.signature, PUB)).toBe(true);
+    for (const gw of gateways) expect(refusalsFor(gw, run.correlationId)).toEqual([]);
+    // Logged by the instance that proved it (the other may find the receipt already stored).
+    const alerts = gateways.flatMap(gw => logLines(gw)).filter(l => l['step'] === 'audit_neighbour_invalid' && l['seqNo'] === junkSeq);
+    expect(alerts.length).toBeGreaterThan(0);
+    expect(alerts[0]).toMatchObject({ level: 50, security: true });
+  });
+
+  it('an extra quorum_votes row changes nothing: the receipt names the verified voters only', async () => {
+    const r = (await receiptOf(admin, extraVoteRun!.correlationId))!;
+    expect(r.receipt_json.approver_ids).toEqual(['appr-a', 'appr-b']);
+    expect(verifyReceiptSig(r.receipt_json, r.signature, PUB)).toBe(true);
+    for (const gw of gateways) expect(refusalsFor(gw, extraVoteRun!.correlationId)).toEqual([]);
   });
 
   it('refused rows did not hold up the genuine ones, and the gateways stayed up', () => {

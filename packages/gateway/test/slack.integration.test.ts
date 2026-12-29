@@ -17,11 +17,10 @@ import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { adminSeed } from './helpers/adminSeed';
 import { runVerifyEvidence } from '../src/cli/verify-evidence';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -57,21 +56,12 @@ async function seedPendingRun(
   tool: { name: string; actionClass: 'write' | 'destructive'; payload: Record<string, unknown> } =
     { name: SEED_TOOL, actionClass: 'write', payload: SEED_PAYLOAD_OBJ },
 ): Promise<{ id: string; correlationId: string; hash: string }> {
-  const idemKey  = uniqueKey();
-  const catalogVersion = null;
-  const ttlAt    = new Date(Date.now() + 5 * 60 * 1000);
-  const aad      = makeAad(actorId, idemKey, tool.name, catalogVersion);
-  const hash     = bindingHash(tool.name, catalogVersion, tool.payload);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(tool.payload), aad);
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-     VALUES ($1, $2, $3, $10, $4, $5, $6, $7, 'pending_approval', 2, $8, $9)
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), tool.name, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion, tool.actionClass],
-  );
-  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id, hash };
+  // A genuine proposal and escalation (migration 026: no run can be inserted pending).
+  const r = await seedRun(pool, config, {
+    state: 'pending_approval', toolName: tool.name, actionClass: tool.actionClass, riskTier: 2,
+    actorId, idempotencyKey: uniqueKey(), payload: { ...tool.payload }, catalogVersion: null,
+  });
+  return { id: r.id, correlationId: r.correlationId, hash: r.hash };
 }
 
 /** Build a valid Slack interactive payload body */
@@ -553,20 +543,11 @@ describe('db mode identity validation', () => {
   });
 
   async function seedDbPendingRun(): Promise<{ correlationId: string }> {
-    const idemKey  = uniqueKey();
-    const hash     = bindingHash(SEED_TOOL, null, SEED_PAYLOAD_OBJ);
-    const aad      = makeAad(DB_AGENT_ID, idemKey, SEED_TOOL, null);
-    const { ciphertext: enc, keyId } = encryptPayload(dbConfig.payloadKeys, JSON.stringify(SEED_PAYLOAD_OBJ), aad);
-    const ttlAt = new Date(Date.now() + 5 * 60 * 1000);
-    const { rows } = await dbPool.query<{ correlation_id: string }>(
-      `INSERT INTO action_runs
-         (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-          payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version)
-       VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 2, $8, NULL)
-       RETURNING correlation_id`,
-      [idemKey, randomUUID(), SEED_TOOL, DB_AGENT_ID, hash, enc, keyId, ttlAt],
-    );
-    return { correlationId: rows[0]!.correlation_id };
+    const r = await seedRun(dbPool, dbConfig, {
+      state: 'pending_approval', toolName: SEED_TOOL, actionClass: 'write', riskTier: 2,
+      actorId: DB_AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...SEED_PAYLOAD_OBJ }, catalogVersion: null,
+    });
+    return { correlationId: r.correlationId };
   }
 
   // Test 7: db mode, identity with wrong role (agent instead of approver)

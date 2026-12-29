@@ -17,7 +17,7 @@
 import { Pool } from 'pg';
 import { join } from 'node:path';
 import request from 'supertest';
-import { randomUUID, generateKeyPairSync, createHmac } from 'node:crypto';
+import { generateKeyPairSync, createHmac } from 'node:crypto';
 import { resetAndMigrate } from './helpers/migrate';
 import { createApp } from '../src/app';
 import { loadConfig, GatewayConfig } from '../src/config';
@@ -25,14 +25,13 @@ import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { encryptPayload, makeAad } from '../src/crypto/payload';
-import { bindingHash } from '../src/audit/canonical';
 import { runVerifyEvidence } from '../src/cli/verify-evidence';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { adminSeed } from './helpers/adminSeed';
 import { DbTokenIdentityProvider } from '../src/auth/dbIdentity';
 import { testDatabaseUrl } from './helpers/testDb';
+import { seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DB_URL = testDatabaseUrl();
@@ -87,25 +86,13 @@ function makeApp() {
 async function seedPendingTier3(opts: { actorId?: string; quorumThreshold?: number } = {}): Promise<{
   id: string; correlationId: string; hash: string;
 }> {
-  const actorId = opts.actorId ?? AGENT_ID;
-  const quorumThreshold = opts.quorumThreshold ?? 2;
-  const catalogVersion: string | null = null;
-  const idemKey = uniqueKey();
-  const ttlAt = new Date(Date.now() + 5 * 60 * 1000);
-  const aad   = makeAad(actorId, idemKey, TIER3_TOOL, catalogVersion);
-  const hash  = bindingHash(TIER3_TOOL, catalogVersion, TIER3_PAYLOAD);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(TIER3_PAYLOAD), aad);
-
-  const { rows } = await pool.query<{ id: string; correlation_id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier,
-        ttl_expires_at, catalog_version, quorum_threshold)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'pending_approval', 3, $8, $9, $10)
-     RETURNING id, correlation_id`,
-    [idemKey, randomUUID(), TIER3_TOOL, actorId, hash, encrypted, payloadKeyId, ttlAt, catalogVersion, quorumThreshold],
-  );
-  return { id: rows[0]!.id, correlationId: rows[0]!.correlation_id, hash };
+  // A genuine proposal and escalation (migration 026: no run can be inserted pending).
+  const r = await seedRun(pool, config, {
+    state: 'pending_approval', toolName: TIER3_TOOL, actionClass: 'write', riskTier: 3,
+    actorId: opts.actorId ?? AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...TIER3_PAYLOAD },
+    catalogVersion: null, quorumThreshold: opts.quorumThreshold ?? 2,
+  });
+  return { id: r.id, correlationId: r.correlationId, hash: r.hash };
 }
 
 // ---------------------------------------------------------------------------
@@ -409,23 +396,14 @@ it('Test 7: evidence bundle includes quorum_votes when run reaches terminal stat
 // ---------------------------------------------------------------------------
 
 it('Test 8: start_execution re-validates quorum — run with 0 votes in approved state fails', async () => {
-  // Manually put a run in 'approved' state with quorum_threshold=2 but zero quorum_votes
-  const idemKey = uniqueKey();
-  const catalogVersion: string | null = null;
-  const aad   = makeAad(AGENT_ID, idemKey, TIER3_TOOL, catalogVersion);
-  const hash  = bindingHash(TIER3_TOOL, catalogVersion, TIER3_PAYLOAD);
-  const { ciphertext: encrypted, keyId: payloadKeyId } = encryptPayload(config.payloadKeys, JSON.stringify(TIER3_PAYLOAD), aad);
-
-  const { rows: inserted } = await pool.query<{ id: string }>(
-    `INSERT INTO action_runs
-       (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-        payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier,
-        ttl_expires_at, catalog_version, quorum_threshold, approved_by)
-     VALUES ($1, $2, $3, 'write', $4, $5, $6, $7, 'approved', 3, NOW() + INTERVAL '5 minutes', $8, 2, $9)
-     RETURNING id`,
-    [idemKey, randomUUID(), TIER3_TOOL, AGENT_ID, hash, encrypted, payloadKeyId, catalogVersion, APPROVER_ID_A],
-  );
-  const runId = inserted[0]!.id;
+  // A run in 'approved' state with quorum_threshold=2 but zero votes: the approval event is
+  // genuine (written by the state machine), but no quorum_vote event exists. The executor's
+  // proof counts only verified vote events, so it refuses (AUDIT_PROOF_FAILED).
+  const { id: runId } = await seedRun(pool, config, {
+    state: 'approved', toolName: TIER3_TOOL, actionClass: 'write', riskTier: 3,
+    actorId: AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...TIER3_PAYLOAD },
+    catalogVersion: null, quorumThreshold: 2, approvedBy: APPROVER_ID_A,
+  });
 
   // Import the executor worker and attempt to claim the run
   const { claimAndRun } = await import('../src/executor/worker');
@@ -437,6 +415,9 @@ it('Test 8: start_execution re-validates quorum — run with 0 votes in approved
     retentionDays: config.retentionDays,
     circuitBreakerResetSecs: config.circuitBreakerResetSecs,
     resultRetentionHours:    config.resultRetentionHours,
+    identityMode:            config.identityMode,
+    approverId:              config.approverId,
+    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
   };
 
   // Find all OTHER approved runs so we can skip them and force the worker to claim only our run.
@@ -449,7 +430,7 @@ it('Test 8: start_execution re-validates quorum — run with 0 votes in approved
   const claimed = await claimAndRun(pool, fakeConfig, catalog, fakeConnector as never, failedIds);
   expect(claimed).toBe(true);
 
-  // Connector should NOT have been called (run failed due to QUORUM_NOT_MET)
+  // Connector should NOT have been called (the quorum could not be proven from the audit log)
   expect(fakeConnector.call).not.toHaveBeenCalled();
 
   // Run should be in failed state
