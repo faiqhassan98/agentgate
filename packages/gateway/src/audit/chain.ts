@@ -78,6 +78,12 @@ export interface ChainedEvent extends AuditEventFields {
   hmacKeyId: string;
   createdAt: string; // ISO-8601, fixed before hashing
   hashVersion: number;
+  /**
+   * Set only by chainedEventFromRow, for a stored row that can't be read as an
+   * event (a time JavaScript can't represent, a seq_no beyond 2^53 - 1, ...).
+   * Such an event is never verified (eventHashProblem returns this).
+   */
+  unreadable?: string;
 }
 
 /** Exactly the fields covered by the HMAC. Same function for writing and verifying. */
@@ -150,11 +156,19 @@ export interface ChainVerifier {
  * The single per-event check: the chain verifier and receipt repair both use it.
  */
 export function eventHashProblem(e: ChainedEvent, keyRing: KeyRing<string>): string | null {
-  if (e.hashVersion !== 1) return `unknown hash_version ${e.hashVersion}`;
-  const key = keyRing.keys.get(e.hmacKeyId);
-  if (!key) return `unknown hmac_key_id '${e.hmacKeyId}'`;
-  const { eventHash, ...rest } = e;
-  if (hmacHex(key, hashedContent(rest)) !== eventHash) return 'event_hash mismatch (row altered)';
+  // Total: whatever a stored row holds, this returns a reason, never throws.
+  if (e.unreadable !== undefined) return e.unreadable;
+  if (e.hashVersion !== 1) return `unknown hash_version ${String(e.hashVersion).slice(0, 20)}`;
+  const key = typeof e.hmacKeyId === 'string' ? keyRing.keys.get(e.hmacKeyId) : undefined;
+  if (!key) return 'unknown hmac_key_id';
+  const { eventHash, unreadable: _u, ...rest } = e;
+  let content: string;
+  try {
+    content = hashedContent(rest);
+  } catch {
+    return 'the event cannot be canonicalized (non-finite number, too deep, or unsupported value)';
+  }
+  if (typeof eventHash !== 'string' || hmacHex(key, content) !== eventHash) return 'event_hash mismatch (row altered)';
   return null;
 }
 
@@ -170,15 +184,43 @@ export function linkProblem(prev: { seqNo: number; eventHash: string } | null, e
   return null;
 }
 
-/** An audit_events row (SELECT *) as the event that was hashed. */
+/**
+ * A timestamp from node-postgres as ISO-8601, or null if JavaScript can't
+ * represent it: 'infinity' and '-infinity' arrive as numbers, times past the
+ * Date range as an Invalid Date. Never throws.
+ */
+export function isoOrNull(v: unknown): string | null {
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString();
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? null : new Date(t).toISOString();
+  }
+  return null;
+}
+
+/** Placeholder createdAt of an unreadable row (never hashed: the row is never verified). */
+export const UNREADABLE_TIME = 'unreadable';
+
+/**
+ * An audit_events row (SELECT *) as the event that was hashed. Total: a row
+ * with a value that can't be read (see isoOrNull, or a seq_no outside the
+ * safe-integer range) comes back with `unreadable` set and never verifies.
+ * Other junk (non-finite numbers or deep nesting in jsonb, odd key IDs or hash
+ * versions) is caught by eventHashProblem.
+ */
 export function chainedEventFromRow(r: {
   seq_no: string | number; action_run_id: string | null; event_type: string; actor_id: string;
   tool_name: string; payload_hash: string; payload_redacted: unknown; metadata: unknown;
   prev_event_hash: string; event_hash: string; hmac_key_id: string; created_at: Date | string;
   hash_version: number;
 }): ChainedEvent {
+  const problems: string[] = [];
+  const seqNo = Number(r.seq_no);
+  if (!Number.isSafeInteger(seqNo)) problems.push('seq_no is outside the safe integer range');
+  const createdAt = isoOrNull(r.created_at);
+  if (createdAt === null) problems.push('created_at is not a representable time');
   return {
-    seqNo: Number(r.seq_no),
+    seqNo: Number.isFinite(seqNo) ? seqNo : -1,
     actionRunId: r.action_run_id,
     eventType: r.event_type,
     actorId: r.actor_id,
@@ -189,8 +231,9 @@ export function chainedEventFromRow(r: {
     prevEventHash: r.prev_event_hash,
     eventHash: r.event_hash,
     hmacKeyId: r.hmac_key_id,
-    createdAt: new Date(r.created_at).toISOString(),
+    createdAt: createdAt ?? UNREADABLE_TIME,
     hashVersion: r.hash_version,
+    ...(problems.length > 0 ? { unreadable: problems.join('; ') } : {}),
   };
 }
 

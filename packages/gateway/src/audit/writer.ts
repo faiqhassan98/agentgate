@@ -1,24 +1,67 @@
 import type { PoolClient } from 'pg';
 import type { KeyRing } from '../config';
 import type { Clock } from '../clock';
-import { AuditEventInput, ChainedEvent, chainEvent, chainedEventFromRow } from './chain';
+import { AuditEventInput, ChainedEvent, chainEvent, chainedEventFromRow, eventHashProblem } from './chain';
+import { alertOnce } from './alerts';
+
+type EventRow = Parameters<typeof chainedEventFromRow>[0];
 import { assertJsonbSafe } from './jsonbSafe';
 import { SafeMessageError } from '../logging/safeError';
+
+/**
+ * How far ahead of DB time a new event may be stamped to keep created_at
+ * non-decreasing after a verified event (a small step back of the database
+ * clock). The database refuses created_at more than 2 seconds ahead
+ * (migration 026), so this must stay below that.
+ */
+export const MAX_FOLLOW_AHEAD_MS = 1_000;
+
+/** What eventTimeAfter decided, and the alert to raise (if any). */
+export interface EventTime {
+  at: Date;
+  alert?: { step: 'audit_head_time_unverified' | 'audit_clock_skew'; seqNo: number; detail: string };
+}
+
+/**
+ * Pure: the time to stamp the next events with. DB time, unless the head
+ * event is VERIFIED (its own HMAC) and at most MAX_FOLLOW_AHEAD_MS ahead of
+ * DB time, in which case its time (created_at never goes backwards for a
+ * small clock step). Time is never taken from an unverified row: any role
+ * that can insert one could otherwise pick the time genuine events are signed
+ * with (an approval that stays young, a decision after its TTL). A verified
+ * head further ahead means the database clock stepped back by more than that:
+ * DB time, and an alert.
+ */
+export function eventTimeAfter(dbNow: Date, head: ChainedEvent | null, keyRing: KeyRing<string>): EventTime {
+  if (head === null) return { at: dbNow };
+  const why = eventHashProblem(head, keyRing);
+  if (why !== null) {
+    return { at: dbNow, alert: { step: 'audit_head_time_unverified', seqNo: head.seqNo, detail: why } };
+  }
+  const prev = Date.parse(head.createdAt);
+  if (!(prev > dbNow.getTime())) return { at: dbNow };
+  if (prev - dbNow.getTime() <= MAX_FOLLOW_AHEAD_MS) return { at: new Date(prev) };
+  return {
+    at: dbNow,
+    alert: { step: 'audit_clock_skew', seqNo: head.seqNo, detail: `the head event is ${Math.round((prev - dbNow.getTime()) / 1000)}s ahead of database time` },
+  };
+}
 
 /**
  * Acquires the chain-head FOR UPDATE lock once, computes all HMAC chain links in
  * memory, inserts all rows in a single statement, and updates the head once.
  *
- * Timestamp strategy (DB is the single time authority):
- *   - Production (clock not provided): reads clock_timestamp() in the SAME
- *     statement as the FOR UPDATE so the time is captured while holding the lock.
- *     Monotonic clamp: if the previous event's created_at is LATER than db_now
- *     (NTP step-back), the batch is stamped with that previous time instead,
- *     preserving non-decreasing created_at order across the chain.
+ * Timestamp (the database is the single time authority):
+ *   - Production (clock not provided): clock_timestamp() read after the lock is
+ *     held, adjusted only by eventTimeAfter (a verified head event at most
+ *     MAX_FOLLOW_AHEAD_MS ahead). An unverified or unreadable head row is
+ *     ignored for time and reported (security alert, once per row).
  *   - Tests (clock provided): clock.now() is called AFTER the lock query returns,
  *     preserving the invariant that spy-clock tests can verify — the timestamp is
- *     always taken after the chain-head lock is acquired.
+ *     always taken after the chain-head lock is acquired. The database refuses a
+ *     created_at that is not finite or more than 2 s ahead, injected or not.
  *
+ * No value in the head row (or its event) makes this throw.
  * An empty inputs array is a no-op: the lock is never taken.
  */
 export async function batchFlush(
@@ -34,14 +77,8 @@ export async function batchFlush(
     assertJsonbSafe(input.metadata);
   }
 
-  const { rows } = await client.query<{
-    seq_no: string; event_hash: string;
-    db_now: Date; prev_created_at: Date | null;
-  }>(
-    `SELECT h.seq_no, h.event_hash,
-            clock_timestamp() AS db_now,
-            (SELECT created_at FROM audit_events WHERE seq_no = h.seq_no) AS prev_created_at
-     FROM audit_chain_head h WHERE h.id = 1 FOR UPDATE`,
+  const { rows } = await client.query<{ seq_no: string; event_hash: string }>(
+    'SELECT h.seq_no, h.event_hash FROM audit_chain_head h WHERE h.id = 1 FOR UPDATE',
   );
   if (rows.length !== 1) throw new SafeMessageError('audit_chain_head missing — run migrations');
   const headRow = rows[0]!; // length checked above
@@ -52,10 +89,22 @@ export async function batchFlush(
     // tests can verify the timestamp is taken after the FOR UPDATE.
     now = clock.now();
   } else {
-    // Production path: use DB wall-clock, clamped to prevent NTP step-backs.
-    const dbNow = headRow.db_now;
-    const prevCreatedAt = headRow.prev_created_at;
-    now = prevCreatedAt && prevCreatedAt > dbNow ? prevCreatedAt : dbNow;
+    // Production path: DB time, read with the lock held, and the head event (if any).
+    const { rows: t } = await client.query<EventRow & { db_now: Date }>(
+      `SELECT clock_timestamp() AS db_now, e.*
+         FROM (SELECT 1) one LEFT JOIN audit_events e ON e.seq_no = $1::bigint`,
+      [headRow.seq_no],
+    );
+    const r = t[0]!;
+    const head = r.seq_no === null || r.seq_no === undefined ? null : chainedEventFromRow(r);
+    const decided = eventTimeAfter(r.db_now, head, keyRing);
+    if (decided.alert) {
+      alertOnce(`t:${decided.alert.step}:${decided.alert.seqNo}`, { ...decided.alert },
+        decided.alert.step === 'audit_clock_skew'
+          ? 'audit writer: the last event is far ahead of database time (clock stepped back?); new events use database time'
+          : 'audit writer: the chain head event is not verified; its time is ignored (run verify-chain)');
+    }
+    now = decided.at;
   }
   let head = { seqNo: Number(headRow.seq_no), eventHash: headRow.event_hash };
   const events: ChainedEvent[] = [];

@@ -20,7 +20,7 @@ import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
 import { adminSeed } from './helpers/adminSeed';
 import { seedRun } from './helpers/seedRuns';
-import { insertRawEvent } from './helpers/receiptSeed';
+import { insertRawEvent, createIdentity, disableIdentity } from './helpers/receiptSeed';
 import { loadConfig, type GatewayConfig } from '../src/config';
 import type { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
@@ -48,7 +48,7 @@ function execConfig(over: Partial<ExecutorConfig> = {}): ExecutorConfig {
     payloadKeys: config.payloadKeys, auditHmacKeys: config.auditHmacKeys, redactionHmacKey: config.redactionHmacKey,
     retentionDays: config.retentionDays, circuitBreakerResetSecs: config.circuitBreakerResetSecs,
     resultRetentionHours: config.resultRetentionHours, identityMode: config.identityMode,
-    approverId: config.approverId, approvalExecutionWindowSecs: config.approvalExecutionWindowSecs, ...over,
+    approverId: config.approverId, executionWindowSecs: config.executionWindowSecs, ...over,
   };
 }
 
@@ -119,7 +119,7 @@ beforeAll(async () => {
   delete process.env.IDENTITY_TABLE_MODE;
   delete process.env.RECEIPT_SIGNING_KEYS;
   delete process.env.RECEIPT_SIGNING_ACTIVE_KEY_ID;
-  delete process.env.APPROVAL_EXECUTION_WINDOW_SECONDS;
+  delete process.env.EXECUTION_WINDOW_SECONDS;
   config = loadConfig();
   admin = new Pool({ connectionString: DB_URL, max: 10 });
   await resetAndMigrate(admin);
@@ -272,14 +272,29 @@ describe('refused: no call, failed with an audited reason, a security log', () =
 
   it('an approval older than the execution window (DB time from the approval event)', async () => {
     const run = await approvedRun({ clock: minutesAgo(20) }); // default window: 900 s
-    const lines = await expectRefused(run.id, 'approval_window', ReasonCode.EXECUTION_WINDOW_EXPIRED);
-    expect(lines.find(l => l['step'] === 'executor_approval_expired')).toMatchObject({ runId: run.id, correlationId: run.correlationId });
+    const lines = await expectRefused(run.id, 'execution_window', ReasonCode.EXECUTION_WINDOW_EXPIRED);
+    expect(lines.find(l => l['step'] === 'executor_window_expired')).toMatchObject({ runId: run.id, correlationId: run.correlationId });
+  });
+
+  it('an auto-allowed run left unclaimed for 3 days (DB time from the HMAC\'d executing event)', async () => {
+    const run = await seedRun(admin, config, { state: 'executing', toolName: 'test_read', actionClass: 'read', riskTier: 1, actorId: AGENT, clock: minutesAgo(3 * 24 * 60) });
+    // The row's own times say nothing (the app role can set updated_at): only the event counts.
+    await app.query('UPDATE action_runs SET updated_at = clock_timestamp() WHERE id = $1', [run.id]);
+    const lines = await expectRefused(run.id, 'execution_window', ReasonCode.EXECUTION_WINDOW_EXPIRED);
+    expect(lines.find(l => l['step'] === 'executor_window_expired')).toMatchObject({ runId: run.id });
+  });
+
+  it('an auto-allowed run inside the window still executes', async () => {
+    const run = await seedRun(admin, config, { state: 'executing', toolName: 'test_read', actionClass: 'read', riskTier: 1, actorId: AGENT, clock: minutesAgo(5), payload: { q: 'auto5' } });
+    const conn = recorder();
+    await execute(run.id, conn);
+    expect(conn.calls).toEqual([{ tool: 'test_read', payload: { q: 'auto5' } }]);
   });
 
   it('the same approval executes with a longer window', async () => {
     const run = await approvedRun({ clock: minutesAgo(20) });
     const conn = recorder();
-    await execute(run.id, conn, execConfig({ approvalExecutionWindowSecs: 3600 }));
+    await execute(run.id, conn, execConfig({ executionWindowSecs: 3600 }));
     expect(conn.calls).toHaveLength(1);
   });
 
@@ -296,6 +311,57 @@ describe('refused: no call, failed with an audited reason, a security log', () =
     } finally {
       await admin.query('UPDATE audit_binding_cutoff SET seq_no = 0 WHERE id = 1');
     }
+  });
+});
+
+describe('db identity mode: approvers', () => {
+  const db = () => execConfig({ identityMode: 'db' });
+  const approvedBy = (who: string, payload: Record<string, unknown>) => seedRun(admin, config, {
+    state: 'approved', toolName: 'test_read', actionClass: 'read', riskTier: 1, actorId: AGENT, approvedBy: who, payload,
+  });
+
+  async function refusedInDbMode(id: string): Promise<void> {
+    const conn = recorder();
+    await execute(id, conn, db());
+    expect(conn.calls).toEqual([]);
+    expect(await stateOf(id)).toMatchObject({ state: 'failed', reason: ReasonCode.AUDIT_PROOF_FAILED, check: 'approver_not_allowed' });
+  }
+
+  it('an active approver identity: executed', async () => {
+    await createIdentity(admin, config, 'db-appr-active');
+    const run = await approvedBy('db-appr-active', { q: 'db1' });
+    const conn = recorder();
+    await execute(run.id, conn, db());
+    expect(conn.calls).toEqual([{ tool: 'test_read', payload: { q: 'db1' } }]);
+  });
+
+  it('refused: the approver was disabled after approving (verified identity_disabled event)', async () => {
+    await createIdentity(admin, config, 'db-appr-later-disabled');
+    const run = await approvedBy('db-appr-later-disabled', { q: 'db2' });
+    await disableIdentity(admin, config, 'db-appr-later-disabled');
+    await refusedInDbMode(run.id);
+  });
+
+  it('refused: the identities row says disabled (the gateway role cannot write it), even without an event', async () => {
+    await createIdentity(admin, config, 'db-appr-row-disabled');
+    const run = await approvedBy('db-appr-row-disabled', { q: 'db3' });
+    await admin.query('UPDATE identities SET disabled_at = clock_timestamp() WHERE id = $1', ['db-appr-row-disabled']);
+    await refusedInDbMode(run.id);
+  });
+
+  it('refused: an approver with no verified identity_created event', async () => {
+    const run = await approvedBy('db-appr-never-created', { q: 'db4' });
+    await refusedInDbMode(run.id);
+  });
+
+  it('a junk (unverified) identity_disabled event for an active approver is ignored: executed', async () => {
+    await createIdentity(admin, config, 'db-appr-junk-disabled');
+    const run = await approvedBy('db-appr-junk-disabled', { q: 'db5' });
+    await insertRawEvent(app, { runId: null, type: 'identity_disabled', actor: 'db-appr-junk-disabled', tool: 'manage-identity',
+      payloadHash: '0'.repeat(64), metadata: { identity_id: 'db-appr-junk-disabled', role: 'approver' }, createdAt: new Date() });
+    const conn = recorder();
+    await execute(run.id, conn, db());
+    expect(conn.calls).toEqual([{ tool: 'test_read', payload: { q: 'db5' } }]);
   });
 });
 

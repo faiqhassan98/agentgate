@@ -6,6 +6,8 @@ import type { ReceiptKeyPair } from '../receipt/signer';
 import { batchFlush } from '../audit/writer';
 import { TERMINAL_STATES } from '../state-machine/machine';
 import { canonicalize } from '../audit/canonical';
+import { chainedEventFromRow, eventHashProblem, isoOrNull, UNREADABLE_TIME } from '../audit/chain';
+import { alertUnverified } from '../audit/alerts';
 import { SafeMessageError } from '../logging/safeError';
 import { ServiceUnavailableError, withClient } from '../db/pool';
 
@@ -24,6 +26,14 @@ export interface BundleAuditEvent {
   event_hash: string;
   created_at: string;
   hash_version: number;
+  /**
+   * Set when the gateway could not verify the event with its audit key (HMAC,
+   * key ID or hash version wrong, or a stored value it can't read). It was not
+   * written by the gateway; it stays in the window so the links can be checked.
+   */
+  unverified?: true;
+  /** The metadata could not be represented in the bundle (meta is null). */
+  meta_omitted?: true;
 }
 
 export interface EvidenceRun {
@@ -38,7 +48,11 @@ export interface EvidenceRun {
   ttl_expires_at: string | null;
   approved_by: string | null;
   execution_result: unknown | null;
+  /** The stored execution result could not be represented in the bundle (execution_result is null). */
+  execution_result_omitted?: true;
   receipt: StoredReceipt | null;
+  /** The stored receipt could not be represented in the bundle (receipt is null). */
+  receipt_omitted?: true;
   /** Full global chain window: all events in [max(1, first_own_seq−1) .. last_own_seq], including
    *  events from other concurrent runs interleaved in the global sequence. */
   audit_events: BundleAuditEvent[];
@@ -120,19 +134,8 @@ interface QuorumVoteDbRow {
   seq_no: string | null;
 }
 
-interface AuditEventDbRow {
-  action_run_id: string;
-  seq_no: string;
-  event_type: string;
-  actor_id: string | null;
-  tool_name: string;
-  payload_hash: string;
-  metadata: unknown | null;
-  prev_event_hash: string;
-  event_hash: string;
-  created_at: Date;
-  hash_version: number;
-}
+/** SELECT * from audit_events, as node-postgres returns it. */
+type AuditEventDbRow = Parameters<typeof chainedEventFromRow>[0] & { action_run_id: string };
 
 interface ReceiptDbRow {
   correlation_id: string;
@@ -162,6 +165,50 @@ function buildEmbeddedKeys(config: GatewayConfig): EmbeddedKey[] {
   });
 }
 
+/** Depth of an event object inside the signed bundle body: body > runs > run > audit_events > event. */
+const BUNDLE_EVENT_DEPTH = 4;
+/** Depth of a run's fields (execution_result, receipt) inside the bundle body. */
+const BUNDLE_RUN_FIELD_DEPTH = 3;
+
+/** True if `v` can be canonicalized (and so signed) at `depth` inside the bundle. Never throws. */
+function representable(v: unknown, depth: number): boolean {
+  try {
+    canonicalize(v, depth);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const text = (v: unknown): string => (typeof v === 'string' ? v : String(v));
+
+/**
+ * One audit_events row as a bundle event. Total: whatever the row holds, this
+ * returns an event the bundle can be signed with. An event that doesn't verify
+ * with the audit key (or can't be read) is marked unverified; a value that
+ * can't be represented is left out (meta null, meta_omitted).
+ */
+export function bundleEventFromRow(r: Parameters<typeof chainedEventFromRow>[0], auditKeys: KeyRing<string>): BundleAuditEvent {
+  const e = chainedEventFromRow(r);
+  const unverified = eventHashProblem(e, auditKeys) !== null;
+  const meta = r.metadata ?? null;
+  const metaOk = representable(meta, BUNDLE_EVENT_DEPTH + 1);
+  return {
+    seq_no: e.seqNo,
+    event_type: text(r.event_type),
+    actor_id: typeof r.actor_id === 'string' ? r.actor_id : null,
+    tool_name: text(r.tool_name),
+    payload_hash: text(r.payload_hash),
+    meta: metaOk ? meta : null,
+    prev_event_hash: text(r.prev_event_hash),
+    event_hash: text(r.event_hash),
+    created_at: e.createdAt,
+    hash_version: Number.isSafeInteger(r.hash_version) ? r.hash_version : 0,
+    ...(unverified ? { unverified: true as const } : {}),
+    ...(metaOk ? {} : { meta_omitted: true as const }),
+  };
+}
+
 interface RunWindow {
   window: BundleAuditEvent[];
   ownSeqNos: number[];
@@ -170,6 +217,7 @@ interface RunWindow {
 async function fetchAuditEvents(
   pool: Pool,
   runIds: string[],
+  auditKeys: KeyRing<string>,
 ): Promise<Map<string, RunWindow>> {
   if (runIds.length === 0) return new Map();
   const ph = runIds.map((_, i) => `$${i + 1}`).join(',');
@@ -226,26 +274,21 @@ async function fetchAuditEvents(
   }
 
   const { rows: windowRows } = await pool.query<AuditEventDbRow>(
-    `SELECT action_run_id, seq_no, event_type, actor_id, tool_name, payload_hash,
-            metadata, prev_event_hash, event_hash, created_at, hash_version
+    `SELECT *
      FROM audit_events
      WHERE ${conditions.join(' OR ')}
      ORDER BY seq_no ASC`,
     params,
   );
 
-  const toEvent = (r: AuditEventDbRow): BundleAuditEvent => ({
-    seq_no: Number(r.seq_no),
-    event_type: r.event_type,
-    actor_id: r.actor_id,
-    tool_name: r.tool_name,
-    payload_hash: r.payload_hash,
-    meta: r.metadata ?? null,
-    prev_event_hash: r.prev_event_hash,
-    event_hash: r.event_hash,
-    created_at: new Date(r.created_at).toISOString(),
-    hash_version: r.hash_version,
-  });
+  const toEvent = (r: AuditEventDbRow): BundleAuditEvent => {
+    const ev = bundleEventFromRow(r, auditKeys);
+    if (ev.unverified) {
+      const e = chainedEventFromRow(r);
+      alertUnverified('evidence_export', e, eventHashProblem(e, auditKeys) ?? 'unverified', r.action_run_id ?? undefined);
+    }
+    return ev;
+  };
 
   const allWindowEvents = windowRows.map(toEvent);
 
@@ -333,17 +376,24 @@ function buildEvidenceRun(
     risk_tier: run.risk_tier,
     current_state: run.current_state,
     payload_hash: run.payload_hash,
-    ttl_expires_at: run.ttl_expires_at ? run.ttl_expires_at.toISOString() : null,
+    ttl_expires_at: run.ttl_expires_at === null ? null : (isoOrNull(run.ttl_expires_at) ?? UNREADABLE_TIME),
     approved_by: run.approved_by,
-    execution_result: run.execution_result ?? null,
-    receipt,
+    execution_result: null,
+    receipt: null,
     audit_events: auditWindow,
     run_seq_nos: ownSeqNos,
   };
+  // The run row and the receipt are writable by the gateway's role: a value there that
+  // can't be signed is left out (and flagged), never allowed to break the export.
+  const result = run.execution_result ?? null;
+  if (representable(result, BUNDLE_RUN_FIELD_DEPTH)) base.execution_result = result;
+  else base.execution_result_omitted = true;
+  if (representable(receipt, BUNDLE_RUN_FIELD_DEPTH)) base.receipt = receipt;
+  else base.receipt_omitted = true;
   if (run.quorum_threshold > 1 && quorumVoteRows && quorumVoteRows.length > 0) {
     base.quorum_votes = quorumVoteRows.map(v => ({
       approver_id: v.approver_id,
-      voted_at: new Date(v.voted_at).toISOString(),
+      voted_at: isoOrNull(v.voted_at) ?? UNREADABLE_TIME,
       via: v.via,
       seq_no: v.seq_no !== null ? Number(v.seq_no) : 0,
     }));
@@ -414,7 +464,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       if (!(TERMINAL_STATES as ReadonlySet<string>).has(run.current_state)) return 'not_terminal';
 
       const [auditMap, receiptMap, quorumVotesMap] = await Promise.all([
-        fetchAuditEvents(pool, [run.id]),
+        fetchAuditEvents(pool, [run.id], config.auditHmacKeys),
         fetchReceipts(pool, [run.correlation_id]),
         run.quorum_threshold > 1 ? fetchQuorumVotes(pool, [run.id]) : Promise.resolve(new Map<string, QuorumVoteDbRow[]>()),
       ]);
@@ -463,7 +513,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
 
       const quorumRunIds = rows.filter(r => r.quorum_threshold > 1).map(r => r.id);
       const [auditMap, receiptMap, quorumVotesMap] = await Promise.all([
-        fetchAuditEvents(pool, rows.map(r => r.id)),
+        fetchAuditEvents(pool, rows.map(r => r.id), config.auditHmacKeys),
         fetchReceipts(pool, rows.map(r => r.correlation_id)),
         quorumRunIds.length > 0 ? fetchQuorumVotes(pool, quorumRunIds) : Promise.resolve(new Map<string, QuorumVoteDbRow[]>()),
       ]);

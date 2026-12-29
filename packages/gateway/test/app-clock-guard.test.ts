@@ -17,10 +17,12 @@ const ALLOWLIST: ReadonlyArray<string> = [
   // systemClock definition — the clock abstraction itself must be allowed to call new Date().
   'clock/index.ts:new Date()',
 
-  // Row-parsing in audit/chain.ts chainedEventFromRow (used by writer.ts loadChain, the
-  // verify-chain CLI and receipt repair) — pg returns created_at as a Date object; converting
-  // it to ISO 8601 is I/O parsing, not an app-clock call.
-  'audit/chain.ts:new Date(r.created_at)',
+  // Row-parsing in audit/chain.ts isoOrNull (used by chainedEventFromRow and every reader of
+  // stored timestamps) — a stored timestamp string to ISO 8601 is I/O parsing, not an app-clock call.
+  'audit/chain.ts:new Date(t)',
+  // The audit writer follows a VERIFIED previous event's stored created_at (at most 1 s ahead
+  // of DB time); parsing that stored time, not "now".
+  'audit/writer.ts:new Date(prev)',
 
   // Receipt writer — converting the DB-returned created_at timestamp to ISO 8601.
   // This is I/O parsing (pg returns a Date from TIMESTAMPTZ), not an app-clock call.

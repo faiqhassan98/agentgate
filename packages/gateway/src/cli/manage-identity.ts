@@ -25,7 +25,7 @@ import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { CLI_POOL_OPTIONS, isUnavailableError, withClient } from '../db/pool';
 import type { KeyRing } from '../config';
-import { GENESIS_HASH } from '../audit/chain';
+import { GENESIS_HASH, isoOrNull, UNREADABLE_TIME } from '../audit/chain';
 import { appendAuditEvent } from '../audit/writer';
 
 // ---------------------------------------------------------------------------
@@ -357,11 +357,12 @@ async function cmdList(client: PoolClient): Promise<void> {
     return;
   }
   for (const row of rows) {
-    const status = row.disabled_at
-      ? `disabled ${row.disabled_at.toISOString()}`
+    // A stored time JavaScript can't represent is printed as such, never thrown on.
+    const status = row.disabled_at !== null
+      ? `disabled ${isoOrNull(row.disabled_at) ?? UNREADABLE_TIME}`
       : row.in_rotation ? 'active (rotation pending)' : 'active';
     const name = row.display_name ? ` (${row.display_name})` : '';
-    process.stdout.write(`${row.id}${name}  role=${row.role}  ${status}  created=${row.created_at.toISOString()}\n`);
+    process.stdout.write(`${row.id}${name}  role=${row.role}  ${status}  created=${isoOrNull(row.created_at) ?? UNREADABLE_TIME}\n`);
   }
 }
 

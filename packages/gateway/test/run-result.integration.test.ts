@@ -45,7 +45,7 @@ function execConfig(overrides: Partial<ExecutorConfig> = {}): ExecutorConfig {
     resultRetentionHours:    config.resultRetentionHours,
     identityMode:            config.identityMode,
     approverId:              config.approverId,
-    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
+    executionWindowSecs: config.executionWindowSecs,
     ...overrides,
   };
 }

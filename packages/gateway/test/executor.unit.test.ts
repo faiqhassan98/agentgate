@@ -29,7 +29,7 @@ const baseConfig = {
   resultRetentionHours: 24,
   identityMode: 'env' as const,
   approverId: 'approver-001',
-  approvalExecutionWindowSecs: 900,
+  executionWindowSecs: 900,
 };
 
 // ---- The run's audit chain (the executor proves every run from it) ---------
@@ -136,6 +136,8 @@ function makeMockClient(runRow: Record<string, unknown> | null, queryLog: MockQu
         return { rows: near.length > 0 ? near : [{ seq_no: null, ...head }], rowCount: Math.max(near.length, 1) };
       }
       if (/FROM audit_chain_head/.test(t)) return chainHeadLock;
+      // The audit writer: DB time and the head event (none here).
+      if (/clock_timestamp\(\) AS db_now, e\.\*/.test(t)) return { rows: [{ db_now: new Date(), seq_no: null }], rowCount: 1 };
       if (/INSERT INTO audit_events/.test(t)) return auditRows;
       // recordOutcome: lock the run under this claim.
       if (/execution_claimed_at = \$2::timestamptz/.test(t)) return { rows: [{ current_state: 'executing' }], rowCount: 1 };

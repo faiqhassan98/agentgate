@@ -171,6 +171,8 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
         await client.query(`BEGIN ISOLATION LEVEL ${isolationLevel} READ ONLY`);
 
         const verifier = createChainVerifier(keyRing);
+        // Paged by the stored seq_no text: a value beyond 2^53 - 1 doesn't survive Number().
+        let lastSeqText = '0';
         let lastSeq = 0;
         let totalCount = 0;
         let pageNo = 0;
@@ -186,10 +188,10 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
                     payload_redacted, metadata, prev_event_hash, event_hash,
                     hmac_key_id, created_at, hash_version
              FROM audit_events
-             WHERE seq_no > $1
+             WHERE seq_no > $1::bigint
              ORDER BY seq_no
              LIMIT $2`,
-            [lastSeq, batch],
+            [lastSeqText, batch],
           );
           if (rows.length === 0) break;
 
@@ -201,6 +203,7 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
             return { exitCode: 1, output: JSON.stringify({ ok: false, brokenAtSeq: feedResult.brokenAtSeq, reason: feedResult.why }) };
           }
 
+          lastSeqText = String(rows[rows.length - 1]!.seq_no);
           lastSeq = page[page.length - 1]!.seqNo;
           totalCount += page.length;
           pageNo += 1;

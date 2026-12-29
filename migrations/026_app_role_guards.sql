@@ -35,6 +35,18 @@
 --     (a temporary table named audit_events would otherwise shadow the real
 --     one inside an unqualified trigger query). All functions here use
 --     schema-qualified names and a pinned search_path anyway.
+--  9. Poison values. No row the app role writes may carry a value a reader
+--     can't handle or a time it could lend to genuine events:
+--       audit_events: created_at finite and at most 2 seconds ahead of the
+--         database clock; seq_no within 1 .. 2^53 - 1 (JavaScript's exact
+--         integers; NOT VALID, old rows stay); metadata and payload_redacted
+--         nest fewer than 32 levels (the gateway writes at most 20) and hold
+--         no number outside the double range (1e400 would read as Infinity);
+--       audit_chain_head: seq_no within 0 .. 2^53 - 1;
+--       quorum_votes: voted_at finite and not ahead of the database clock;
+--       action_runs: every timestamp finite;
+--       identities: created_at / disabled_at finite (NOT VALID).
+--     Readers still cope with rows stored before this (src/audit/chain.ts).
 --
 -- Stop EVERY gateway instance before applying it: older gateway code writes
 -- run events without correlation_id, which the new constraint rejects.
@@ -418,6 +430,97 @@ $$;
 CREATE TRIGGER approval_receipts_insert_check
   BEFORE INSERT ON approval_receipts
   FOR EACH ROW EXECUTE FUNCTION chk_approval_receipts_insert();
+
+-- ---------------------------------------------------------------------------
+-- 9. Poison values
+-- ---------------------------------------------------------------------------
+ALTER TABLE audit_events
+  ADD CONSTRAINT chk_audit_events_seq_range CHECK (seq_no BETWEEN 1 AND 9007199254740991) NOT VALID;
+ALTER TABLE audit_chain_head
+  ADD CONSTRAINT chk_audit_chain_head_seq_range CHECK (seq_no BETWEEN 0 AND 9007199254740991);
+
+-- True if a jsonb value is safe for every reader: fewer than 32 levels of
+-- nesting, and no number a double can't hold. A value too deep even to walk
+-- raises "stack depth limit exceeded", which refuses the row as well.
+CREATE OR REPLACE FUNCTION audit_jsonb_ok(v jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+  SELECT v IS NULL OR NOT (
+    jsonb_path_exists(v, 'strict $.**{32 to last}')
+    OR jsonb_path_exists(v, 'strict $.** ? (@.type() == "number" && (@ > 1.7976931348623157e308 || @ < -1.7976931348623157e308))')
+  )
+$$;
+
+CREATE OR REPLACE FUNCTION chk_audit_events_insert()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  -- The writer stamps DB time, or a verified previous event's time at most 1 s ahead.
+  IF NOT COALESCE(isfinite(NEW.created_at), false)
+     OR NEW.created_at > clock_timestamp() + interval '2 seconds'
+  THEN
+    RAISE EXCEPTION 'audit_events: created_at must be a finite time, at most 2 seconds ahead of the database clock'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  IF NOT public.audit_jsonb_ok(NEW.metadata) OR NOT public.audit_jsonb_ok(NEW.payload_redacted) THEN
+    RAISE EXCEPTION 'audit_events: metadata and payload_redacted must nest fewer than 32 levels and hold only finite numbers'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER audit_events_insert_check
+  BEFORE INSERT ON audit_events
+  FOR EACH ROW EXECUTE FUNCTION chk_audit_events_insert();
+
+CREATE OR REPLACE FUNCTION chk_quorum_votes_insert()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  IF NOT COALESCE(isfinite(NEW.voted_at), false) OR NEW.voted_at > clock_timestamp() + interval '2 seconds' THEN
+    RAISE EXCEPTION 'quorum_votes: voted_at must be a finite time, not ahead of the database clock'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER quorum_votes_insert_check
+  BEFORE INSERT ON quorum_votes
+  FOR EACH ROW EXECUTE FUNCTION chk_quorum_votes_insert();
+
+CREATE OR REPLACE FUNCTION chk_action_runs_finite_times()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  IF NOT (COALESCE(isfinite(NEW.created_at), true)
+      AND COALESCE(isfinite(NEW.updated_at), true)
+      AND COALESCE(isfinite(NEW.ttl_expires_at), true)
+      AND COALESCE(isfinite(NEW.retention_delete_at), true)
+      AND COALESCE(isfinite(NEW.terminal_at), true)
+      AND COALESCE(isfinite(NEW.execution_claimed_at), true)
+      AND COALESCE(isfinite(NEW.result_expires_at), true))
+  THEN
+    RAISE EXCEPTION 'action_runs: every timestamp must be finite (run %)', NEW.id
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trig_action_runs_finite_times
+  BEFORE INSERT OR UPDATE ON action_runs
+  FOR EACH ROW EXECUTE FUNCTION chk_action_runs_finite_times();
+
+ALTER TABLE identities
+  ADD CONSTRAINT chk_identities_finite
+  CHECK (isfinite(created_at) AND (disabled_at IS NULL OR isfinite(disabled_at)))
+  NOT VALID;
 
 -- ---------------------------------------------------------------------------
 -- 8. No object creation by the gateway's roles

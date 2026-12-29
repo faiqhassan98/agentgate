@@ -29,8 +29,8 @@ export interface ExecutorConfig {
   /** Who may approve (the proof checks every approver). */
   identityMode: GatewayConfig['identityMode'];
   approverId: string;
-  /** An approval older than this (DB time from its audit event) is not executed. */
-  approvalExecutionWindowSecs: number;
+  /** An approval or auto-allow older than this (DB time from its audit event) is not executed. */
+  executionWindowSecs: number;
 }
 
 /**
@@ -315,24 +315,78 @@ async function recordOrQueue(
 }
 
 /**
+ * An unexpected error on one run (in the claim transaction, already rolled
+ * back). A transaction conflict (SQLSTATE class 40) only skips the run for a
+ * moment. Anything else is logged and the run failed closed in a transaction of
+ * its own: NOT_EXECUTED, audited, the connector not called. If even that fails,
+ * the run is skipped for RUN_QUARANTINE_MS. Rethrows only an unavailable database.
+ */
+async function isolateRun(
+  pool: Pool, config: ExecutorConfig, runId: string, err: unknown, failedIds: string[], skip: SkipRun,
+): Promise<void> {
+  failedIds.push(runId); // not again in this poll, whatever happens below
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && code.startsWith('40')) {
+    skip(runId, RUN_CONFLICT_SKIP_MS);
+    logger.warn({ step: 'executor_run_conflict', runId, code }, 'executor: transaction conflict on this run; trying it again shortly');
+    return;
+  }
+  logger.error({ step: 'executor_run_error', runId, err },
+    'executor: unexpected error on this run; failing it closed (connector not called)');
+  try {
+    await withClient(pool, async c => {
+      try {
+        await c.query('BEGIN');
+        const { rows } = await c.query<{ id: string }>(
+          `SELECT id FROM action_runs
+            WHERE id = $1 AND (current_state = 'approved' OR (current_state = 'executing' AND execution_claimed_at IS NULL))
+            FOR UPDATE SKIP LOCKED`,
+          [runId],
+        );
+        if (rows[0]) {
+          const r = await applyEventTx(
+            c, runId,
+            { type: 'execution_failed', error: 'unexpected executor error; connector not called' },
+            config,
+            { source: 'executor', reason: ReasonCode.NOT_EXECUTED, check: 'executor_error' },
+            undefined, undefined,
+            ReasonCode.NOT_EXECUTED,
+          );
+          if (!r.ok) throw new SafeMessageError('executor: could not fail the run closed', { reason: r.reason });
+        }
+        await c.query('COMMIT');
+      } catch (e) {
+        try { await c.query('ROLLBACK'); } catch { /* ignore */ }
+        throw e;
+      }
+    });
+  } catch (e2) {
+    if (isUnavailableError(e2)) throw e2;
+    skip(runId, RUN_QUARANTINE_MS);
+    logger.error({ step: 'executor_run_quarantined', runId, skip_ms: RUN_QUARANTINE_MS, err: e2 },
+      'executor: could not fail the run closed either; skipping it for a while');
+  }
+}
+
+/**
  * The run could not be proven: record it as failed (audited, in the claim
  * transaction) and log it. The connector is not called.
  */
 async function refuseUnproven(
   client: PoolClient, config: ExecutorConfig, row: LockedRow, check: ProofCheck, detail: string,
 ): Promise<void> {
-  const expired = check === 'approval_window';
+  const expired = check === 'execution_window';
   const reason = expired ? ReasonCode.EXECUTION_WINDOW_EXPIRED : ReasonCode.AUDIT_PROOF_FAILED;
   if (expired) {
-    logger.warn({ step: 'executor_approval_expired', runId: row.id, correlationId: row.correlation_id, detail },
-      'executor: the approval is older than the execution window; connector not called');
+    logger.warn({ step: 'executor_window_expired', runId: row.id, correlationId: row.correlation_id, detail },
+      'executor: the approval or auto-allow is older than the execution window; connector not called');
   } else {
     logger.error({ step: 'executor_proof_refused', security: true, runId: row.id, correlationId: row.correlation_id, check, detail },
       'executor: the run could not be proven from the audit log; connector not called');
   }
   await applyEventTx(
     client, row.id,
-    { type: 'execution_failed', error: expired ? 'approval older than the execution window' : 'not proven from the audit log' },
+    { type: 'execution_failed', error: expired ? 'authorisation older than the execution window' : 'not proven from the audit log' },
     config,
     { source: 'executor', reason, check },
     undefined, undefined,
@@ -340,11 +394,24 @@ async function refuseUnproven(
   );
 }
 
+/** A run that hit a transaction conflict (SQLSTATE class 40) is skipped this long, then tried again. */
+export const RUN_CONFLICT_SKIP_MS = 5_000;
+/** A run that hit an unexpected error and could not even be failed closed is skipped this long. */
+export const RUN_QUARANTINE_MS = 5 * 60_000;
+
+/** Tells the caller to skip a run for `ms` (the executor loop keeps the list across polls). */
+export type SkipRun = (runId: string, ms: number) => void;
+
 /**
  * Claims and runs one action run.
  * Returns true if a run was found and processed, false if the queue was empty.
  * Outcomes that could not be recorded because the database went away are put
  * on `queue` (and the error is rethrown); the executor loop records them later.
+ *
+ * Each run is isolated: an unexpected error on the run found (anything but an
+ * unavailable database) is logged and the run is failed closed (NOT_EXECUTED,
+ * audited; the connector is not called), or, if even that fails, skipped via
+ * `skip`. It never propagates, so one run can't stop the others.
  * Exported for direct use in tests.
  */
 export async function claimAndRun(
@@ -354,9 +421,14 @@ export async function claimAndRun(
   connector: GitHubConnector,
   failedIds: string[] = [],
   queue: OutcomeQueue = new OutcomeQueue(),
+  skip: SkipRun = () => undefined,
 ): Promise<boolean> {
   // --- Phase 1: claim ---
-  const claimed = await withClient(pool, async (client): Promise<{ run: ClaimedRun; payload: unknown; claimedAt: string } | 'done' | 'empty'> => {
+  let foundId: string | null = null;
+  let commitUnknown = false;
+  let claimed: { run: ClaimedRun; payload: unknown; claimedAt: string } | 'done' | 'empty';
+  try {
+    claimed = await withClient(pool, async (client): Promise<{ run: ClaimedRun; payload: unknown; claimedAt: string } | 'done' | 'empty'> => {
     try {
       await client.query('BEGIN');
 
@@ -368,6 +440,7 @@ export async function claimAndRun(
         await client.query('ROLLBACK');
         return 'empty';
       }
+      foundId = row.id;
 
       // The gate. On this transaction's client, with the row locked: prove from the
       // HMAC-verified audit chain that this exact run is authorised now. Nothing the
@@ -375,7 +448,7 @@ export async function claimAndRun(
       const { rows: nowRows } = await client.query<{ now: Date }>('SELECT clock_timestamp() AS now');
       const proof = await attempt(() => proveExecution(
         client, config.auditHmacKeys,
-        { identityMode: config.identityMode, approverId: config.approverId, approvalWindowSecs: config.approvalExecutionWindowSecs },
+        { identityMode: config.identityMode, approverId: config.approverId, executionWindowSecs: config.executionWindowSecs },
         row, row.current_state, nowRows[0]!.now,
       ));
       if (!proof.ok) {
@@ -503,6 +576,7 @@ export async function claimAndRun(
           kind: 'not_executed', runId: run.id, claimedAt,
           reason: ReasonCode.NOT_EXECUTED, error: 'claim commit outcome unknown; connector not called',
         });
+        commitUnknown = true;
         throw err;
       }
       return { run, payload, claimedAt };
@@ -510,7 +584,14 @@ export async function claimAndRun(
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
-  });
+    });
+  } catch (err) {
+    // Not about one run (nothing found yet), the database is unavailable, or the claim's
+    // outcome is queued: the loop handles those as before.
+    if (foundId === null || commitUnknown || isUnavailableError(err)) throw err;
+    await isolateRun(pool, config, foundId, err, failedIds, skip);
+    return true;
+  }
   if (claimed === 'empty') return false;
   if (claimed === 'done') return true;
   const { run, payload, claimedAt } = claimed;
@@ -541,7 +622,16 @@ export async function claimAndRun(
   }
 
   // --- Phase 2: call connector (no database connection is held) ---
-  const result = await connector.call(run.toolName, payload);
+  let result: ConnectorResult;
+  try {
+    result = await connector.call(run.toolName, payload);
+  } catch (err) {
+    // A connector must return, not throw. The call may have reached the service:
+    // record it like a transient failure (a side-effecting call becomes outcome_unknown).
+    logger.error({ step: 'executor_connector_threw', runId: run.id, err },
+      'executor: the connector threw instead of returning a result; recorded as a transient failure');
+    result = { ok: false, transient: true, message: 'connector error' };
+  }
 
   // --- Phase 3: record outcome ---
   await recordOrQueue(pool, config, catalog, queue, { kind: 'result', run, claimedAt, result });

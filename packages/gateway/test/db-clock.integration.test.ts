@@ -101,7 +101,7 @@ const svcConfig: GatewayConfig = {
   executorBatchSize: 5,
   circuitBreakerResetSecs: 300,
   resultRetentionHours: 24,
-  approvalExecutionWindowSecs: 900,
+  executionWindowSecs: 900,
   executorEnabled: false,
   tier3ApprovalQuorum: 1,
 };
@@ -121,11 +121,14 @@ afterAll(async () => {
 // 1. Monotonic clamp
 // ---------------------------------------------------------------------------
 
-test('monotonic clamp: batch stamped after a future-dated head does not go backwards', async () => {
-  // Seed an audit event 1 hour in the future using batchFlush with a future clock,
-  // so the HMAC chain is valid. Then flush without a clock (production path) and
-  // verify the new event is clamped to >= the future seed's timestamp.
-  const futureDate = new Date(Date.now() + 3_600_000); // +1 hour
+test('monotonic clamp: batch stamped after a slightly future-dated verified head does not go backwards', async () => {
+  // Seed a verified audit event 0.8 s ahead of DB time (a small clock step back; the
+  // writer follows a verified head up to MAX_FOLLOW_AHEAD_MS = 1 s, the database refuses
+  // more than 2 s). Then flush without a clock (production path) and verify the new
+  // event is clamped to >= the seed's timestamp. A head further ahead, or an unverified
+  // one, is not followed at all: see poisonRows.integration.test.ts.
+  const { rows: nowRows } = await admin.query<{ now: Date }>('SELECT clock_timestamp() AS now');
+  const futureDate = new Date(nowRows[0]!.now.getTime() + 800);
   const futureClock: Clock = { now: () => futureDate };
 
   const c1 = await gw.connect();
@@ -178,7 +181,9 @@ test('monotonic clamp: batch stamped after a future-dated head does not go backw
 // ---------------------------------------------------------------------------
 
 test('injected Clock.now() wins over DB time when explicitly provided', async () => {
-  const fixedTs = new Date('2030-01-01T00:00:00.000Z');
+  // In the past: the database refuses a created_at more than 2 s ahead of its clock
+  // (migration 026), injected or not.
+  const fixedTs = new Date('2020-01-01T00:00:00.000Z');
   const injectedClock: Clock = { now: () => fixedTs };
 
   const c = await gw.connect();

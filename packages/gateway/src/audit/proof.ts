@@ -26,7 +26,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { KeyRing } from '../config';
 import { chainedEventFromRow, eventHashProblem, linkProblem, type ChainedEvent } from './chain';
 import { ReasonCode } from '../errors/codes';
-import { logger } from '../logger';
+import { alertOnce, alertUnverified, resetAuditAlerts_TEST_ONLY } from './alerts';
 import { SafeMessageError } from '../logging/safeError';
 import type { State } from '../state-machine/machine';
 
@@ -52,7 +52,7 @@ export type ProofCheck =
   | 'not_authorised'       // the audit log doesn't put the run in the state the row claims
   | 'replay'               // the run was already claimed for execution once
   | 'legacy'               // the authorising events predate correlation binding (migration 026)
-  | 'approval_window';     // the approval is older than APPROVAL_EXECUTION_WINDOW_SECONDS
+  | 'execution_window';    // the authorisation (approval or auto-allow) is older than EXECUTION_WINDOW_SECONDS
 
 export class ProofRefusal extends Error {
   constructor(readonly check: ProofCheck, readonly detail: string) {
@@ -89,19 +89,8 @@ const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
 // ── Alerts ───────────────────────────────────────────────────────────────────
 
-/** seq_no → already alerted, per process (a junk row is reported once, not on every poll). */
-const alerted = new Set<string>();
-const ALERT_MEMORY = 10_000;
-
 /** Test-only: forget which rows were reported. */
-export function resetProofAlerts_TEST_ONLY(): void { alerted.clear(); }
-
-function alertOnce(key: string, fields: Record<string, unknown>, msg: string): void {
-  if (alerted.has(key)) return;
-  if (alerted.size >= ALERT_MEMORY) alerted.clear();
-  alerted.add(key);
-  logger.error({ security: true, ...fields }, msg);
-}
+export function resetProofAlerts_TEST_ONLY(): void { resetAuditAlerts_TEST_ONLY(); }
 
 // ── Chain checks ─────────────────────────────────────────────────────────────
 
@@ -142,8 +131,7 @@ export class ChainProof {
     for (const e of events) {
       const why = eventHashProblem(e, this.keys);
       if (why === null) { out.push(e); continue; }
-      alertOnce(`u:${e.seqNo}`, { step: 'audit_event_unverified', site: this.site.step, runId: this.site.runId, seqNo: e.seqNo, eventType: e.eventType, detail: why },
-        'audit event with an invalid HMAC ignored (not written by the gateway); run verify-chain');
+      alertUnverified(this.site.step, e, why, this.site.runId);
     }
     return out;
   }
@@ -413,6 +401,7 @@ export interface ProvenDecision {
 export async function proveDecisionEvent(
   db: Queryable, chain: ChainProof, policy: ApproverPolicy,
   proposal: ProvenProposal, verified: readonly ChainedEvent[], d: ChainedEvent, cutoff: number,
+  opts: { stillActive?: boolean } = {},
 ): Promise<ProvenDecision> {
   if (d.actionRunId !== proposal.runId) refuse('decision', `audit event #${d.seqNo} belongs to another run`);
   const dm = metaOf(d);
@@ -447,7 +436,7 @@ export async function proveDecisionEvent(
 
   const acts = [...votes.map(v => ({ id: v.actorId, seqNo: v.seqNo })), { id: d.actorId, seqNo: d.seqNo }];
   for (const a of acts) if (a.id === proposal.actorId) refuse('self_approval', `approver '${a.id}' proposed this run`);
-  await checkApproversAllowed(db, chain, policy, acts);
+  await checkApproversAllowed(db, chain, policy, acts, opts);
   await chain.neighbours([proposal.event, ...votes, d]);
   return { decision, event: d, approverId: d.actorId, approverIds: voters };
 }
@@ -459,6 +448,8 @@ export async function proveDecisionEvent(
  */
 export async function checkApproversAllowed(
   db: Queryable, chain: ChainProof, policy: ApproverPolicy, acts: Array<{ id: string; seqNo: number }>,
+  /** Executor: also refuse an approver disabled at any time since (verified event, or the identities row). */
+  opts: { stillActive?: boolean } = {},
 ): Promise<void> {
   if (policy.identityMode === 'env') {
     for (const a of acts) {
@@ -467,8 +458,8 @@ export async function checkApproversAllowed(
     return;
   }
   const ids = [...new Set(acts.map(a => a.id))];
-  const { rows: idRows } = await db.query<{ id: string; role: string }>(
-    'SELECT id, role FROM public.identities WHERE id = ANY($1::text[])', [ids]);
+  const { rows: idRows } = await db.query<{ id: string; role: string; disabled: boolean }>(
+    'SELECT id, role, (disabled_at IS NOT NULL) AS disabled FROM public.identities WHERE id = ANY($1::text[])', [ids]);
   const { rows: evRows } = await db.query<EventRow>(
     `SELECT * FROM public.audit_events
       WHERE action_run_id IS NULL AND event_type IN ('identity_created', 'identity_disabled')
@@ -483,6 +474,13 @@ export async function checkApproversAllowed(
       && metaOf(e)['identity_id'] === a.id);
     if (!row || row.role !== 'approver' || !created || disabled) {
       refuse('approver_not_allowed', `'${a.id}' was not an active approver identity at audit event #${a.seqNo}`);
+    }
+    if (opts.stillActive) {
+      // The identities row is read-only for the gateway's roles: when it says disabled, it is.
+      const since = idEvents.find(e => e.eventType === 'identity_disabled' && metaOf(e)['identity_id'] === a.id);
+      if (row.disabled || since) {
+        refuse('approver_not_allowed', `approver '${a.id}' has been disabled since approving${since ? ` (audit event #${since.seqNo})` : ''}`);
+      }
     }
     await chain.neighbours([created]);
   }
@@ -513,15 +511,17 @@ export interface ProvenExecution {
  *  3. The verified events form a legal lifecycle ending in rowState (lifecycle, not_authorised).
  *  4. Every bound event names the row's correlation_id (correlation_id).
  *  5. approved: the approval is a proven decision (see proveDecisionEvent), made
- *     after the cutoff, by the approver the row names, and younger than the
- *     execution window by DB time (approval_window).
+ *     after the cutoff, by the approver the row names, every approver still
+ *     active (db mode: no identity_disabled since, approver_not_allowed).
  *     executing: the transition came straight from the proposal, by policy, with
  *     every verdict 'allow' (not_authorised).
+ *  6. The authorising event (approval or auto-allow) is younger than the
+ *     execution window, by DB time against its HMAC'd created_at (execution_window).
  */
 export async function proveExecution(
   client: PoolClient,
   keys: KeyRing<string>,
-  policy: ApproverPolicy & { approvalWindowSecs: number },
+  policy: ApproverPolicy & { executionWindowSecs: number },
   row: RunRow & { approved_by: string | null },
   rowState: 'approved' | 'executing',
   dbNow: Date,
@@ -545,14 +545,18 @@ export async function proveExecution(
   const last = life.steps[life.steps.length - 1]!;
   if (last.seqNo <= cutoff) refuse('legacy', `the authorising event #${last.seqNo} predates correlation binding (migration 026)`);
 
+  const checkWindow = (what: string): void => {
+    const ageMs = dbNow.getTime() - Date.parse(last.createdAt);
+    if (ageMs > policy.executionWindowSecs * 1000) {
+      refuse('execution_window', `the ${what} (audit event #${last.seqNo}) is ${Math.round(ageMs / 1000)}s old; the window is ${policy.executionWindowSecs}s`);
+    }
+  };
+
   if (rowState === 'approved') {
-    const decision = await proveDecisionEvent(client, chain, policy, proposal, verified, last, cutoff);
+    const decision = await proveDecisionEvent(client, chain, policy, proposal, verified, last, cutoff, { stillActive: true });
     if (decision.decision !== 'approved') refuse('not_authorised', 'the last decision is not an approval');
     if (row.approved_by !== decision.approverId) refuse('decision', 'the run row names another approver than the approval event');
-    const ageMs = dbNow.getTime() - Date.parse(last.createdAt);
-    if (ageMs > policy.approvalWindowSecs * 1000) {
-      refuse('approval_window', `the approval (audit event #${last.seqNo}) is ${Math.round(ageMs / 1000)}s old; the window is ${policy.approvalWindowSecs}s`);
-    }
+    checkWindow('approval');
     return { proposal, authorisation: { kind: 'approval', decision }, authorisedBySeq: last.seqNo };
   }
 
@@ -566,6 +570,7 @@ export async function proveExecution(
       || !verdicts.every(v => typeof v === 'object' && v !== null && (v as Record<string, unknown>)['outcome'] === 'allow')) {
     refuse('not_authorised', 'the auto-allow event does not record an all-allow policy verdict');
   }
+  checkWindow('auto-allow');
   await chain.neighbours([proposal.event, last]);
   return { proposal, authorisation: { kind: 'auto_allow', event: last }, authorisedBySeq: last.seqNo };
 }

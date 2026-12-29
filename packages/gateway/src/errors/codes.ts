@@ -29,7 +29,7 @@ export enum ReasonCode {
   NOT_EXECUTED = 'NOT_EXECUTED',
   /** The executor could not prove from the HMAC-verified audit chain that the run was authorised; the connector was not called. */
   AUDIT_PROOF_FAILED = 'AUDIT_PROOF_FAILED',
-  /** The approval is older than APPROVAL_EXECUTION_WINDOW_SECONDS (DB time from the approval event); the connector was not called. */
+  /** The approval or auto-allow is older than EXECUTION_WINDOW_SECONDS (DB time from its HMAC'd event); the connector was not called. */
   EXECUTION_WINDOW_EXPIRED = 'EXECUTION_WINDOW_EXPIRED',
   IDEMPOTENCY_KEY_REQUIRED = 'IDEMPOTENCY_KEY_REQUIRED',
   IDEMPOTENCY_KEY_INVALID = 'IDEMPOTENCY_KEY_INVALID',

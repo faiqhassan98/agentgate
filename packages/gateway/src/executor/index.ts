@@ -36,6 +36,8 @@ export function createExecutor(
   let delay = config.executorPollMs;
   let unavailableSince: number | null = null;
   const queue = new OutcomeQueue();
+  /** Runs to leave alone until the given time (performance.now()): see claimAndRun's isolation. */
+  const skipped = new Map<string, number>();
 
   /** Backs off while the database is unavailable; one log line when that starts and one when it ends. */
   function noteDatabase(available: boolean): void {
@@ -64,12 +66,16 @@ export function createExecutor(
     }
 
     // Process up to batchSize runs per poll cycle, sequentially to bound DB load.
-    const failedIds: string[] = [];
+    // A run that hit an unexpected error is skipped (this poll, and for a while after).
+    const now = performance.now();
+    for (const [id, until] of skipped) if (until <= now) skipped.delete(id);
+    const failedIds: string[] = [...skipped.keys()];
+    const skip = (id: string, ms: number): void => { skipped.set(id, performance.now() + ms); };
     let available = true;
     for (let i = 0; i < config.executorBatchSize; i++) {
       if (stopping) break;
       try {
-        const found = await claimAndRun(pool, config, catalog, connector, failedIds, queue);
+        const found = await claimAndRun(pool, config, catalog, connector, failedIds, queue, skip);
         if (!found) break;
       } catch (err) {
         if (isUnavailableError(err)) { available = false; break; }

@@ -23,7 +23,7 @@ const CFG = {
   resultRetentionHours: 24,
   identityMode: 'env' as const,
   approverId: 'loop-approver',
-  approvalExecutionWindowSecs: 900,
+  executionWindowSecs: 900,
   executorPollMs: 500,
   executorBatchSize: 5,
 };

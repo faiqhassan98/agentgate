@@ -1,7 +1,11 @@
 import express from 'express';
 import type { Pool } from 'pg';
 import { requireRole } from '../auth/middleware';
-import { AUDIT_EVENT_TYPES } from '../audit/chain';
+import { AUDIT_EVENT_TYPES, isoOrNull } from '../audit/chain';
+import { nestsWithin } from '../audit/jsonbSafe';
+
+/** Deeper stored jsonb is left out of /audit responses (the gateway writes at most 20 levels). */
+const AUDIT_JSON_MAX_DEPTH = 64;
 
 // Correlation ids are randomUUID() values. Fixed-length pattern, no unbounded quantifiers.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -163,6 +167,9 @@ export function auditRouter(pool: Pool): express.Router {
         ? encodeCursor(Number(page[page.length - 1]!.seq_no), order)
         : null;
 
+      // A stored value too deep to serialize is left out (flagged), never a failed page.
+      // Times JavaScript can't represent serialize as null.
+      const within = (v: unknown) => nestsWithin(v, AUDIT_JSON_MAX_DEPTH);
       res.status(200).json({
         events: page.map(r => ({
           seq_no:          Number(r.seq_no),
@@ -170,9 +177,11 @@ export function auditRouter(pool: Pool): express.Router {
           event_type:      r.event_type,
           actor_id:        r.actor_id,
           tool_name:       r.tool_name,
-          payload_redacted: r.payload_redacted ?? null,
-          metadata:        r.metadata ?? null,
-          created_at:      r.created_at,
+          payload_redacted: within(r.payload_redacted) ? r.payload_redacted ?? null : null,
+          metadata:        within(r.metadata) ? r.metadata ?? null : null,
+          ...(within(r.payload_redacted) ? {} : { payload_redacted_omitted: true }),
+          ...(within(r.metadata) ? {} : { metadata_omitted: true }),
+          created_at:      isoOrNull(r.created_at),
           // Chain links (HMAC outputs; the key stays outside the DB).
           event_hash:      r.event_hash,
           prev_event_hash: r.prev_event_hash,
@@ -236,7 +245,7 @@ export function auditRouter(pool: Pool): express.Router {
         head_seq_no:               headSeqNo,
         head_event_hash:           r.head_event_hash,
         head_event_type:           r.ev_event_type,
-        head_created_at:           r.ev_created_at,
+        head_created_at:           r.ev_created_at === null ? null : isoOrNull(r.ev_created_at),
         newest_seq_no:             newestSeqNo,
         head_matches_events_table: failedCheck === null,
         failed_check:              failedCheck,

@@ -417,7 +417,7 @@ it('Test 8: start_execution re-validates quorum — run with 0 votes in approved
     resultRetentionHours:    config.resultRetentionHours,
     identityMode:            config.identityMode,
     approverId:              config.approverId,
-    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
+    executionWindowSecs: config.executionWindowSecs,
   };
 
   // Find all OTHER approved runs so we can skip them and force the worker to claim only our run.

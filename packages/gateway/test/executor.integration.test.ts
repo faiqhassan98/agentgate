@@ -50,7 +50,7 @@ function execConfig() {
     resultRetentionHours:    config.resultRetentionHours,
     identityMode:            config.identityMode,
     approverId:              config.approverId,
-    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
+    executionWindowSecs: config.executionWindowSecs,
   };
 }
 

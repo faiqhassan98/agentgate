@@ -165,11 +165,12 @@ export interface GatewayConfig {
   /** Circuit breaker auto-reset cooldown in seconds (CIRCUIT_BREAKER_RESET_SECONDS, default 300). */
   circuitBreakerResetSecs: number;
   /**
-   * How long an approval stays executable, in seconds (APPROVAL_EXECUTION_WINDOW_SECONDS,
-   * default 900, range 60..86400). Measured with database time from the HMAC'd approval
-   * event; the executor refuses an older approval (EXECUTION_WINDOW_EXPIRED).
+   * How long an authorisation stays executable, in seconds (EXECUTION_WINDOW_SECONDS,
+   * default 900, range 60..86400): an approval, or a policy auto-allow. Measured with
+   * database time from the HMAC'd approval or executing event; the executor refuses
+   * an older one (EXECUTION_WINDOW_EXPIRED).
    */
-  approvalExecutionWindowSecs: number;
+  executionWindowSecs: number;
   /** Whether the executor is enabled (EXECUTOR_ENABLED, default true). */
   executorEnabled: boolean;
   /**
@@ -565,10 +566,14 @@ export function loadConfig(): GatewayConfig {
     throw new SafeMessageError('CIRCUIT_BREAKER_RESET_SECONDS must be a positive integer');
   }
 
-  const windowRaw = get('APPROVAL_EXECUTION_WINDOW_SECONDS');
-  const approvalExecutionWindowSecs = windowRaw ? Number(windowRaw) : 900;
-  if (!Number.isInteger(approvalExecutionWindowSecs) || approvalExecutionWindowSecs < 60 || approvalExecutionWindowSecs > 86400) {
-    throw new SafeMessageError('APPROVAL_EXECUTION_WINDOW_SECONDS must be an integer between 60 and 86400');
+  // Renamed: it now covers policy auto-allows too. Fail closed rather than ignore a security setting.
+  if (get('APPROVAL_EXECUTION_WINDOW_SECONDS') !== '') {
+    throw new SafeMessageError('APPROVAL_EXECUTION_WINDOW_SECONDS was renamed to EXECUTION_WINDOW_SECONDS (it now also applies to auto-allowed runs)');
+  }
+  const windowRaw = get('EXECUTION_WINDOW_SECONDS');
+  const executionWindowSecs = windowRaw ? Number(windowRaw) : 900;
+  if (!Number.isInteger(executionWindowSecs) || executionWindowSecs < 60 || executionWindowSecs > 86400) {
+    throw new SafeMessageError('EXECUTION_WINDOW_SECONDS must be an integer between 60 and 86400');
   }
 
   const executorEnabledRaw = get('EXECUTOR_ENABLED').toLowerCase();
@@ -669,7 +674,7 @@ export function loadConfig(): GatewayConfig {
     resultRetentionHours, publicUiUrl,
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,
-    githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, approvalExecutionWindowSecs, executorEnabled,
+    githubToken, executorPollMs, executorBatchSize, circuitBreakerResetSecs, executionWindowSecs, executorEnabled,
     receiptSigningKeys, slack, tier3ApprovalQuorum,
   };
 }

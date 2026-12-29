@@ -41,7 +41,7 @@ function execConfig() {
     retentionDays: config.retentionDays, circuitBreakerResetSecs: config.circuitBreakerResetSecs,
     resultRetentionHours: config.resultRetentionHours,
     identityMode: config.identityMode, approverId: config.approverId,
-    approvalExecutionWindowSecs: config.approvalExecutionWindowSecs,
+    executionWindowSecs: config.executionWindowSecs,
   };
 }
 

@@ -28,6 +28,7 @@ import { startGateway, waitFor, type GatewayProcess } from './helpers/gatewayPro
 import { loadConfig, makeKeyRing, type GatewayConfig } from '../src/config';
 import { runVerify } from '../src/cli/verify-chain';
 import { createIdentity, insertRawEvent } from './helpers/receiptSeed';
+import { adminSeed } from './helpers/adminSeed';
 
 jest.setTimeout(120_000);
 
@@ -291,5 +292,52 @@ describe('junk next to a genuine approval: alert, never refusal', () => {
     await sleep(1_500);
     expect(callsFor('head-tampered')).toBe(1);
     expect(logLines().some(l => l['step'] === 'audit_neighbour_invalid' && l['security'] === true)).toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('poison rows at the chain head', () => {
+  /** One statement: a junk row at head + 1 with the given created_at, and the head moved to it. */
+  const junkAtHead = (createdAt: string) => `
+    WITH h AS (SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE),
+         ins AS (
+           INSERT INTO audit_events (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
+             payload_redacted, metadata, prev_event_hash, event_hash, hmac_key_id, created_at, hash_version)
+           SELECT h.seq_no + 1, NULL, 'circuit_tripped', 'junk', 'junk', repeat('0', 64), NULL, '{}'::jsonb,
+                  h.event_hash, repeat('f', 64), 'k1', ${createdAt}, 1 FROM h
+           RETURNING seq_no)
+    UPDATE audit_chain_head SET seq_no = (SELECT seq_no FROM ins), event_hash = repeat('f', 64) WHERE id = 1`;
+
+  async function dbNowMs(): Promise<number> {
+    const { rows } = await admin.query<{ now: Date }>('SELECT clock_timestamp() AS now');
+    return rows[0]!.now.getTime();
+  }
+
+  it('created_at = infinity: refused for the app role; one already stored (owner) stops nothing: genuine runs execute once', async () => {
+    expect(await attempt(junkAtHead(`'infinity'::timestamptz`))).toMatch(/audit_events: created_at/);
+    await adminSeed(admin, junkAtHead(`'infinity'::timestamptz`));
+    for (const key of ['after-infinity-1', 'after-infinity-2']) {
+      const run = await proposePending(key);
+      expect((await approve(run)).status).toBe(200);
+      await waitFor(`${key} to be executed`, async () => (await stateOf(run.id)) === 'executed', 15_000);
+      expect(callsFor(key)).toBe(1);
+    }
+  });
+
+  it('created_at + 4 minutes: refused for the app role; one already stored lends no time: the approval is stamped with DB time', async () => {
+    expect(await attempt(junkAtHead(`clock_timestamp() + interval '4 minutes'`))).toMatch(/audit_events: created_at/);
+    await adminSeed(admin, junkAtHead(`clock_timestamp() + interval '4 minutes'`));
+    const run = await proposePending('after-future-head');
+    const before = await dbNowMs();
+    expect((await approve(run)).status).toBe(200);
+    const after = await dbNowMs();
+    const { rows } = await admin.query<{ t: Date }>(
+      `SELECT ae.created_at AS t FROM audit_events ae JOIN action_runs ar ON ar.id = ae.action_run_id
+        WHERE ar.correlation_id = $1 AND ae.event_type = 'approved'`, [run.id]);
+    expect(rows[0]!.t.getTime()).toBeGreaterThanOrEqual(before - 5);
+    expect(rows[0]!.t.getTime()).toBeLessThanOrEqual(after + 5);
+    await waitFor('the run to be executed', async () => (await stateOf(run.id)) === 'executed', 15_000);
+    expect(callsFor('after-future-head')).toBe(1);
+    expect(logLines().some(l => l['step'] === 'audit_head_time_unverified' && l['security'] === true)).toBe(true);
   });
 });
