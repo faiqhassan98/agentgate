@@ -47,6 +47,15 @@
 --       action_runs: every timestamp finite;
 --       identities: created_at / disabled_at finite (NOT VALID).
 --     Readers still cope with rows stored before this (src/audit/chain.ts).
+-- 10. Append discipline. The database accepts an audit_events row only at
+--     head + 1 with prev_event_hash equal to the head hash, and moves the head
+--     to it in the same statement (AFTER ROW trigger, SECURITY DEFINER). No
+--     role but the owner can write audit_chain_head; the writer locks it with
+--     audit_lock_head(). Before, one row stored past the head made every later
+--     append fail on the primary key, for good. Aborts if the head does not
+--     name the last stored event (docs/operations.md, "Upgrading to migration
+--     026"). A junk row appended at head + 1 is never verified (no key), so
+--     readers alert on it and skip it, and later events chain onto it.
 --
 -- Stop EVERY gateway instance before applying it: older gateway code writes
 -- run events without correlation_id, which the new constraint rejects.
@@ -521,6 +530,94 @@ ALTER TABLE identities
   ADD CONSTRAINT chk_identities_finite
   CHECK (isfinite(created_at) AND (disabled_at IS NULL OR isfinite(disabled_at)))
   NOT VALID;
+
+-- ---------------------------------------------------------------------------
+-- 10. Append discipline: the database keeps audit_events and the head in step
+-- ---------------------------------------------------------------------------
+-- The head must name the last stored event (or the genesis value with no
+-- events). Otherwise the next append would collide with a stored row, or leave
+-- a gap. Resolve it first (docs/operations.md, "Upgrading to migration 026").
+DO $$
+DECLARE
+  h_seq  bigint;
+  h_hash text;
+  e_seq  bigint;
+  e_hash text;
+BEGIN
+  SELECT seq_no, event_hash INTO h_seq, h_hash FROM public.audit_chain_head WHERE id = 1;
+  SELECT seq_no, event_hash INTO e_seq, e_hash FROM public.audit_events ORDER BY seq_no DESC LIMIT 1;
+  IF h_seq IS NULL THEN
+    RAISE EXCEPTION 'migration 026: audit_chain_head row is missing';
+  END IF;
+  IF (e_seq IS NULL AND h_seq <> 0)
+     OR (e_seq IS NOT NULL AND (e_seq <> h_seq OR e_hash <> h_hash)) THEN
+    RAISE EXCEPTION 'migration 026: audit_chain_head (seq_no %) does not name the last audit event (seq_no %). See docs/operations.md, "Upgrading to migration 026".',
+      h_seq, COALESCE(e_seq, 0);
+  END IF;
+END $$;
+
+-- Only the database moves the head: the trigger below, as each row is stored.
+REVOKE UPDATE, INSERT, DELETE, TRUNCATE ON audit_chain_head FROM gateway_role, agentgate_app, PUBLIC;
+
+-- The writer's lock. Row locks need UPDATE rights, which the app role no longer
+-- has, so the lock is taken here. It returns the head and changes nothing; the
+-- lock is held until the caller's transaction ends.
+CREATE FUNCTION audit_lock_head()
+RETURNS TABLE (seq_no bigint, event_hash char(64))
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+  SELECT h.seq_no, h.event_hash FROM public.audit_chain_head h WHERE h.id = 1 FOR UPDATE
+$$;
+REVOKE ALL ON FUNCTION audit_lock_head() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION audit_lock_head() TO gateway_role;
+
+-- One function, two triggers:
+--  * BEFORE INSERT, per statement: locks the head before any row is stored, so
+--    an INSERT queues behind the writer holding the head (a statement that
+--    stored its row first and then waited for the head could deadlock with a
+--    writer waiting on that row's key).
+--  * AFTER INSERT, per row: accepts the stored row only at head + 1 with
+--    prev_event_hash = the head hash, and moves the head to it. It runs for
+--    rows actually stored (a row INSERT ... ON CONFLICT DO NOTHING skips never
+--    moves the head), in the order they were stored, so a multi-row INSERT
+--    chains row by row. A refusal aborts the whole statement, rows and head
+--    moves together.
+-- It takes no arguments, can't be called directly (trigger function), and only
+-- ever sets the head to the row just stored.
+CREATE FUNCTION audit_events_append()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  h_seq  bigint;
+  h_hash text;
+BEGIN
+  SELECT h.seq_no, h.event_hash INTO h_seq, h_hash
+    FROM public.audit_chain_head h WHERE h.id = 1 FOR UPDATE;
+  IF h_seq IS NULL THEN
+    RAISE EXCEPTION 'audit_events: append refused: audit_chain_head row is missing'
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  IF TG_LEVEL = 'STATEMENT' THEN
+    RETURN NULL;
+  END IF;
+  IF NEW.seq_no IS DISTINCT FROM h_seq + 1 OR NEW.prev_event_hash IS DISTINCT FROM h_hash THEN
+    RAISE EXCEPTION 'audit_events: append only at the chain head + 1 (seq_no %), with prev_event_hash equal to the head hash', h_seq + 1
+      USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  UPDATE public.audit_chain_head SET seq_no = NEW.seq_no, event_hash = NEW.event_hash WHERE id = 1;
+  RETURN NULL;
+END;
+$$;
+REVOKE ALL ON FUNCTION audit_events_append() FROM PUBLIC;
+
+CREATE TRIGGER audit_events_append_lock
+  BEFORE INSERT ON audit_events
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_events_append();
+CREATE TRIGGER audit_events_append
+  AFTER INSERT ON audit_events
+  FOR EACH ROW EXECUTE FUNCTION audit_events_append();
 
 -- ---------------------------------------------------------------------------
 -- 8. No object creation by the gateway's roles

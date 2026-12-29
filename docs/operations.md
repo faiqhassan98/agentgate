@@ -450,6 +450,96 @@ broken connection instead of returning it to the pool. Before this, a connection
 mid-query could crash the gateway with an uncaught `Connection terminated unexpectedly`. An
 ESLint rule (`npm run lint`) rejects any other `.connect()` call under `src/`.
 
+## If the gateway's database login is compromised
+
+Threat model: someone has the `agentgate_app` password but none of the keys (audit HMAC,
+payload, receipt signing). Nothing they do may cause an execution without real authorisation,
+forge a record or receipt, or leave damage that outlasts the steps below. Disruption that ends
+once they are cut off (held locks, used-up connections or disk) is possible, and is covered
+under [While they are connected](#while-they-are-connected).
+
+### Cut them off
+
+1. Rotate the password: `ALTER ROLE agentgate_app PASSWORD '<new>'` (as the database owner).
+2. End every session of the login, theirs included:
+   `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'agentgate_app';`
+3. Restart every gateway instance with the new password in `DATABASE_URL`.
+
+At startup the gateway puts right the session defaults stored on its own login (any role can
+run `ALTER ROLE <itself> SET ...`, and the setting outlives the password and every session).
+It removes all of them except `statement_timeout` and `lock_timeout`. It sets those two back
+to migration 007's values (5 s / 3 s) if they are missing or outside 1 s–10 min (statement) or
+100 ms–10 min (lock). Anything it changed is logged once as
+`db_role_settings_reset` (`security: true`, setting names only). Don't keep your own
+role-level settings on `agentgate_app`: the gateway removes them. Tune the two timeouts within
+the bounds above.
+
+### What they can't leave behind
+
+- **A halted audit chain.** The database accepts an `audit_events` row only at the chain
+  head + 1 with `prev_event_hash` equal to the head hash, and moves the head in the same
+  statement (migration 026). No role but the owner can write `audit_chain_head`. Before this,
+  one row stored past the head made every later append fail with a duplicate key, for good.
+- **Junk audit rows that count.** A row appended without the HMAC key is never verified. The
+  gateway ignores it and logs `audit_event_unverified` or `audit_neighbour_invalid`
+  (`security: true`), and later events chain onto it. The rows can't be deleted, so `verify`
+  reports the first one (exit 1) from then on. Keep that report with the incident record.
+- **Stored session defaults.** The gateway puts them right at startup (above).
+- **Prepared transactions.** These outlive sessions and keep their locks. PostgreSQL disables
+  them by default (`max_prepared_transactions = 0`), and the gateway doesn't use them: keep it
+  0. If it isn't, check `SELECT gid, owner FROM pg_prepared_xacts;` and run
+  `ROLLBACK PREPARED '<gid>'` for each one owned by `agentgate_app`.
+
+### What they can leave behind, and how to clear it
+
+These rows can't be prevented without the keys in the database: the gateway itself needs the
+same writes. None of them can cause an execution or a valid receipt.
+
+| Left behind | Effect | Clear it (as the owner) |
+|---|---|---|
+| A run inserted under an agent's future idempotency key | That key returns the junk run, which never executes (it has no `proposed` event). Proving the run on an idempotent replay comes in Stage 2. | Have the agent use a new key, or delete the run: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM action_runs WHERE id = '<id>'; COMMIT;` (only runs with no audit events). |
+| Genuine runs moved to another state, or `execution_result` / `failure_*` rewritten | The executor proves every run from the chain, so no unproven execution. The status and result an agent reads can be wrong until Stage 2 checks them against the chain. | Re-propose under a new key. The audit chain holds the true lifecycle. |
+| A junk `execution_claimed` event for a genuine run | The real claim hits the one-claim-per-run index. The run fails closed (not executed). | Re-propose. |
+| A junk `quorum_votes` row for an approver | That approver's vote on that run is refused, and the run may expire. Stage 2 counts verified votes only. | Re-propose, or delete the row in replica mode. |
+| A junk receipt for a decision whose receipt was never written | Possible only while a receipt is missing (after an outage). It blocks the real receipt. Stage 2 checks signatures on read and in repair. | Delete it in replica mode, then run `repair-receipts` (see [Missing approval receipts](#missing-approval-receipts)). |
+| `circuit_breaker` rows (tripped, far-future `reset_at`) | The tool is blocked. Stage 3 derives the breaker from audit events. | `DELETE FROM circuit_breaker;` |
+| `rate_cap` rows (inflated or future windows) | The actor and tool are rate-limited. Stage 3 counts from audit events. | `DELETE FROM rate_cap;` (current-window counts start again). |
+| A `tool_catalogs` row under a version the gateway hasn't recorded yet | The stored copy of that catalog is wrong (the gateway uses its own file). Stage 3 checks the content at startup. | Delete the row in replica mode, then restart the gateway. |
+| Junk rows in append-only tables, large objects (`lo_create`) | Disk use only. | `SELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE lomowner = 'agentgate_app'::regrole;` |
+
+### While they are connected
+
+Each item below ends when their sessions are ended (step 2 above).
+
+- **Holding the chain head lock.** Calling `audit_lock_head()` in an open transaction makes
+  every audit write wait, and then time out (`lock_timeout`). List the sessions involved with
+  `SELECT pid, usename, state, wait_event_type, xact_start FROM pg_stat_activity WHERE pid IN (SELECT pid FROM pg_locks WHERE relation = 'audit_chain_head'::regclass) ORDER BY xact_start;`
+  The holder is the oldest one that isn't waiting on a `Lock`. End it with `pg_terminate_backend(pid)`.
+- **Row and advisory locks** on runs, the breaker or the idempotency-mismatch cap: the same
+  query against `pg_locks` without the relation filter.
+- **Using up connections.** Set a cap the gateway's pools fit under:
+  `ALTER ROLE agentgate_app CONNECTION LIMIT <n>;`.
+- **Ending the gateway's own sessions** (`pg_terminate_backend` works within the same role).
+  The gateway reconnects (see [Database outages](#database-outages)).
+- **Changing its own session defaults mid-run.** New connections pick them up until the restart
+  in step 3.
+- **Filling the disk** with junk rows. Watch the database size, and see the table above.
+
+### Upgrading to migration 026
+
+Migration 026 aborts if `audit_chain_head` doesn't name the last stored event. That can only
+happen if something stored a row past the head, or moved the head. Point the head at the last
+event (no rows are deleted, and junk rows stay visible to `verify`), then apply it again:
+
+```sql
+UPDATE audit_chain_head h SET seq_no = e.seq_no, event_hash = e.event_hash
+  FROM (SELECT seq_no, event_hash FROM audit_events ORDER BY seq_no DESC LIMIT 1) e
+ WHERE h.id = 1;
+```
+
+Stop every gateway instance first. A gateway built before 026 locks and moves the head itself,
+which the app role can no longer do, so all its audit writes would fail.
+
 ## Logging
 
 ### Gateway

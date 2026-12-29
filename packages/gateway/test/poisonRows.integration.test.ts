@@ -147,14 +147,15 @@ async function storePoison(p: Poison): Promise<number> {
   }, { bypassTriggers: true });
 }
 
-/** app: tries to store the same row (as the attacker would). Resolves to the error, or null if stored. */
+/**
+ * app: tries to store the same row at head + 1 (as the attacker would; the database
+ * moves the head if it accepts the row). Resolves to the error, or null if stored.
+ */
 async function appPoison(p: Poison): Promise<Error | null> {
   try {
     await tx(app, async c => {
-      await c.query('SELECT 1 FROM audit_chain_head WHERE id = 1 FOR UPDATE');
       const { sql, params } = poisonSql(p, 'h.seq_no + 1');
-      const { rows } = await c.query<{ seq_no: string }>(sql, params);
-      await c.query('UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1', [rows[0]!.seq_no, p.eventHash ?? 'f'.repeat(64)]);
+      await c.query(sql, params);
     });
     return null;
   } catch (e) {

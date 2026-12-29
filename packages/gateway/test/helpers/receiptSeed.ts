@@ -160,13 +160,23 @@ export async function makeGap(admin: Pool, run: SeededRun): Promise<StoredRow> {
 
 // ── Attacks ──────────────────────────────────────────────────────────────────
 
-/** app: inserts an audit_events row with whatever values, at the head, and moves the head to it. */
+/**
+ * app: inserts an audit_events row with whatever values, at the head + 1. The
+ * database accepts it only there, with prev_event_hash = the head hash, and
+ * moves the head to it (migration 026, append discipline): a prevHash other
+ * than the head hash is refused.
+ */
 export async function insertRawEvent(app: Pool, ev: {
   runId: string | null; type: string; actor: string; tool: string; payloadHash: string;
   metadata: unknown; eventHash?: string; prevHash?: string; keyId?: string; createdAt?: Date;
 }): Promise<number> {
   return tx(app, async c => {
-    const { rows } = await c.query<{ seq_no: string; event_hash: string }>('SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+    // Before migration 026 (tests of the upgrade) the head is locked and moved by hand, as the writer did then.
+    const { rows: fn } = await c.query<{ ok: boolean }>(`SELECT to_regprocedure('public.audit_lock_head()') IS NOT NULL AS ok`);
+    const pre026 = !fn[0]!.ok;
+    const { rows } = await c.query<{ seq_no: string; event_hash: string }>(pre026
+      ? 'SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE'
+      : 'SELECT seq_no, event_hash FROM audit_lock_head()');
     const seq = Number(rows[0]!.seq_no) + 1;
     const hash = ev.eventHash ?? 'f'.repeat(64);
     await c.query(
@@ -176,7 +186,7 @@ export async function insertRawEvent(app: Pool, ev: {
       [seq, ev.runId, ev.type, ev.actor, ev.tool, ev.payloadHash, JSON.stringify(ev.metadata),
         ev.prevHash ?? rows[0]!.event_hash, hash, ev.keyId ?? 'k1', ev.createdAt ?? new Date(Date.now() - 2 * 3600_000)],
     );
-    await c.query('UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1', [seq, hash]);
+    if (pre026) await c.query('UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1', [seq, hash]);
     return seq;
   });
 }

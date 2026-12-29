@@ -48,8 +48,11 @@ export function eventTimeAfter(dbNow: Date, head: ChainedEvent | null, keyRing: 
 }
 
 /**
- * Acquires the chain-head FOR UPDATE lock once, computes all HMAC chain links in
- * memory, inserts all rows in a single statement, and updates the head once.
+ * Acquires the chain-head lock once (audit_lock_head(), a FOR UPDATE inside the
+ * database), computes all HMAC chain links in memory, and inserts all rows in a
+ * single statement. The database moves the head as each row is stored and
+ * accepts a row only at head + 1 with prev_event_hash = the head hash
+ * (migration 026, append discipline); the writer never writes the head.
  *
  * Timestamp (the database is the single time authority):
  *   - Production (clock not provided): clock_timestamp() read after the lock is
@@ -78,7 +81,7 @@ export async function batchFlush(
   }
 
   const { rows } = await client.query<{ seq_no: string; event_hash: string }>(
-    'SELECT h.seq_no, h.event_hash FROM audit_chain_head h WHERE h.id = 1 FOR UPDATE',
+    'SELECT h.seq_no, h.event_hash FROM public.audit_lock_head() h',
   );
   if (rows.length !== 1) throw new SafeMessageError('audit_chain_head missing — run migrations');
   const headRow = rows[0]!; // length checked above
@@ -131,11 +134,8 @@ export async function batchFlush(
     ev.hmacKeyId, ev.createdAt, ev.hashVersion,
   ]);
 
+  // The database moves the head to the last row (trigger audit_events_append).
   await client.query(`INSERT INTO audit_events ${cols} VALUES ${ph}`, vals);
-  await client.query(
-    'UPDATE audit_chain_head SET seq_no = $1, event_hash = $2 WHERE id = 1',
-    [head.seqNo, head.eventHash],
-  );
 
   return events;
 }

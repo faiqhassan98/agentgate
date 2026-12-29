@@ -28,10 +28,20 @@ process.env.REDACTION_HMAC_KEY     = 'test-redaction-key-is-32-chars!!';
 // jest.mock is hoisted before imports, so the Pool constructor below is replaced
 // before server.ts (or its transitive imports) can run.
 let mockQueryImpl: () => Promise<QueryResult>;
+// A checked-out client (the startup clean-up of the login's stored settings, src/db/roleSettings.ts).
+// Default: nothing stored. Records every statement it is sent.
+let mockClientQuery: (text: string) => Promise<QueryResult> = () => Promise.resolve({ rows: [] } as unknown as QueryResult);
+const mockClientSql: string[] = [];
 
 jest.mock('pg', () => ({
   Pool: jest.fn().mockImplementation(() => ({
     query: jest.fn().mockImplementation(() => mockQueryImpl()),
+    connect: jest.fn().mockImplementation(() => Promise.resolve({
+      query: jest.fn().mockImplementation((text: string) => { mockClientSql.push(text); return mockClientQuery(text); }),
+      escapeIdentifier: (s: string) => `"${s.replace(/"/g, '""')}"`,
+      escapeLiteral: (s: string) => `'${s.replace(/'/g, "''")}'`,
+      on: jest.fn(), removeListener: jest.fn(), release: jest.fn(),
+    })),
     on: jest.fn(),
     end: jest.fn().mockResolvedValue(undefined),
   })),
@@ -75,6 +85,7 @@ jest.mock('node:http', () => ({
 // auto-invocation with `require.main === module`.
 import { main, SERVER_TIMEOUTS } from '../src/server';
 import { join } from 'node:path';
+import { CLEANUP_SESSION_OPTIONS } from '../src/db/roleSettings';
 
 describe('SERVER_TIMEOUTS constants', () => {
   it('headersTimeout is less than requestTimeout (prevents 431 masking request errors)', () => {
@@ -130,9 +141,69 @@ describe('server main() — superuser guard', () => {
     Pool.mockClear();
     mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false, statement_timeout_ms: '5000' }] } as QueryResult);
     await main();
-    expect(Pool).toHaveBeenCalledTimes(2); // the short-lived probe, then the gateway pool
-    expect(Pool.mock.calls[0]![0]).not.toHaveProperty('query_timeout');
-    expect(Pool.mock.calls[1]![0]).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 10_000, query_timeout: 10_000 });
+    expect(Pool).toHaveBeenCalledTimes(3); // the clean-up connection, the short-lived probe, then the gateway pool
+    expect(Pool.mock.calls[0]![0]).toMatchObject({ max: 1, options: CLEANUP_SESSION_OPTIONS });
+    expect(Pool.mock.calls[1]![0]).not.toHaveProperty('query_timeout');
+    expect(Pool.mock.calls[1]![0]).not.toHaveProperty('options');
+    expect(Pool.mock.calls[2]![0]).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 10_000, query_timeout: 10_000 });
+    expect(Pool.mock.calls[2]![0]).not.toHaveProperty('options');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The login's stored session defaults are put right before the pool opens
+// ---------------------------------------------------------------------------
+describe('server main() — stored session defaults on the login', () => {
+  let exitSpy: jest.SpyInstance;
+  beforeEach(() => {
+    mockListen = jest.fn((_port: number, _host: string, cb: () => void) => { cb(); return {} as never; });
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false, statement_timeout_ms: '5000' }] } as QueryResult);
+    exitSpy = jest.spyOn(process, 'exit').mockImplementation((_code?) => { throw new Error(`process.exit(${_code})`); });
+    mockClientSql.length = 0;
+    clearLogs();
+  });
+  afterEach(() => {
+    exitSpy.mockRestore();
+    mockClientQuery = () => Promise.resolve({ rows: [] } as unknown as QueryResult);
+  });
+
+  it('nothing but the two timeouts stored: no change, no alert, the gateway starts', async () => {
+    mockClientQuery = text => Promise.resolve({ rows: /pg_db_role_setting/.test(text)
+      ? [{ per_database: false, entry: 'statement_timeout=5s' }, { per_database: false, entry: 'lock_timeout=3s' }] : [] } as unknown as QueryResult);
+    await main();
+    expect(mockListen).toHaveBeenCalledTimes(1);
+    expect(mockClientSql.filter(q => q.startsWith('ALTER ROLE'))).toEqual([]);
+    expect(logs().some(l => l['step'] === 'db_role_settings_reset')).toBe(false);
+  });
+
+  it('a read-only default and a 1 ms timeout stored: removed and set back with a security alert (names only), then the gateway starts', async () => {
+    mockClientQuery = text => Promise.resolve({ rows: /pg_db_role_setting/.test(text)
+      ? [{ per_database: false, entry: 'default_transaction_read_only=on' }, { per_database: false, entry: 'statement_timeout=1ms' },
+         { per_database: false, entry: 'lock_timeout=3s' }]
+      : /current_database/.test(text) ? [{ name: 'agentgate' }] : [] } as unknown as QueryResult);
+    await main();
+    expect(mockListen).toHaveBeenCalledTimes(1);
+    expect(mockClientSql.filter(q => q.startsWith('ALTER ROLE'))).toEqual([
+      'ALTER ROLE SESSION_USER RESET ALL',
+      'ALTER ROLE SESSION_USER IN DATABASE "agentgate" RESET ALL',
+      `ALTER ROLE SESSION_USER SET statement_timeout = '5s'`,
+      `ALTER ROLE SESSION_USER SET lock_timeout = '3s'`,
+    ]);
+    const alert = logs().find(l => l['step'] === 'db_role_settings_reset');
+    expect(alert).toMatchObject({ level: 50, security: true, removed: ['default_transaction_read_only'], restored: ['statement_timeout'] });
+    expect(JSON.stringify(alert)).not.toContain('1ms');
+  });
+
+  it('a superuser login is refused before anything is changed', async () => {
+    mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: true }] } as QueryResult);
+    await expect(main()).rejects.toThrow('process.exit(1)');
+    expect(mockClientSql).toEqual([]);
+  });
+
+  it('the clean-up fails: exit(1), listen never called', async () => {
+    mockClientQuery = () => Promise.reject(new Error('permission denied'));
+    await expect(main()).rejects.toThrow('process.exit(1)');
+    expect(mockListen).not.toHaveBeenCalled();
   });
 });
 

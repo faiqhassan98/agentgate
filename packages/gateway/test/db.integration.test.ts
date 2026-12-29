@@ -82,7 +82,7 @@ test('batchFlush: empty batch is a no-op — head lock not taken even when anoth
   const c2 = await gw.connect();
   try {
     await c1.query('BEGIN');
-    await c1.query('SELECT seq_no FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+    await c1.query('SELECT seq_no FROM audit_lock_head()'); // the writer's lock (migration 026)
     // empty flush on c2 must complete immediately — no lock contention
     const result = await batchFlush(c2, [], KEY, systemClock);
     expect(result).toEqual([]);
@@ -190,7 +190,7 @@ test('appendAuditEvent stamps clock AFTER the FOR UPDATE lock', async () => {
 
   const cA = await gw.connect();
   await cA.query('BEGIN');
-  await cA.query('SELECT seq_no FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+  await cA.query('SELECT seq_no FROM audit_lock_head()'); // the writer's lock (migration 026)
 
   const cB = await gw.connect();
   const appendPromise = (async () => {
@@ -226,7 +226,7 @@ test('assertJsonbSafe guard fires BEFORE the FOR UPDATE lock (no lock contention
   const cB = await gw.connect();
   try {
     await cA.query('BEGIN');
-    await cA.query('SELECT seq_no FROM audit_chain_head WHERE id = 1 FOR UPDATE');
+    await cA.query('SELECT seq_no FROM audit_lock_head()'); // the writer's lock (migration 026)
 
     await cB.query('BEGIN');
     await cB.query("SET LOCAL lock_timeout = '300ms'");

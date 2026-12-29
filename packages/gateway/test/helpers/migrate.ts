@@ -21,6 +21,14 @@ function migrationFiles(): string[] {
 export async function resetAndMigrate(pool: Pool, opts: { upTo?: string } = {}): Promise<void> {
   await assertDisposableTestDb(pool);
   await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  // Role settings are cluster-wide and outlive the schema (a suite may have changed
+  // agentgate_app's, as an attacker would): start from none; migration 007 sets the timeouts.
+  await pool.query(`DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agentgate_app') THEN
+      ALTER ROLE agentgate_app RESET ALL;
+      EXECUTE format('ALTER ROLE agentgate_app IN DATABASE %I RESET ALL', current_database());
+    END IF;
+  END $$`);
 
   for (const file of migrationFiles()) {
     if (opts.upTo !== undefined && file.slice(0, opts.upTo.length) > opts.upTo) break;

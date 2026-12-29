@@ -414,4 +414,33 @@ describe('upgrading from 025', () => {
     await expect(app.query('DELETE FROM action_runs WHERE id = $1', [b.id])).rejects.toThrow(/illegal delete/);
     expect((await app.query('DELETE FROM action_runs WHERE id = $1', [a.id])).rowCount).toBe(1);
   });
+
+  // Before 026 the app role could store a row past the head, or move the head. Either leaves
+  // the head not naming the last event; 026 aborts until the owner points it at the last event.
+  it.each([
+    ['a row stored at head + 1 without moving the head', `
+      INSERT INTO audit_events (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
+        payload_redacted, metadata, prev_event_hash, event_hash, hmac_key_id, created_at, hash_version)
+      SELECT h.seq_no + 1, NULL, 'identity_created', 'junk', 'junk', repeat('0', 64), NULL, '{}'::jsonb,
+             h.event_hash, repeat('f', 64), 'k1', clock_timestamp(), 1 FROM audit_chain_head h WHERE h.id = 1`],
+    ['the head rewound (seq_no = 1)', `UPDATE audit_chain_head SET seq_no = 1 WHERE id = 1`],
+    ['the head moved forward (seq_no + 5)', `UPDATE audit_chain_head SET seq_no = seq_no + 5 WHERE id = 1`],
+    ['the head hash rewritten', `UPDATE audit_chain_head SET event_hash = repeat('e', 64) WHERE id = 1`],
+  ])('aborts when the chain head does not name the last event (%s); applies after the documented repair', async (_n, damage) => {
+    await resetAndMigrate(admin, { upTo: '025' });
+    const run = await legacyRun('executed', 40);
+    for (let i = 0; i < 3; i++) {
+      await insertRawEvent(admin, { runId: run.id, type: 'executed', actor: 'legacy', tool: 'test_read', payloadHash: 'a'.repeat(64), metadata: {} });
+    }
+    await app.query(damage);
+    await expect(applyMigration(admin, '026')).rejects.toThrow(/audit_chain_head \(seq_no \d+\) does not name the last audit event/);
+    // The repair (docs/operations.md, "Upgrading to migration 026"): point the head at the last stored event.
+    await admin.query(`UPDATE audit_chain_head h SET seq_no = e.seq_no, event_hash = e.event_hash
+                         FROM (SELECT seq_no, event_hash FROM audit_events ORDER BY seq_no DESC LIMIT 1) e WHERE h.id = 1`);
+    await applyMigration(admin, '026');
+    const { rows } = await admin.query<{ ok: boolean }>(`SELECT (SELECT seq_no FROM audit_chain_head) = (SELECT max(seq_no) FROM audit_events) AS ok`);
+    expect(rows[0]!.ok).toBe(true);
+    // and the next append lands at head + 1
+    await insertRawEvent(app, { runId: null, type: 'circuit_tripped', actor: 'x', tool: 'x', payloadHash: '0'.repeat(64), metadata: {} });
+  });
 });

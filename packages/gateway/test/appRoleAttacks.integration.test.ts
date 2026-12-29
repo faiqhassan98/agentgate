@@ -17,7 +17,7 @@
  * Neighbours: junk rows next to a genuine approval raise an alert but don't
  * stop it.
  */
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,12 +33,14 @@ import { adminSeed } from './helpers/adminSeed';
 jest.setTimeout(120_000);
 
 const DB_URL = testDatabaseUrl();
-const APP_PW = 'approle-app-pw-not-a-secret';
+let appPw = 'approle-app-pw-not-a-secret';
 const AUDIT_KEY = 'approle-audit-key-that-is-32-chars!!';
 const PEPPER = 'approle-token-pepper-that-is-32-chars';
 const AGENT_TOKEN = 'approle-agent-token-not-a-secret-32c';
 const APPROVER_A = 'approle-approver-a-token-not-secret-32';
 const APPROVER_B = 'approle-approver-b-token-not-secret-32';
+// A second agent, so the rotation cases stay under the per-agent escalation cap (10 per 5 minutes).
+const AGENT_B_TOKEN = 'approle-agent-b-token-not-a-secret-32';
 
 let admin: Pool;
 let app: Pool;
@@ -53,7 +55,7 @@ const tokenHash = (t: string) => createHmac('sha256', PEPPER).update(t).digest()
 function gatewayEnv(): NodeJS.ProcessEnv {
   const u = new URL(DB_URL);
   return {
-    DATABASE_URL: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`,
+    DATABASE_URL: `postgres://agentgate_app:${appPw}@${u.host}${u.pathname}`,
     LOG_LEVEL: 'info', CATALOG_PATH: catalogPath,
     IDENTITY_TABLE_MODE: 'db', TOKEN_HMAC_PEPPER: PEPPER, TIER3_APPROVAL_QUORUM: '2',
     AUDIT_HMAC_KEYS: `k1:${AUDIT_KEY}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
@@ -76,8 +78,8 @@ async function call(method: string, path: string, token: string, body?: object):
   return { status: res.status, json };
 }
 
-async function proposePending(key: string, tool = 'create_pull_request', payload?: object): Promise<{ id: string; hash: string }> {
-  const p = await call('POST', '/actions', AGENT_TOKEN, {
+async function proposePending(key: string, tool = 'create_pull_request', payload?: object, agentToken = AGENT_TOKEN): Promise<{ id: string; hash: string }> {
+  const p = await call('POST', '/actions', agentToken, {
     idempotency_key: key, tool_name: tool,
     payload: payload ?? { owner: 'octo', repo: 'ok', title: key, body: 'b', head: 'feature', base: 'main' },
   });
@@ -134,9 +136,9 @@ const held = () => readdirSync(tmp).some(f => f.startsWith('held-'));
 beforeAll(async () => {
   admin = new Pool({ connectionString: DB_URL, max: 4 });
   await resetAndMigrate(admin);
-  await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
+  await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${appPw}'`);
   const u = new URL(DB_URL);
-  app = new Pool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 4 });
+  app = new Pool({ connectionString: `postgres://agentgate_app:${appPw}@${u.host}${u.pathname}`, max: 4 });
 
   tmp = mkdtempSync(join(tmpdir(), 'pactra-approle-'));
   stubLog = join(tmp, 'calls.jsonl');
@@ -158,6 +160,7 @@ beforeAll(async () => {
   await createIdentity(admin, config, 'approle-agent', 'agent', tokenHash(AGENT_TOKEN));
   await createIdentity(admin, config, 'appr-a', 'approver', tokenHash(APPROVER_A));
   await createIdentity(admin, config, 'appr-b', 'approver', tokenHash(APPROVER_B));
+  await createIdentity(admin, config, 'approle-agent-b', 'agent', tokenHash(AGENT_B_TOKEN));
 
   gw = await startGateway('A', gatewayEnv());
 });
@@ -282,22 +285,28 @@ describe('junk next to a genuine approval: alert, never refusal', () => {
     expect(v.output).toContain(`"brokenAtSeq":${before}`);
   });
 
-  it('a tampered chain head before the approval (its prev_event_hash then matches no row): executed exactly once; alert logged', async () => {
+  it('tampering with the chain head before the approval is refused (migration 026); the run is executed exactly once', async () => {
     const run = await proposePending('head-tampered');
     const resume = await pauseTool('create_pull_request');
-    expect(await attempt(`UPDATE audit_chain_head SET event_hash = $1 WHERE id = 1`, ['e'.repeat(64)])).toBeNull();
+    expect(await attempt(`UPDATE audit_chain_head SET event_hash = $1 WHERE id = 1`, ['e'.repeat(64)])).toMatch(/permission denied/);
     expect((await approve(run)).status).toBe(200);
     await resume();
     await waitFor('the run to be executed', async () => (await stateOf(run.id)) === 'executed', 15_000);
     await sleep(1_500);
     expect(callsFor('head-tampered')).toBe(1);
-    expect(logLines().some(l => l['step'] === 'audit_neighbour_invalid' && l['security'] === true)).toBe(true);
   });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 describe('poison rows at the chain head', () => {
-  /** One statement: a junk row at head + 1 with the given created_at, and the head moved to it. */
+  /** app: a junk row at head + 1 with the given created_at (the database moves the head, if it accepts the row). */
+  const junkRow = (createdAt: string) => `
+    INSERT INTO audit_events (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
+      payload_redacted, metadata, prev_event_hash, event_hash, hmac_key_id, created_at, hash_version)
+    SELECT h.seq_no + 1, NULL, 'circuit_tripped', 'junk', 'junk', repeat('0', 64), NULL, '{}'::jsonb,
+           h.event_hash, repeat('f', 64), 'k1', ${createdAt}, 1 FROM audit_chain_head h WHERE h.id = 1`;
+
+  /** owner, past every trigger: a junk row at head + 1 with the given created_at, and the head moved to it. */
   const junkAtHead = (createdAt: string) => `
     WITH h AS (SELECT seq_no, event_hash FROM audit_chain_head WHERE id = 1 FOR UPDATE),
          ins AS (
@@ -314,7 +323,7 @@ describe('poison rows at the chain head', () => {
   }
 
   it('created_at = infinity: refused for the app role; one already stored (owner) stops nothing: genuine runs execute once', async () => {
-    expect(await attempt(junkAtHead(`'infinity'::timestamptz`))).toMatch(/audit_events: created_at/);
+    expect(await attempt(junkRow(`'infinity'::timestamptz`))).toMatch(/audit_events: created_at/);
     await adminSeed(admin, junkAtHead(`'infinity'::timestamptz`));
     for (const key of ['after-infinity-1', 'after-infinity-2']) {
       const run = await proposePending(key);
@@ -325,7 +334,7 @@ describe('poison rows at the chain head', () => {
   });
 
   it('created_at + 4 minutes: refused for the app role; one already stored lends no time: the approval is stamped with DB time', async () => {
-    expect(await attempt(junkAtHead(`clock_timestamp() + interval '4 minutes'`))).toMatch(/audit_events: created_at/);
+    expect(await attempt(junkRow(`clock_timestamp() + interval '4 minutes'`))).toMatch(/audit_events: created_at/);
     await adminSeed(admin, junkAtHead(`clock_timestamp() + interval '4 minutes'`));
     const run = await proposePending('after-future-head');
     const before = await dbNowMs();
@@ -339,5 +348,55 @@ describe('poison rows at the chain head', () => {
     await waitFor('the run to be executed', async () => (await stateOf(run.id)) === 'executed', 15_000);
     expect(callsFor('after-future-head')).toBe(1);
     expect(logLines().some(l => l['step'] === 'audit_head_time_unverified' && l['security'] === true)).toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('lasting damage: nothing the app role does to the chain or its own login halts the gateway after rotation', () => {
+  /** Incident response: rotate the app password, end every app session, restart the gateway with the new one. */
+  async function rotate(): Promise<void> {
+    await gw.stop('SIGKILL');
+    await app.end().catch(() => undefined);
+    appPw = `approle-rotated-${randomUUID()}`;
+    await admin.query(`ALTER ROLE agentgate_app PASSWORD '${appPw}'`);
+    await admin.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'agentgate_app' AND pid <> pg_backend_pid()`);
+    const u = new URL(DB_URL);
+    app = new Pool({ connectionString: `postgres://agentgate_app:${appPw}@${u.host}${u.pathname}`, max: 4 });
+    gw = await startGateway('A', gatewayEnv());
+  }
+
+  // Role settings are cluster-wide: each case starts from migration 007's (no case leaks into the next).
+  afterEach(async () => {
+    await admin.query('ALTER ROLE agentgate_app RESET ALL');
+    await admin.query(`ALTER ROLE agentgate_app SET statement_timeout = '5s'`);
+    await admin.query(`ALTER ROLE agentgate_app SET lock_timeout = '3s'`);
+  });
+
+  const insertAt = (offset: number) => `
+    INSERT INTO audit_events (seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
+      payload_redacted, metadata, prev_event_hash, event_hash, hmac_key_id, created_at, hash_version)
+    SELECT h.seq_no + ${offset}, NULL, 'circuit_tripped', 'junk', 'junk', repeat('0', 64), NULL, '{}'::jsonb,
+           h.event_hash, repeat('f', 64), 'k1', clock_timestamp(), 1 FROM audit_chain_head h WHERE h.id = 1`;
+
+  it.each([
+    ['INSERT at head + 1 without touching the head', 'plus-1', insertAt(1), null],
+    ['INSERT at head + 5', 'plus-5', insertAt(5), /audit_events: append/],
+    ['UPDATE audit_chain_head SET seq_no = 1', 'rewind', 'UPDATE audit_chain_head SET seq_no = 1 WHERE id = 1', /permission denied/],
+    // Session defaults the login stores on itself (the gateway puts them right at startup).
+    ['ALTER ROLE agentgate_app SET default_transaction_read_only = on', 'read-only', 'ALTER ROLE agentgate_app SET default_transaction_read_only = on', null],
+    ['ALTER ROLE agentgate_app SET statement_timeout = 0', 'no-timeout', 'ALTER ROLE agentgate_app SET statement_timeout = 0', null],
+    ['ALTER ROLE agentgate_app SET statement_timeout = 1ms', 'tiny-timeout', `ALTER ROLE agentgate_app SET statement_timeout = '1ms'`, null],
+    ['ALTER ROLE agentgate_app SET role = gateway_role', 'role', `ALTER ROLE agentgate_app SET role = 'gateway_role'`, null],
+  ])('%s, then password rotation: proposals, approvals and execution continue', async (_n, key, sql, refused) => {
+    const err = await attempt(sql);
+    if (refused) expect(err).toMatch(refused);
+    await rotate();
+    const run = await proposePending(`append-${key}`, 'create_pull_request', undefined, AGENT_B_TOKEN);
+    expect((await approve(run)).status).toBe(200);
+    await waitFor(`append-${key} to be executed`, async () => (await stateOf(run.id)) === 'executed', 15_000);
+    expect(callsFor(`append-${key}`)).toBe(1);
+    if (sql.startsWith('ALTER ROLE')) {
+      expect(logLines().some(l => l['step'] === 'db_role_settings_reset' && l['security'] === true)).toBe(true);
+    }
   });
 });

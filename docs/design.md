@@ -32,18 +32,28 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
    `STATE_CONFLICT` (or `INVALID_TRANSITION` if it reads the state after the winner committed).
 8. `audit_events` is append-only: triggers block UPDATE/DELETE/TRUNCATE; gateway_role is INSERT-only.
 9. Audit chain: `event_hash = HMAC-SHA256(key, canonical(event incl. prev_event_hash))`. Key lives
-   outside the DB. Appends serialised by `SELECT ... FOR UPDATE` on `audit_chain_head`. `seq_no`
-   comes from the head (not a sequence), so any gap = tampering.
+   outside the DB. Appends serialised by a `FOR UPDATE` lock on `audit_chain_head`, taken
+   through `audit_lock_head()`. `seq_no` comes from the head (not a sequence), so any gap =
+   tampering. The database enforces the append discipline (migration 026): a row is accepted
+   only at head + 1 with `prev_event_hash` = the head hash, and the database moves the head in
+   the same statement. No role but the owner can write the head. A row appended without the key
+   is never verified, so readers ignore it and alert, and later events still chain onto it.
 10. Redaction uses HMAC-SHA256 with a secret key (not plain salted sha256). Applied recursively before
     anything is logged or written to `audit_events`.
 11. Approval UI renders agent-controlled text as plain text only (no markdown, no `dangerouslySetInnerHTML`).
 12. Token comparison: hash both values to fixed length, then `timingSafeEqual`. Refuse to boot without tokens.
+13. The gateway's own database login, without the keys, can't cause an unauthorised execution or
+    a forged record or receipt, and can't leave the gateway halted once its password is rotated,
+    its sessions are ended and the gateway is restarted. At startup the gateway removes the
+    session defaults stored on its login, except the two timeouts, which it bounds
+    (`src/db/roleSettings.ts`). Junk rows it can still leave, and how to clear them:
+    docs/operations.md, "If the gateway's database login is compromised".
 
 ## 3. Data model (`migrations/`, 001–025)
 
 - `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
 - `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
-- `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`.
+- `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`. Moved only by the database as rows are stored (026).
 - `circuit_breaker`, `rate_cap` — safety-control state.
 - `tool_catalogs` (008) — append-only copy of every catalog version the gateway has loaded.
 - `identities` (017) — agent and approver identities for `IDENTITY_TABLE_MODE=db` (ADR 009).

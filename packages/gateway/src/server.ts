@@ -14,7 +14,8 @@ import { logger } from './logger';
 import { installProcessHandlers } from './logging/process';
 import { safePath } from './logging/serializeError';
 import { repairContext, repairMissingReceipts } from './receipt/repair';
-import { gatewayPoolOptions } from './db/pool';
+import { gatewayPoolOptions, withClient } from './db/pool';
+import { CLEANUP_SESSION_OPTIONS, normaliseRoleSettings } from './db/roleSettings';
 
 /** HTTP server timeout constants. headersTimeout MUST be < requestTimeout. */
 export const SERVER_TIMEOUTS = {
@@ -34,20 +35,50 @@ export async function main(): Promise<void> {
   logger.info({ catalog_version: catalog.version.slice(0, 12), path: safePath(catalogPath) }, 'tool catalog loaded');
   catalog.catalog.warnIfMissingAllowlist();
 
-  // statement_timeout and lock_timeout are set at role level via migration 007_role_timeouts.sql;
-  // no per-session SET hook needed. The role (and its statement_timeout) is read once, on a
-  // short-lived probe pool: the gateway pool's client-side query timeout is derived from it.
+  // The login's stored session defaults (ALTER ROLE ... SET) come first: the login can change
+  // them itself and they outlive a password rotation, so they are put right before the pool
+  // opens (src/db/roleSettings.ts), on a connection whose startup options outrank them.
   let rolsuper: boolean;
+  const cleanup = new Pool({
+    connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 5000, options: CLEANUP_SESSION_OPTIONS,
+  });
+  cleanup.on('error', () => { /* reported by the query below */ });
+  try {
+    const { rows } = await cleanup.query<{ rolsuper: boolean }>(
+      'SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = session_user');
+    rolsuper = rows[0]?.rolsuper ?? false;
+    if (!rolsuper) {
+      // (This session keeps the old values; the pool is ended below and never used again.)
+      const report = await withClient(cleanup, c => normaliseRoleSettings(c));
+      if (report.removed.length > 0 || report.restored.length > 0) {
+        logger.error({ security: true, step: 'db_role_settings_reset', ...report },
+          'session defaults stored on the gateway\'s database login were not the expected ones; removed or set back (see docs/operations.md)');
+      }
+    }
+  } catch (err) {
+    logger.fatal({ err }, 'could not verify DB role');
+    process.exit(1);
+    return; // unreachable; keeps TypeScript happy
+  } finally {
+    await cleanup.end().catch(() => { /* ignore */ });
+  }
+
+  if (rolsuper) {
+    logger.fatal('gateway is connected as a PostgreSQL superuser. Set DATABASE_URL to use the agentgate_app role instead.');
+    process.exit(1);
+    return; // unreachable
+  }
+
+  // statement_timeout and lock_timeout are set at role level via migration 007_role_timeouts.sql;
+  // no per-session SET hook needed. The statement_timeout is read once, on a fresh short-lived
+  // probe connection: the gateway pool's client-side query timeout is derived from it.
   let statementTimeoutMs: number;
   const probe = new Pool({ connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 5000 });
   probe.on('error', () => { /* reported by the query below */ });
   try {
-    const { rows } = await probe.query<{ rolsuper: boolean; statement_timeout_ms: string | null }>(
-      `SELECT rolsuper,
-              (SELECT setting FROM pg_settings WHERE name = 'statement_timeout') AS statement_timeout_ms
-         FROM pg_roles WHERE rolname = current_user`,
+    const { rows } = await probe.query<{ statement_timeout_ms: string | null }>(
+      `SELECT (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'statement_timeout') AS statement_timeout_ms`,
     );
-    rolsuper = rows[0]?.rolsuper ?? false;
     statementTimeoutMs = Number(rows[0]?.statement_timeout_ms ?? 0);
   } catch (err) {
     logger.fatal({ err }, 'could not verify DB role');
@@ -55,12 +86,6 @@ export async function main(): Promise<void> {
     return; // unreachable; keeps TypeScript happy
   } finally {
     await probe.end().catch(() => { /* ignore */ });
-  }
-
-  if (rolsuper) {
-    logger.fatal('gateway is connected as a PostgreSQL superuser. Set DATABASE_URL to use the agentgate_app role instead.');
-    process.exit(1);
-    return; // unreachable
   }
 
   let netOptions: ReturnType<typeof gatewayPoolOptions>;

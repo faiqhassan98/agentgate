@@ -260,8 +260,9 @@ beforeAll(async () => {
       if (e['event_type'] !== 'proposed' && e['event_type'] !== 'approved') continue;
       await insertRawEvent(app, {
         runId: fake.id, type: String(e['event_type']), actor: String(e['actor_id']), tool: String(e['tool_name']),
+        // prev_event_hash: the head hash, the only one the database accepts (migration 026).
         payloadHash: String(e['payload_hash']), metadata: e['metadata'], eventHash: String(e['event_hash']),
-        prevHash: String(e['prev_event_hash']), keyId: String(e['hmac_key_id']), createdAt: e['created_at'] as Date,
+        keyId: String(e['hmac_key_id']), createdAt: e['created_at'] as Date,
       });
     }
     await tamperRun(admin, fake.id, { payload_hash: src.hash });
