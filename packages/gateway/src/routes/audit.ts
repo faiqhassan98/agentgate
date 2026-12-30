@@ -1,6 +1,7 @@
 import express from 'express';
 import type { Pool } from 'pg';
 import { requireRole } from '../auth/middleware';
+import { breakerBlocksSql, breakerIgnoredSql } from '../connectors/breakerRule';
 import { AUDIT_EVENT_TYPES, isoOrNull } from '../audit/chain';
 import { nestsWithin } from '../audit/jsonbSafe';
 
@@ -266,21 +267,28 @@ export function auditRouter(pool: Pool): express.Router {
  * The breaker rows of the catalog's tools only: the database login can insert
  * rows under any tool name, and those don't block anything the gateway runs,
  * so they are not listed (the answer stays as small as the catalog).
+ *
+ * `tripped` is the rule the policy and the executor apply (connectors/breakerRule.ts),
+ * not the row's flag: true only while the trip blocks calls. `trip_ignored`: the
+ * row is marked tripped but the gateway ignores it (no reset time, or one
+ * further ahead than CIRCUIT_BREAKER_RESET_SECONDS), so it blocks nothing.
  */
-export function circuitBreakersRouter(pool: Pool, toolNames: () => string[]): express.Router {
+export function circuitBreakersRouter(pool: Pool, toolNames: () => string[], resetSecs: number): express.Router {
   const router = express.Router();
 
   router.get('/', requireRole('approver'), async (_req, res, next): Promise<void> => {
     try {
       const { rows } = await pool.query<{
         tool_name: string; error_count: number; last_error_at: Date | null;
-        tripped: boolean; tripped_at: Date | null; reset_at: Date | null;
+        blocks: boolean; ignored: boolean; tripped_at: Date | null; reset_at: Date | null;
       }>(
-        `SELECT tool_name, error_count, last_error_at, tripped, tripped_at, reset_at
+        `SELECT tool_name, error_count, last_error_at, tripped_at, reset_at,
+                ${breakerBlocksSql('circuit_breaker', 'clock_timestamp()', '$2')} AS blocks,
+                ${breakerIgnoredSql('circuit_breaker', 'clock_timestamp()', '$2')} AS ignored
          FROM circuit_breaker
          WHERE tool_name = ANY($1::text[])
          ORDER BY tool_name`,
-        [toolNames()],
+        [toolNames(), resetSecs],
       );
 
       res.status(200).json({
@@ -288,7 +296,8 @@ export function circuitBreakersRouter(pool: Pool, toolNames: () => string[]): ex
           tool_name:    r.tool_name,
           error_count:  r.error_count,
           last_error_at: r.last_error_at ?? null,
-          tripped:      r.tripped,
+          tripped:      r.blocks,
+          trip_ignored: r.ignored,
           tripped_at:   r.tripped_at ?? null,
           reset_at:     r.reset_at ?? null,
         })),

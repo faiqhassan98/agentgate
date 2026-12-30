@@ -76,8 +76,9 @@ describe.each(['pre026', 'pre028'] as LegacyEra[])('%s', era => {
       await app.end();
     }
     const dry = await recoverRuns(admin, keys, { apply: false });
-    expect(dry).toMatchObject({ genuine: 15, junk: added });
-    const r = await recoverRuns(admin, keys, { apply: true, expectJunk: added });
+    // Junk under the legacy key id itself: in the ring, so certainly junk (no unknown-key warning).
+    expect(dry).toMatchObject({ genuine: 15, junk: added, junkUnderUnknownKey: 0, warnings: [] });
+    const r = await recoverRuns(admin, keys, { apply: true, expectJunk: dry.junkFingerprint });
     expect(r).toMatchObject({ applied: true, genuine: 15, junk: added });
     expect(await legacyRuns()).toEqual(legacy);
   });

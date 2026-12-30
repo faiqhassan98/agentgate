@@ -562,6 +562,12 @@ earlier one (the password rotation is committed before recovery starts):
    - `junkByKeyId`: the audit key id on each junk run's first `proposed` event (`none` if it has
      none, `invalid` if the id isn't a valid key id; after 20 ids, `other`);
    - `junkUnderRetiredKey`: junk runs whose `proposed` event names a *retired* key id (below);
+   - `junkUnderUnknownKey`, `unknownKeyIds`: junk runs whose `proposed` event names a key id that
+     is neither in the ring nor retired, and those ids (up to 20). **These may be genuine runs whose
+     key is missing** (below);
+   - `warnings`: the two counts above, in plain words, when they aren't 0;
+   - `junkFingerprint`: a SHA-256 over the sorted junk run ids with their states, and the sorted
+     ids of the receipts naming them. `--apply` needs it;
    - `junkReceipts`: receipts that name junk runs;
    - `genuineRowDiffers`: genuine working-state runs whose row says something their audit events
      don't (moved by the login). They are kept, and the gateway reads them from the chain (see
@@ -570,12 +576,18 @@ earlier one (the password rotation is committed before recovery starts):
      `circuit_breaker` and `rate_cap` (all of it is removed);
    - up to 20 correlation IDs of each kind.
 
-   Read it before going on. A genuine run you expected to see counted as junk means a key is
-   missing from the ring: stop and find it.
-5. **Apply:** `npm run recover-runs -- --apply --expect-junk <n>`, where `<n>` is the `junk` count
-   the dry run printed. It refuses if the count is different now (run the dry run again and see
-   what changed). If `junkUnderRetiredKey` is not 0 it also refuses: put the retired key back in
-   the ring (those runs are then checked), or add `--allow-retired-keys` to remove them as junk.
+   Read it before going on, the `warnings` first. A genuine run you expected to see counted as
+   junk means a key is missing from the ring: stop and find it. If `junkUnderUnknownKey` is not 0,
+   look at `unknownKeyIds`: an id you recognise (an old audit key that was never registered, for
+   example on a database upgraded with only a newer key) means those runs are probably genuine.
+   Put that key in the ring, register it (`npm run register-audit-keys`) and run the dry run again.
+5. **Apply:** `npm run recover-runs -- --apply --expect-junk <fingerprint>`, where `<fingerprint>`
+   is the `junkFingerprint` the dry run printed. It refuses if the junk set is different now: a
+   different set of runs or receipts, even of the same size, or a junk run in another state (run
+   the dry run again and see what changed). It also refuses while `junkUnderRetiredKey` is not 0,
+   unless `--allow-retired-keys` (or put the retired key back in the ring, and those runs are
+   checked), and while `junkUnderUnknownKey` is not 0, unless `--allow-unknown-keys`. Add either
+   only once you are sure those runs aren't yours: they are removed as junk.
 6. **Restart every gateway instance** with the new password.
 
 Both commands need `DATABASE_ADMIN_URL` (the owner) and the gateway's `AUDIT_HMAC_KEYS` /
@@ -592,10 +604,16 @@ events the login appends later, naming a genuine run, change nothing and aren't 
 Junk in a finished state matters too: the login can leave `retention_delete_at` empty or set it
 to the year 9999, so retention would never remove it. Nothing the login can add makes a junk
 run look protected:
-- An event under a key id that was never registered (migration 029) counts for nothing. If a
-  registered id in use is missing from the ring, the command refuses to run at all, so a genuine
-  run is never junk for want of its key. An event under a *retired* id (migration 030) can't be
-  checked any more, so `--apply` refuses to remove such a run unless `--allow-retired-keys`.
+- An event with no key id, or one that isn't a valid key id, is junk for certain: the gateway
+  never writes one.
+- An event under a key id that isn't in the ring can't be checked, so its run is counted as junk,
+  but it may be genuine. If a *registered* id in use is missing from the ring, the command refuses
+  to run at all. An id that is neither in the ring nor registered is either made up by the login
+  or a key the gateway used but nobody registered (an upgrade with only a newer key in the ring
+  and registry looks exactly like this), so `--apply` refuses to remove such a run unless
+  `--allow-unknown-keys`. An event under a *retired* id (migration 030) can't be checked any more
+  either, so `--apply` refuses to remove such a run unless `--allow-retired-keys`. The login can
+  add junk under made-up ids to force the operator to decide; it can't make a junk run genuine.
 - A receipt protects nothing on its own. A genuine receipt exists only for a verified decision,
   and a verified decision only on a run with a verified proposal, which is kept anyway. Receipts
   naming junk runs are removed with them, without checking their signatures: a made-up key id
@@ -603,7 +621,8 @@ run look protected:
 
 **What `--apply` does**, in one transaction: locks `action_runs`, `approval_receipts`,
 `quorum_votes`, `circuit_breaker` and `rate_cap` against writes, checks for gateway sessions,
-classifies every run, checks `--expect-junk` and retired key ids, removes the junk runs' receipts
+classifies every run, checks the junk set's fingerprint against `--expect-junk` and the retired
+and unknown key ids, removes the junk runs' receipts
 and the junk runs (their quorum votes go with them) with the two delete guards
 (`trig_action_runs_delete`, `approval_receipts_no_mutate`) disabled for that transaction only,
 empties `circuit_breaker` and `rate_cap`, and enables the guards again. Before committing it
@@ -620,7 +639,11 @@ trips again, and one minute of read quota.
 
 Tested on databases written by real older gateways (the commits before migrations 026 and 028,
 `packages/gateway/test/fixtures/legacy/`, upgraded with every later migration): every one of
-their runs, in every state, is genuine, and `--apply` removes none of them.
+their runs, in every state, is genuine, and `--apply` removes none of them. **Upgrade and
+recovery are tested back to commit `e2ab222` only** (the gateway before migration 026). A
+database written by an older gateway may hold runs these checks were never run against: read the
+dry run carefully there, by state and by key id, and expect genuine runs among the junk until you
+have shown otherwise. Restore from the backup if `--apply` removed one.
 
 **What stays.** Junk audit events: the chain is append-only and later genuine events link to
 them, so deleting them would break `verify` for genuine history. Readers skip them and log a few
@@ -681,7 +704,9 @@ same writes. None of them can cause an execution or a valid receipt.
 | Junk `quorum_votes` rows | Ignored: only verified `quorum_vote` events count, and the real vote is recorded. | Nothing to do (disk only). |
 | Junk audit events next to a run (fake decisions, votes, binding-hash strikes) | Ignored and logged (`audit_event_unverified`). `verify` reports the first one. | Keep the report with the incident record. |
 | Junk `approval_receipts` rows | Ignored. Repair signs the real receipt into the decision's slot, which junk can't take. A decision with only junk rows answers `409 RECEIPT_INVALID` (logged as `receipt_invalid`). Rows the login inserted before 028 are still read for that decision (up to the cutoff), which costs time, not correctness. | Nothing to do; for an unmarked or legacy decision, run `repair-receipts` (see [Missing approval receipts](#missing-approval-receipts)). |
-| `circuit_breaker` rows | Since migration 030 the database bounds them: count 0..1000, times finite and not ahead of its clock, a trip has an end at most one day ahead. The gateway ignores a trip that ends later than its own `CIRCUIT_BREAKER_RESET_SECONDS` from now (logged once per tool as `breaker_row_ignored`), so a trip it didn't write blocks a tool for at most that long after the login is cut off. Its writer caps the count and re-arms a trip that ended or isn't one it wrote, and a breaker update that fails never stops an outcome being recorded (`breaker_update_failed`). Before 030, a count at 2147483647 made the outcome transaction fail with `integer out of range`, and a trip with no end blocked the tool for good. | `recover-runs --apply` empties the table. |
+| `circuit_breaker` rows | Since migration 030 the database bounds them: count 0..1000, times finite and not ahead of its clock, a trip has an end at most one day ahead. The gateway ignores a trip that ends later than its own `CIRCUIT_BREAKER_RESET_SECONDS` from now (logged once per tool as `breaker_row_ignored`), so a trip it didn't write blocks a tool for at most that long after the login is cut off.
+`GET /circuit-breakers` (and the UI) report `tripped` by the same rule, not the row's flag, and
+mark a trip the gateway ignores with `trip_ignored`. Its writer caps the count and re-arms a trip that ended or isn't one it wrote, and a breaker update that fails never stops an outcome being recorded (`breaker_update_failed`). Before 030, a count at 2147483647 made the outcome transaction fail with `integer out of range`, and a trip with no end blocked the tool for good. | `recover-runs --apply` empties the table. |
 | `rate_cap` rows | Since 030: count 0..1,000,000, `window_start` not ahead of the clock; the gateway caps its increment and the sweeper removes windows ahead of the clock. A full current-minute row escalates reads for the rest of that minute. Before 030, future windows with huge counts made reads escalate when those minutes came, and a count at 2147483647 made the read fail. | `recover-runs --apply` empties the table. |
 | A `tool_catalogs` row under a version the gateway hasn't recorded yet | Since migration 028 the gateway still records its own copy (one row per version and content), and logs `tool_catalog_mismatch` (`error`, `security: true`) at every start while other content sits under its version. The gateway uses its own file either way. | Delete the other row in replica mode: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM tool_catalogs WHERE version = '<v>' AND md5(content::text) <> '<md5 of the genuine row>'; COMMIT;` |
 | Junk rows in append-only tables, large objects (`lo_create`) | Disk use only. | `SELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE lomowner = 'agentgate_app'::regrole;` |
@@ -835,6 +860,11 @@ the counts are printed as `NOTICE`s. Every other row is kept.
 A gateway with this change refuses to start before 030 (`apply migration 030`). An id retired
 before 030 was deleted from the registry; it counts as never registered, as before.
 
+Upgrades are tested from databases written at commit `e2ab222` (before migration 026) and later
+only. On a database from an older gateway, run `recover-runs` (the dry run) after migrating and
+read it carefully before trusting it or applying it (see
+[Recovering from a compromised database login](#recovering-from-a-compromised-database-login)).
+
 ### Upgrading to migration 029
 
 Migration 029 adds the audit key id registry (`audit_key_registry`, written by the owner only),
@@ -845,6 +875,9 @@ indexes the run lists, the executor, the sweeper and idempotency use. It keeps e
 2. `npm run migrate`. With `AUDIT_HMAC_KEYS` set in its environment (the gateway's ring), it also
    registers those key ids, and prints them (ids only). Otherwise run `npm run register-audit-keys`
    with the gateway's ring as the owner. The ring must hold every key that signed events you keep.
+   A key left out is never registered, and the gateway doesn't ask for it, but `recover-runs` then
+   counts its runs as junk that may be genuine (`junkUnderUnknownKey`): add it to the ring and run
+   `register-audit-keys` again.
 3. Start the gateways.
 
 A gateway with this change refuses to start before 029 (`apply migration 029`), while no audit

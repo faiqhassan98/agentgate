@@ -15,6 +15,7 @@ import { resourceAllowlistRule } from '@gateway/policy/rules/resourceAllowlist';
 import { applyEventTx } from '@gateway/state-machine/repository';
 import { redactPayload } from '@gateway/audit/redact';
 import { recordConnectorFailure } from '@gateway/connectors/circuitBreakerWriter';
+import { breakerBlocksSql } from '@gateway/connectors/breakerRule';
 import { ReasonCode } from '@gateway/errors/codes';
 import { appendAuditEvent } from '@gateway/audit/writer';
 import { executionClaimTag } from '@gateway/audit/tags';
@@ -66,12 +67,9 @@ type LockedRow = RunRow & {
  * instance's CIRCUIT_BREAKER_RESET_SECONDS (+ 2 s). A trip with no reset_at or
  * one further ahead was not written by the gateway (the database login can
  * write this table) and is ignored (the policy rule reports it). $4 = reset seconds.
+ * The rule is shared (connectors/breakerRule.ts).
  */
-const BREAKER_ALLOW = `
-  (cb.tool_name IS NULL OR cb.tripped = false OR cb.reset_at IS NULL
-   OR cb.reset_at <= clock_timestamp()
-   OR cb.reset_at > clock_timestamp() + make_interval(secs => $4::int + 2))
-`;
+const BREAKER_ALLOW = `(cb.tool_name IS NULL OR NOT ${breakerBlocksSql('cb', 'clock_timestamp()', '$4')})`;
 
 /**
  * The runs the executor may pick up: approved, or executing and never claimed,
@@ -122,9 +120,7 @@ async function findOne(
 async function isBreakerTripped(pool: Pool, toolName: string, resetSecs: number): Promise<boolean> {
   const { rows } = await pool.query<{ tripped: boolean }>(
     `SELECT tripped FROM circuit_breaker
-     WHERE tool_name = $1 AND tripped = true
-       AND reset_at > clock_timestamp()
-       AND reset_at <= clock_timestamp() + make_interval(secs => $2::int + 2)`,
+      WHERE tool_name = $1 AND ${breakerBlocksSql('circuit_breaker', 'clock_timestamp()', '$2')}`,
     [toolName, resetSecs],
   );
   return rows[0]?.tripped === true;

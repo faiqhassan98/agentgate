@@ -56,6 +56,14 @@ describe('verdicts', () => {
     expect(breakerVerdict(breaker(), NOW).label).toBe('No errors recorded');
   });
 
+  it('a trip the gateway ignores (trip_ignored) is a warning, never "Tripped"', () => {
+    const v = breakerVerdict(breaker({ tripped: false, trip_ignored: true, error_count: 5, tripped_at: new Date(NOW).toISOString(),
+      reset_at: new Date(NOW + 23 * 3600_000).toISOString() }), NOW);
+    expect(v).toMatchObject({ label: 'Trip ignored', tone: 'warning' });
+    expect(v.detail).toContain('lets calls through');
+    expect(breakerVerdict(breaker({ tripped: false, trip_ignored: false, error_count: 2 }), NOW).label).toBe('2 errors recorded');
+  });
+
   it('a breaker verdict is never success-toned', () => {
     for (const b of [undefined, breaker(), breaker({ error_count: 2 })]) expect(breakerVerdict(b, NOW).tone).not.toBe('success');
   });

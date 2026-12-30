@@ -27,13 +27,22 @@
  *    never holds a genuine run's correlation_id.
  * A run whose first proposed event is under a RETIRED key id (migration 030)
  * may be genuine and can no longer be checked: --apply refuses while there is
- * one, unless --allow-retired-keys.
+ * one, unless --allow-retired-keys. The same goes for a key id that is neither
+ * in the ring nor retired (never registered, or registered under another
+ * name): a database upgraded with only a newer key in the ring and registry
+ * has genuine runs under the old key that can't be told from junk. --apply
+ * refuses while there is one, unless --allow-unknown-keys; the dry run says so
+ * in `warnings`. A first proposed event with no key id, or one that isn't
+ * key-id-shaped, is junk for certain (the gateway never writes one).
  * Junk audit events stay: the chain is append-only and later genuine events
  * link to them. Readers skip them (and alert, capped).
  *
- * Dry run by default: prints counts (by state, reason and audit key id) and a
- * few correlation ids. --apply needs --expect-junk <n>, the junk count of the
- * dry run, and refuses if it differs. In one transaction it:
+ * Dry run by default: prints counts (by state, reason and audit key id), a few
+ * correlation ids, and junkFingerprint: a SHA-256 over the sorted junk run ids
+ * with their states, and the sorted ids (correlation ids) of the receipts that
+ * name them. --apply needs --expect-junk <fingerprint> and refuses if the junk
+ * set under the lock gives a different one (a different set of the same size,
+ * or a run in another state, included). In one transaction it:
  *   1. locks action_runs, approval_receipts, quorum_votes, circuit_breaker and
  *      rate_cap against writes;
  *   2. refuses if any session of agentgate_app (or another member of
@@ -52,11 +61,12 @@
  * ring (AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID). Never prints a key.
  *
  *   recover-runs                                    # dry run
- *   recover-runs --apply --expect-junk <n> [--allow-retired-keys]
+ *   recover-runs --apply --expect-junk <fingerprint> [--allow-retired-keys] [--allow-unknown-keys]
  *
  * Exit codes: 0 done (dry run or applied); 1 refused or failed (nothing
  * changed); 2 usage or configuration error.
  */
+import { createHash } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import { loadAuditKeyRing, type KeyRing } from '../config';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
@@ -65,8 +75,8 @@ import { readKeyRegistry, registryProblem } from '../audit/keyRegistry';
 import { eventHashProblem, chainedEventFromRow } from '../audit/chain';
 import { loadRunView, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
 
-export const USAGE = 'Usage: recover-runs [--apply --expect-junk <n> [--allow-retired-keys]]\n' +
-  'Dry run unless --apply; --expect-junk is the junk count the dry run printed. Needs DATABASE_ADMIN_URL\n' +
+export const USAGE = 'Usage: recover-runs [--apply --expect-junk <fingerprint> [--allow-retired-keys] [--allow-unknown-keys]]\n' +
+  'Dry run unless --apply; --expect-junk is the junkFingerprint the dry run printed. Needs DATABASE_ADMIN_URL\n' +
   '(the database owner) and the gateway\'s AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID.';
 
 export const WORKING_STATES = ['proposed', 'pending_approval', 'approved', 'executing', 'outcome_unknown'] as const;
@@ -80,6 +90,8 @@ const CHUNK = 5000;
 /** Distinct audit key ids named in junkByKeyId (the rest are counted under "other"). */
 const KEY_IDS_LISTED = 20;
 const KEY_ID_SHAPE = /^[A-Za-z0-9_-]{1,32}$/;
+const FINGERPRINT_SHAPE = /^[0-9a-f]{64}$/;
+const REASON_UNKNOWN_KEY = 'key id neither in the ring nor retired (may be genuine)';
 
 /** The command refused (or rolled back); nothing was changed. */
 export class RecoverRefused extends Error {}
@@ -97,6 +109,17 @@ export interface RecoverReport {
   junkByKeyId: Record<string, number>;
   /** Junk runs whose first proposed event names a retired key id: they may be genuine. */
   junkUnderRetiredKey: number;
+  /**
+   * Junk runs whose first proposed event names a key id that is neither in the
+   * ring nor retired: they may be genuine runs whose key is missing.
+   */
+  junkUnderUnknownKey: number;
+  /** Those key ids (at most 20). */
+  unknownKeyIds: string[];
+  /** SHA-256 over the sorted junk run ids with their states and the sorted junk receipt ids: --expect-junk. */
+  junkFingerprint: string;
+  /** Plain-language warnings to read before --apply. */
+  warnings: string[];
   junkSample: string[];
   /** Receipts naming junk runs (removed with them). */
   junkReceipts: number;
@@ -116,25 +139,47 @@ export interface RecoverHooks {
   afterEnable?: (c: PoolClient) => Promise<void>;
 }
 
-export interface RecoverOptions { apply: boolean; expectJunk?: number; allowRetiredKeys?: boolean }
+export interface RecoverOptions {
+  apply: boolean;
+  /** The dry run's junkFingerprint. */
+  expectJunk?: string;
+  allowRetiredKeys?: boolean;
+  allowUnknownKeys?: boolean;
+}
 
 export function parseRecoverArgs(args: string[]): RecoverOptions | { error: string } {
   let apply = false;
-  let expectJunk: number | undefined;
+  let expectJunk: string | undefined;
   let allowRetiredKeys = false;
+  let allowUnknownKeys = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--apply' && !apply) apply = true;
     else if (a === '--allow-retired-keys' && !allowRetiredKeys) allowRetiredKeys = true;
+    else if (a === '--allow-unknown-keys' && !allowUnknownKeys) allowUnknownKeys = true;
     else if (a === '--expect-junk' && expectJunk === undefined) {
       const v = args[++i] ?? '';
-      if (!/^\d{1,9}$/.test(v)) return { error: '--expect-junk needs the junk count the dry run printed (a whole number)' };
-      expectJunk = Number(v);
+      if (!FINGERPRINT_SHAPE.test(v)) return { error: '--expect-junk needs the junkFingerprint the dry run printed (64 hex characters)' };
+      expectJunk = v;
     } else return { error: `unknown argument: ${a.slice(0, 40)}` };
   }
-  if (apply && expectJunk === undefined) return { error: '--apply needs --expect-junk <n>: the junk count the dry run printed' };
-  if (!apply && (expectJunk !== undefined || allowRetiredKeys)) return { error: '--expect-junk and --allow-retired-keys go with --apply' };
-  return { apply, expectJunk, allowRetiredKeys };
+  if (apply && expectJunk === undefined) return { error: '--apply needs --expect-junk <fingerprint>: the junkFingerprint the dry run printed' };
+  if (!apply && (expectJunk !== undefined || allowRetiredKeys || allowUnknownKeys)) {
+    return { error: '--expect-junk, --allow-retired-keys and --allow-unknown-keys go with --apply' };
+  }
+  return { apply, expectJunk, allowRetiredKeys, allowUnknownKeys };
+}
+
+/**
+ * The junk set's fingerprint: SHA-256 over the junk run ids with their states
+ * and the ids (correlation ids) of the receipts naming them, each list sorted.
+ */
+export function junkFingerprint(runs: Array<{ id: string; state: string }>, receiptIds: string[]): string {
+  const h = createHash('sha256').update('pactra-recover-runs-v1\nruns\n');
+  for (const r of [...runs].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) h.update(`${r.id}:${r.state}\n`);
+  h.update('receipts\n');
+  for (const id of [...receiptIds].sort()) h.update(`${id}\n`);
+  return h.digest('hex');
 }
 
 /** The first 'proposed' event of each run (the one that decides it, src/audit/proposals.ts). */
@@ -190,11 +235,15 @@ export async function recoverRuns(
       const junkByReason: Record<string, number> = {};
       const junkByKeyId: Record<string, number> = {};
       const junkIds: string[] = [];
+      const junkStates: string[] = [];
       const junkCids: string[] = [];
+      const unknownKeyIds = new Set<string>();
+      let unknownKeyIdsMore = false;
       const genuineWorking: string[] = [];
       let examined = 0;
       let genuineCount = 0;
       let junkUnderRetiredKey = 0;
+      let junkUnderUnknownKey = 0;
       for (let after = '00000000-0000-0000-0000-000000000000'; ;) {
         const { rows } = await c.query<{ id: string; correlation_id: string; current_state: string }>(
           `SELECT id, correlation_id, current_state FROM action_runs WHERE id > $1::uuid ORDER BY id LIMIT ${CHUNK}`, [after]);
@@ -214,6 +263,7 @@ export async function recoverRuns(
           }
           s.junk++;
           junkIds.push(r.id);
+          junkStates.push(r.current_state);
           junkCids.push(r.correlation_id);
           const e = first.get(r.id);
           if (!e) { inc(junkByReason, 'no proposed event'); inc(junkByKeyId, 'none'); continue; }
@@ -223,7 +273,15 @@ export async function recoverRuns(
           if (kidLabel in junkByKeyId || Object.keys(junkByKeyId).length < KEY_IDS_LISTED) inc(junkByKeyId, kidLabel);
           else inc(junkByKeyId, 'other');
           if (retired.has(kid) && !keys.keys.has(kid)) { junkUnderRetiredKey++; inc(junkByReason, 'retired key id (can\'t be checked)'); }
-          else if (!keys.keys.has(kid)) inc(junkByReason, 'unregistered or unknown key id');
+          else if (kidLabel === 'invalid') inc(junkByReason, 'no valid key id');
+          else if (!keys.keys.has(kid)) {
+            // Never registered, or registered and missing from the ring: a genuine run under a
+            // key nobody put in the ring or registry looks exactly like this.
+            junkUnderUnknownKey++;
+            inc(junkByReason, REASON_UNKNOWN_KEY);
+            if (unknownKeyIds.has(kid) || unknownKeyIds.size < KEY_IDS_LISTED) unknownKeyIds.add(kid);
+            else unknownKeyIdsMore = true;
+          }
           else inc(junkByReason, eventHashProblem(ev, keys) === null ? 'verifies' : 'proposed event does not verify');
         }
       }
@@ -237,11 +295,25 @@ export async function recoverRuns(
           if (!v.ok || v.value.mismatches.length > 0) differs.push(row.correlation_id);
         }
       }
-      let junkReceipts = 0;
+      const receiptIds: string[] = [];
       for (let i = 0; i < junkCids.length; i += CHUNK) {
-        const { rows: rc } = await c.query<{ n: number }>(
-          'SELECT count(*)::int AS n FROM approval_receipts WHERE correlation_id = ANY($1::text[])', [junkCids.slice(i, i + CHUNK)]);
-        junkReceipts += rc[0]!.n;
+        const { rows: rc } = await c.query<{ correlation_id: string }>(
+          'SELECT correlation_id FROM approval_receipts WHERE correlation_id = ANY($1::text[])', [junkCids.slice(i, i + CHUNK)]);
+        for (const r of rc) receiptIds.push(r.correlation_id);
+      }
+      const junkReceipts = receiptIds.length;
+      const fingerprint = junkFingerprint(junkIds.map((id, i) => ({ id, state: junkStates[i]! })), receiptIds);
+      const warnings: string[] = [];
+      if (junkUnderUnknownKey > 0) {
+        warnings.push(`${junkUnderUnknownKey} junk run(s) have a first proposed event under audit key id(s) ` +
+          `${[...unknownKeyIds].join(', ')}${unknownKeyIdsMore ? ' (and others)' : ''} ` +
+          'that are neither in the ring nor retired. These may be genuine runs whose key is missing from AUDIT_HMAC_KEYS ' +
+          '(for example a database upgraded with only a newer key registered). If you have the key, put it in the ring, ' +
+          'register it (register-audit-keys) and run the dry run again. --apply refuses while there are any, unless --allow-unknown-keys.');
+      }
+      if (junkUnderRetiredKey > 0) {
+        warnings.push(`${junkUnderRetiredKey} junk run(s) have a first proposed event under a retired audit key id. ` +
+          'These may be genuine runs and can no longer be checked. --apply refuses while there are any, unless --allow-retired-keys.');
       }
       const { rows: br } = await c.query<{ n: number; tripped: number; tools: string[] | null }>(
         `SELECT count(*)::int AS n, count(*) FILTER (WHERE tripped)::int AS tripped,
@@ -250,7 +322,7 @@ export async function recoverRuns(
       const { rows: rcap } = await c.query<{ n: number }>('SELECT count(*)::int AS n FROM rate_cap');
       const report: RecoverReport = {
         applied: false, examined, genuine: genuineCount, junk: junkIds.length, byState, junkByReason, junkByKeyId,
-        junkUnderRetiredKey, junkSample: junkCids.slice(0, SAMPLE), junkReceipts,
+        junkUnderRetiredKey, junkUnderUnknownKey, unknownKeyIds: [...unknownKeyIds], junkFingerprint: fingerprint, warnings, junkSample: junkCids.slice(0, SAMPLE), junkReceipts,
         genuineRowDiffers: differs.length, genuineRowDiffersSample: differs.slice(0, SAMPLE),
         breakerRows: br[0]!.n, breakerTripped: br[0]!.tripped, breakerToolsSample: br[0]!.tools ?? [], rateCapRows: rcap[0]!.n,
       };
@@ -259,13 +331,18 @@ export async function recoverRuns(
         await c.query('ROLLBACK');
         return report;
       }
-      if (opts.expectJunk !== junkIds.length) {
-        throw new RecoverRefused(`--apply refused: ${junkIds.length} junk run(s) now, but --expect-junk ${String(opts.expectJunk)}. ` +
-          'Run the dry run again and check what changed');
+      if (opts.expectJunk !== fingerprint) {
+        throw new RecoverRefused(`--apply refused: the junk set now (${junkIds.length} run(s), ${junkReceipts} receipt(s)) has ` +
+          `fingerprint ${fingerprint}, not the --expect-junk given. Run the dry run again and check what changed`);
       }
       if (junkUnderRetiredKey > 0 && opts.allowRetiredKeys !== true) {
         throw new RecoverRefused(`--apply refused: ${junkUnderRetiredKey} run(s) have a proposed event under a retired audit key id ` +
           '(they may be genuine, and can no longer be checked). Put the key back in the ring, or add --allow-retired-keys to remove them');
+      }
+      if (junkUnderUnknownKey > 0 && opts.allowUnknownKeys !== true) {
+        throw new RecoverRefused(`--apply refused: ${junkUnderUnknownKey} run(s) have a first proposed event under audit key id(s) ` +
+          `${[...unknownKeyIds].join(', ')} neither in the ring nor retired (they may be genuine runs whose key is missing). ` +
+          'Put the key in the ring and register it, or add --allow-unknown-keys to remove them');
       }
       if (junkIds.length === 0 && report.breakerRows === 0 && report.rateCapRows === 0) {
         await c.query('ROLLBACK');
@@ -335,8 +412,9 @@ async function main(): Promise<number> {
     const report = await recoverRuns(pool, keys, args);
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     if (!args.apply && (report.junk > 0 || report.breakerRows > 0 || report.rateCapRows > 0)) {
-      process.stderr.write(`dry run: nothing was changed. Take a backup, then run with --apply --expect-junk ${report.junk}` +
-        `${report.junkUnderRetiredKey > 0 ? ' (and read junkUnderRetiredKey first)' : ''}.\n`);
+      for (const w of report.warnings) process.stderr.write(`WARNING: ${w}\n`);
+      process.stderr.write(`dry run: nothing was changed. Read the report${report.warnings.length > 0 ? ' and the warnings' : ''}, ` +
+        `take a backup, then run with --apply --expect-junk ${report.junkFingerprint}.\n`);
     }
     return 0;
   } catch (err) {

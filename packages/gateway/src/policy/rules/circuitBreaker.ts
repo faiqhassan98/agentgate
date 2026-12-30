@@ -3,6 +3,7 @@ import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
 import { coalesceNow } from '@gateway/db/time';
 import { alertOnce } from '@gateway/audit/alerts';
+import { breakerBlocksSql, breakerIgnoredSql } from '@gateway/connectors/breakerRule';
 
 /**
  * Blocks if the circuit is tripped and still running: reset_at > DB now.
@@ -12,7 +13,8 @@ import { alertOnce } from '@gateway/audit/alerts';
  * (+ 2 s), was not written by this gateway (the database login can write the
  * table; migration 030 bounds it to one day): it is ignored, and reported once
  * per tool as a security alert, so such a row can't block a tool for good.
- * Every instance should use the same CIRCUIT_BREAKER_RESET_SECONDS.
+ * Every instance should use the same CIRCUIT_BREAKER_RESET_SECONDS. The rule
+ * is shared with the executor and GET /circuit-breakers (connectors/breakerRule.ts).
  */
 export async function circuitBreakerRule(
   client: PoolClient,
@@ -20,11 +22,12 @@ export async function circuitBreakerRule(
   clockOverride: Date | null,
   resetSecs: number,
 ): Promise<PolicyVerdict> {
+  const now = coalesceNow('$2');
   const { rows } = await client.query<{ running: boolean; foreign: boolean }>(
-    `SELECT reset_at IS NOT NULL AND reset_at > ${coalesceNow('$2')} AS running,
-            reset_at IS NULL OR reset_at > ${coalesceNow('$2')} + make_interval(secs => $3::int + 2) AS foreign
+    `SELECT ${breakerBlocksSql('circuit_breaker', now, '$3')} AS running,
+            ${breakerIgnoredSql('circuit_breaker', now, '$3')} AS foreign
        FROM circuit_breaker
-      WHERE tool_name = $1 AND tripped = true`,
+      WHERE tool_name = $1`,
     [toolName, clockOverride, resetSecs],
   );
   const row = rows[0];

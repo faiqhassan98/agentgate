@@ -94,6 +94,13 @@ describe('sidebar circuit breakers', () => {
     expect(rail.textContent).not.toMatch(/\bok\b|healthy/i);
   });
 
+  it('breakerSummary: an ignored trip is a warning, counted apart from tripped ones', () => {
+    const ignored = breaker({ trip_ignored: true, reset_at: iso(23 * 3600_000) });
+    expect(breakerSummary([ignored, breaker({ error_count: 4 })], NOW))
+      .toMatchObject({ tone: 'warning', short: ['1', 'ignored'], label: '1 circuit breaker marked tripped, ignored by the gateway' });
+    expect(breakerSummary([breaker({ tripped: true }), ignored], NOW)).toMatchObject({ tone: 'danger', short: ['1', 'tripped'] });
+  });
+
   it('breakerSummary: tripped beats reset-passed beats none', () => {
     const tripped = breaker({ tripped: true });
     const passed = breaker({ tripped: true, reset_at: iso(-1000) });

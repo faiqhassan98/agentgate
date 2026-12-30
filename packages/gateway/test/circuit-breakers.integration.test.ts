@@ -8,6 +8,7 @@ import { loadConfig, GatewayConfig } from '../src/config';
 import { loadCatalog } from '../src/tools/catalog';
 import { ToolCatalog } from '../src/tools/registry';
 import { testDatabaseUrl } from './helpers/testDb';
+import { circuitBreakerRule } from '../src/policy/rules/circuitBreaker';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DB_URL           = testDatabaseUrl();
@@ -139,5 +140,44 @@ describe('GET /circuit-breakers — results', () => {
     expect((res.body.circuit_breakers as Array<{ tool_name: string }>).map(r => r.tool_name)).toEqual(['read_tool']);
     expect(ms).toBeLessThan(1000); // fad9bdf: all 100,001 rows in one answer
     await pool.query(`DELETE FROM circuit_breaker`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// `tripped` is the gateway's rule, not the row's flag (b64684d returned the flag)
+// ---------------------------------------------------------------------------
+
+describe('GET /circuit-breakers — tripped is what the policy and the executor apply', () => {
+  const CASES = [
+    // [tool, tripped_at, reset_at, expected tripped, expected trip_ignored]
+    { tool: 'test_write', trippedAt: `clock_timestamp() - interval '1 minute'`, resetAt: `clock_timestamp() + interval '4 minutes'`, tripped: true, ignored: false },
+    { tool: 'test_read', trippedAt: `clock_timestamp() - interval '10 minutes'`, resetAt: `clock_timestamp() - interval '5 minutes'`, tripped: false, ignored: false },
+    // Further ahead than CIRCUIT_BREAKER_RESET_SECONDS: not the gateway's, ignored by the policy and the executor.
+    { tool: 'write_tool', trippedAt: 'clock_timestamp()', resetAt: `clock_timestamp() + interval '23 hours'`, tripped: false, ignored: true },
+    { tool: 'read_tool', trippedAt: null, resetAt: null, tripped: false, ignored: false },
+  ] as const;
+
+  beforeAll(async () => {
+    expect(config.circuitBreakerResetSecs).toBe(300);
+    await pool.query('DELETE FROM circuit_breaker');
+    for (const c of CASES) {
+      await pool.query(
+        `INSERT INTO circuit_breaker (tool_name, error_count, last_error_at, tripped, tripped_at, reset_at)
+         VALUES ($1, 5, clock_timestamp(), $2, ${c.trippedAt ?? 'NULL'}, ${c.resetAt ?? 'NULL'})`,
+        [c.tool, c.trippedAt !== null]);
+    }
+  });
+  afterAll(async () => { await pool.query('DELETE FROM circuit_breaker'); });
+
+  it.each(CASES)('$tool: tripped $tripped, trip_ignored $ignored, the same as the policy rule', async c => {
+    const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
+    expect(res.status).toBe(200);
+    const row = (res.body.circuit_breakers as Array<Record<string, unknown>>).find(r => r['tool_name'] === c.tool);
+    expect(row).toMatchObject({ tripped: c.tripped, trip_ignored: c.ignored });
+    const client = await pool.connect();
+    try {
+      const v = await circuitBreakerRule(client, c.tool, null, config.circuitBreakerResetSecs);
+      expect(v.outcome === 'block').toBe(c.tripped);
+    } finally { client.release(); }
   });
 });
