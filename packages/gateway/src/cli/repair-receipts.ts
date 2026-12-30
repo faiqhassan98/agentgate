@@ -36,6 +36,8 @@
 import { Pool } from 'pg';
 import { loadConfig } from '../config';
 import { CLI_POOL_OPTIONS, isUnavailableError } from '../db/pool';
+import { pinnedConnection } from '../db/session';
+import { ringProblem } from '../audit/keyRegistry';
 import {
   findCandidates, hasValidReceipt, insertReceipt, proveDecision, repairContext, repairKeys, type RepairContext, type RefusalCheck,
 } from '../receipt/repair';
@@ -106,6 +108,9 @@ export interface RepairReceiptsResult { exitCode: 0 | 1 | 2 | 3; output: string 
 
 /** The testable core: examines (and with --confirm signs) the decisions in the window. */
 export async function runRepairReceipts(pool: Pool, ctx: RepairContext, args: RepairReceiptsArgs): Promise<RepairReceiptsResult> {
+  // A wrong audit key value for a registered id would refuse genuine decisions (migration 031).
+  const ringRefusal = await ringProblem(pool, ctx.auditKeys);
+  if (ringRefusal !== null) return { exitCode: 2, output: JSON.stringify({ ok: false, reason: ringRefusal }) };
   const sign: Listed[] = [];
   const already: string[] = [];
   const refused: Array<{ correlation_id: string; check: RefusalCheck; detail: string }> = [];
@@ -189,7 +194,7 @@ async function main(): Promise<void> {
     process.stderr.write('receipt signing is not configured (RECEIPT_SIGNING_KEYS); nothing to do\n');
     process.exit(2);
   }
-  const pool = new Pool({ connectionString: databaseUrl, max: 2, ...CLI_POOL_OPTIONS });
+  const pool = new Pool({ ...pinnedConnection(databaseUrl), max: 2, ...CLI_POOL_OPTIONS });
   pool.on('error', () => { /* an idle connection died; the next query reports it */ });
   let result: RepairReceiptsResult;
   try {

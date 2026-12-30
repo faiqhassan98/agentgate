@@ -9,6 +9,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Client } from 'pg';
 import { testDatabaseUrl } from './testDb';
+import { keyCheckValue } from '@gateway/audit/keyRegistry';
 
 export const SERVER_JS = process.env['PACTRA_SERVER_JS'] ?? join(__dirname, '..', '..', 'dist', 'server.js');
 export const DIST_DIR = join(SERVER_JS, '..');
@@ -49,18 +50,32 @@ export interface GatewayProcess {
  * Registers the audit key ids of `env` (AUDIT_HMAC_KEYS) as the database owner,
  * as the upgrade and rotation steps do (register-audit-keys, docs/operations.md):
  * the gateway refuses to start with an active key id that isn't registered
- * (migration 029). Only key ids are sent. Skipped before migration 029, and when
- * env.PACTRA_TEST_NO_REGISTER is set (tests of that refusal).
+ * (migration 029), or a registered id in its ring with no matching check value
+ * (031). A check value already set is kept (a ring with another value is then
+ * refused, as in production). Unlike register-audit-keys, the earliest event
+ * under an id isn't checked first (keyCheck.integration.test.ts tests that).
+ * Skipped before migration 029, and when env.PACTRA_TEST_NO_REGISTER is set
+ * (tests of those refusals).
  */
 export async function registerAuditKeyIds(env: NodeJS.ProcessEnv): Promise<void> {
-  const ids = (env['AUDIT_HMAC_KEYS'] ?? '').split(',').map(e => e.slice(0, e.indexOf(':'))).filter(id => id.length > 0);
-  if (ids.length === 0) return;
+  const entries = (env['AUDIT_HMAC_KEYS'] ?? '').split(',').map(e => ({ id: e.slice(0, Math.max(e.indexOf(':'), 0)), key: e.slice(e.indexOf(':') + 1) }))
+    .filter(e => e.id.length > 0);
+  if (entries.length === 0) return;
   const c = new Client({ connectionString: testDatabaseUrl() });
   await c.connect();
   try {
-    const { rows } = await c.query<{ ok: boolean }>(`SELECT to_regclass('public.audit_key_registry') IS NOT NULL AS ok`);
+    const { rows } = await c.query<{ ok: boolean; v031: boolean }>(
+      `SELECT to_regclass('public.audit_key_registry') IS NOT NULL AS ok,
+              EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.audit_key_registry') AND attname = 'check_value') AS v031`);
     if (!rows[0]!.ok) return;
-    await c.query('INSERT INTO audit_key_registry (key_id) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [ids]);
+    if (!rows[0]!.v031) {
+      await c.query('INSERT INTO audit_key_registry (key_id) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [entries.map(e => e.id)]);
+      return;
+    }
+    await c.query(
+      `INSERT INTO audit_key_registry (key_id, check_value) SELECT * FROM unnest($1::text[], $2::text[])
+       ON CONFLICT (key_id) DO UPDATE SET check_value = COALESCE(audit_key_registry.check_value, EXCLUDED.check_value)`,
+      [entries.map(e => e.id), entries.map(e => keyCheckValue(e.key, e.id))]);
   } finally {
     await c.end();
   }

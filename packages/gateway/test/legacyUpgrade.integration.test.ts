@@ -16,6 +16,7 @@ import { restoreLegacy, upgradeLegacy, type LegacyEra } from './helpers/legacyFi
 import { junkEvents, junkProposal, junkRuns } from './helpers/junk';
 import { startGateway } from './helpers/gatewayProcess';
 import { recoverRuns } from '../src/cli/recover-runs';
+import { registerAuditKeys } from '../src/cli/register-audit-keys';
 import { makeKeyRing } from '../src/config';
 import { LEGACY } from './legacy/legacyKeys';
 
@@ -47,7 +48,8 @@ describe.each(['pre026', 'pre028'] as LegacyEra[])('%s', era => {
     await restoreLegacy(admin, era);
     legacy = await legacyRuns();
     await upgradeLegacy(admin, era);
-    await admin.query(`INSERT INTO audit_key_registry (key_id) VALUES ($1)`, [LEGACY.auditKeyId]);
+    // register-audit-keys, as the upgrade does: it sets the check value once the earliest legacy event under the id verifies.
+    expect(await registerAuditKeys(admin, keys)).toMatchObject({ checkValuesSet: [LEGACY.auditKeyId], overridden: [] });
   });
 
   it('the fixture holds real runs in every finished state and one pending', () => {
@@ -76,9 +78,13 @@ describe.each(['pre026', 'pre028'] as LegacyEra[])('%s', era => {
       await app.end();
     }
     const dry = await recoverRuns(admin, keys, { apply: false });
-    // Junk under the legacy key id itself: in the ring, so certainly junk (no unknown-key warning).
-    expect(dry).toMatchObject({ genuine: 15, junk: added, junkUnderUnknownKey: 0, warnings: [] });
-    const r = await recoverRuns(admin, keys, { apply: true, expectJunk: dry.junkFingerprint });
+    // Junk under the legacy key id itself, with HMACs that don't verify: not an unknown key, but the
+    // safety net counts it (it could be a wrong key value or an environment problem), so --apply needs
+    // --allow-failed-verification.
+    expect(dry).toMatchObject({ genuine: 15, junk: added, junkUnderUnknownKey: 0, junkFailedVerification: added });
+    expect(dry.warnings).toHaveLength(1);
+    await expect(recoverRuns(admin, keys, { apply: true, expectJunk: dry.junkFingerprint })).rejects.toThrow(/--allow-failed-verification/);
+    const r = await recoverRuns(admin, keys, { apply: true, expectJunk: dry.junkFingerprint, allowFailedVerification: true });
     expect(r).toMatchObject({ applied: true, genuine: 15, junk: added });
     expect(await legacyRuns()).toEqual(legacy);
   });

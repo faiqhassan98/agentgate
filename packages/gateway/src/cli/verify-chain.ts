@@ -14,6 +14,8 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { Pool } from 'pg';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
+import { pinnedConnection } from '../db/session';
+import { ringProblem } from '../audit/keyRegistry';
 import { chainedEventFromRow, createChainVerifier, GENESIS_HASH } from '../audit/chain';
 import type { ChainedEvent } from '../audit/chain';
 import { reconcileRunsWithChain } from '../audit/reconcile';
@@ -160,13 +162,16 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
     }
   }
 
-  const pool = new Pool({ connectionString: databaseUrl, max: 1, ...CLI_POOL_OPTIONS });
+  const pool = new Pool({ ...pinnedConnection(databaseUrl), max: 1, ...CLI_POOL_OPTIONS });
   // A connection that dies while idle in the pool must not crash the CLI; it is finishing anyway.
   pool.on('error', () => { /* ignore */ });
   let connected = false;
   try {
     return await withClient(pool, async client => {
       connected = true;
+      // A ring with a wrong value for a registered id would report genuine events as tampered (migration 031).
+      const problem = await ringProblem(client, keyRing);
+      if (problem !== null) return { exitCode: 2 as const, output: problem };
       try {
         await client.query(`BEGIN ISOLATION LEVEL ${isolationLevel} READ ONLY`);
 

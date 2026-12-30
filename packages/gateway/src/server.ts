@@ -13,6 +13,7 @@ import type { IdentityProvider } from './auth/identity';
 import { logger } from './logger';
 import { installProcessHandlers } from './logging/process';
 import { safePath } from './logging/serializeError';
+import { pinnedConnection } from './db/session';
 import { readKeyRegistry, registryProblem } from './audit/keyRegistry';
 import { repairContext, repairMissingReceipts } from './receipt/repair';
 import { gatewayPoolOptions, withClient } from './db/pool';
@@ -41,7 +42,7 @@ export async function main(): Promise<void> {
   // opens (src/db/roleSettings.ts), on a connection whose startup options outrank them.
   let rolsuper: boolean;
   const cleanup = new Pool({
-    connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 5000, options: CLEANUP_SESSION_OPTIONS,
+    ...pinnedConnection(config.databaseUrl, CLEANUP_SESSION_OPTIONS), max: 1, connectionTimeoutMillis: 5000,
   });
   cleanup.on('error', () => { /* reported by the query below */ });
   try {
@@ -74,7 +75,7 @@ export async function main(): Promise<void> {
   // no per-session SET hook needed. The statement_timeout is read once, on a fresh short-lived
   // probe connection: the gateway pool's client-side query timeout is derived from it.
   let statementTimeoutMs: number;
-  const probe = new Pool({ connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 5000 });
+  const probe = new Pool({ ...pinnedConnection(config.databaseUrl), max: 1, connectionTimeoutMillis: 5000 });
   probe.on('error', () => { /* reported by the query below */ });
   try {
     const { rows } = await probe.query<{ statement_timeout_ms: string | null }>(
@@ -99,7 +100,7 @@ export async function main(): Promise<void> {
   }
 
   const pool = new Pool({
-    connectionString: config.databaseUrl, max: config.dbPoolMax, connectionTimeoutMillis: 5000, ...netOptions,
+    ...pinnedConnection(config.databaseUrl), max: config.dbPoolMax, connectionTimeoutMillis: 5000, ...netOptions,
   });
   logger.info({ statement_timeout_ms: statementTimeoutMs, query_timeout_ms: netOptions.query_timeout }, 'database pool ready');
 
@@ -151,9 +152,10 @@ export async function main(): Promise<void> {
     return;
   }
 
-  // Migrations 029/030: the audit key ids that signed genuine events, registered by the database
-  // owner. A registered id missing from the ring, or an active id that isn't registered, stops
-  // the gateway: a key removed by mistake would make its genuine runs look like junk.
+  // Migrations 029-031: the audit key ids that signed genuine events, registered by the database
+  // owner. A registered id missing from the ring, an active id that isn't registered, or a ring
+  // value that doesn't give a registered id's check value (or no check value) stops the gateway:
+  // a key removed or mistyped would make its genuine runs look like junk.
   try {
     const registered = await readKeyRegistry(pool);
     if (registered === null) {
@@ -161,8 +163,8 @@ export async function main(): Promise<void> {
       process.exit(1);
       return;
     }
-    if (registered === 'pre030') {
-      logger.fatal('database schema is out of date: apply migration 030 (npm run migrate)');
+    if (registered === 'pre030' || registered === 'pre031') {
+      logger.fatal('database schema is out of date: apply migration 031 (npm run migrate), then run register-audit-keys');
       process.exit(1);
       return;
     }
@@ -173,7 +175,7 @@ export async function main(): Promise<void> {
       return;
     }
   } catch (err) {
-    logger.fatal({ err }, 'could not read the audit key registry (apply migrations 029 and 030)');
+    logger.fatal({ err }, 'could not read the audit key registry (apply migrations 029 to 031)');
     process.exit(1);
     return;
   }

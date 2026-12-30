@@ -19,6 +19,7 @@ import { seedRun } from './helpers/seedRuns';
 import { junkRuns } from './helpers/junk';
 import { loadConfig, makeKeyRing, type GatewayConfig } from '../src/config';
 import { recoverRuns, RecoverRefused, type RecoverOptions } from '../src/cli/recover-runs';
+import { keyCheckValue } from '../src/audit/keyRegistry';
 
 jest.setTimeout(120_000);
 
@@ -70,7 +71,7 @@ describe('a genuine run under a key missing from the ring and the registry', () 
     newRun = await seedRun(admin, configWith(`k2:${K2}`, 'k2'), {
       state: 'pending_approval', toolName: 'test_write', actionClass: 'write', riskTier: 2, payload: {}, actorId: 'rk-agent',
     });
-    await admin.query(`INSERT INTO audit_key_registry (key_id) VALUES ('k2')`);
+    await admin.query(`INSERT INTO audit_key_registry (key_id, check_value) VALUES ('k2', $1)`, [keyCheckValue(K2, 'k2')]);
   });
 
   it('the dry run counts it as junk, and says plainly it may be a genuine run whose key is missing', async () => {
@@ -88,7 +89,7 @@ describe('a genuine run under a key missing from the ring and the registry', () 
   });
 
   it('once the key is back in the ring (and registered), the run is genuine and nothing is junk', async () => {
-    await admin.query(`INSERT INTO audit_key_registry (key_id) VALUES ('k1')`);
+    await admin.query(`INSERT INTO audit_key_registry (key_id, check_value) VALUES ('k1', $1)`, [keyCheckValue(K1, 'k1')]);
     try {
       const both = makeKeyRing(K2, 'k2');
       both.keys.set('k1', K1);

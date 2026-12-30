@@ -20,6 +20,7 @@ import { adminSeed } from './helpers/adminSeed';
 import { loadConfig, type GatewayConfig } from '../src/config';
 import { CATALOG_VERSION, createIdentity, decide, receiptOf, seedProposal } from './helpers/receiptSeed';
 import { junkEvents, junkProposal, junkRuns, type JunkRun } from './helpers/junk';
+import { keyCheckValue } from '../src/audit/keyRegistry';
 import { junkFingerprint, parseRecoverArgs, recoverRuns, RecoverRefused, type RecoverOptions } from '../src/cli/recover-runs';
 
 jest.setTimeout(180_000);
@@ -35,13 +36,14 @@ let junk: JunkRun[] = [];
 let retiredJunk: JunkRun[] = [];
 const JUNK = 500 + 250 + 1;
 const { privateKey } = generateKeyPairSync('ed25519', { privateKeyEncoding: { type: 'pkcs8', format: 'der' } });
+const K1 = 'recover-audit-key-that-is-32-chars!';
 const RECEIPT_KEY = Buffer.from(privateKey as unknown as ArrayBuffer).toString('base64url');
 
 function configFor(): GatewayConfig {
   const saved = { ...process.env };
   Object.assign(process.env, {
     DATABASE_URL: DB_URL, IDENTITY_TABLE_MODE: 'db', TOKEN_HMAC_PEPPER: 'recover-token-pepper-32-chars-min!!',
-    AUDIT_HMAC_KEYS: 'k1:recover-audit-key-that-is-32-chars!', AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
+    AUDIT_HMAC_KEYS: `k1:${K1}`, AUDIT_HMAC_ACTIVE_KEY_ID: 'k1',
     PAYLOAD_KEYS: `k1:${'6'.repeat(64)}`, PAYLOAD_ACTIVE_KEY_ID: 'k1', REDACTION_HMAC_KEY: 'recover-redaction-key-32-chars-min!!',
     EXECUTOR_ENABLED: 'false',
     RECEIPT_SIGNING_KEYS: `rk1:${RECEIPT_KEY}`, RECEIPT_SIGNING_ACTIVE_KEY_ID: 'rk1',
@@ -65,7 +67,8 @@ const genuineLeft = () => count('SELECT count(*) AS n FROM action_runs WHERE id 
 beforeAll(async () => {
   admin = new Pool({ connectionString: DB_URL, max: 4 });
   await resetAndMigrate(admin);
-  await admin.query(`INSERT INTO audit_key_registry (key_id) VALUES ('k1')`);
+  // As register-audit-keys sets it (migration 031: the check value of the ring's k1).
+  await admin.query(`INSERT INTO audit_key_registry (key_id, check_value) VALUES ('k1', $1)`, [keyCheckValue(K1, 'k1')]);
   await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
   const u = new URL(DB_URL);
   app = new Pool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 4 });
@@ -147,10 +150,13 @@ afterAll(async () => {
   await admin?.end();
 });
 
-/** --apply with the current dry run's fingerprint (the 500 'k-made-up' runs need --allow-unknown-keys). */
+/**
+ * --apply with the current dry run's fingerprint (the 500 'k-made-up' runs need --allow-unknown-keys, the
+ * 250 under k1 that don't verify --allow-failed-verification).
+ */
 const apply = async (extra: Partial<RecoverOptions> = {}): Promise<RecoverOptions> => ({
   apply: true, expectJunk: (await recoverRuns(admin, config.auditHmacKeys, { apply: false })).junkFingerprint,
-  allowRetiredKeys: true, allowUnknownKeys: true, ...extra,
+  allowRetiredKeys: true, allowUnknownKeys: true, allowFailedVerification: true, ...extra,
 });
 const FP_A = 'a'.repeat(64);
 
@@ -159,14 +165,16 @@ describe('recoverRuns', () => {
     const r = await recoverRuns(admin, config.auditHmacKeys, { apply: false });
     expect(r).toMatchObject({
       applied: false, junk: JUNK, genuine: 5, junkReceipts: 500, junkUnderRetiredKey: 1, junkUnderUnknownKey: 500, unknownKeyIds: ['k-made-up'],
+      junkFailedVerification: 250,
     });
     expect(r.junkByReason).toEqual({
       'key id neither in the ring nor retired (may be genuine)': 500, 'proposed event does not verify': 250,
       'retired key id (can\'t be checked)': 1,
     });
-    expect(r.warnings).toHaveLength(2);
+    expect(r.warnings).toHaveLength(3);
     expect(r.warnings[0]).toMatch(/500 junk run.*k-made-up.*may be genuine runs whose key is missing/);
-    expect(r.warnings[1]).toMatch(/1 junk run.*retired/);
+    expect(r.warnings[1]).toMatch(/250 junk run.*does not verify.*tampering, OR a wrong key value or an environment problem/);
+    expect(r.warnings[2]).toMatch(/1 junk run.*retired/);
     expect(r.junkFingerprint).toMatch(/^[0-9a-f]{64}$/);
     expect(r.junkByKeyId).toEqual({ 'k-made-up': 500, k1: 250, 'k-old': 1 });
     expect(r.byState).toEqual({
@@ -181,7 +189,12 @@ describe('recoverRuns', () => {
   });
 
   it('arguments: --apply needs --expect-junk', () => {
-    expect(parseRecoverArgs([])).toEqual({ apply: false, expectJunk: undefined, allowRetiredKeys: false, allowUnknownKeys: false });
+    expect(parseRecoverArgs([])).toEqual({
+      apply: false, expectJunk: undefined, allowRetiredKeys: false, allowUnknownKeys: false, allowFailedVerification: false,
+    });
+    expect(parseRecoverArgs(['--allow-failed-verification'])).toHaveProperty('error');
+    expect(parseRecoverArgs(['--apply', '--expect-junk', FP_A, '--allow-failed-verification']))
+      .toMatchObject({ apply: true, expectJunk: FP_A, allowFailedVerification: true });
     expect(parseRecoverArgs(['--apply'])).toHaveProperty('error');
     expect(parseRecoverArgs(['--apply', '--expect-junk', 'x'])).toHaveProperty('error');
     expect(parseRecoverArgs(['--apply', '--expect-junk', '3'])).toHaveProperty('error'); // a count is no longer accepted
@@ -189,7 +202,7 @@ describe('recoverRuns', () => {
     expect(parseRecoverArgs(['--expect-junk', FP_A])).toHaveProperty('error');
     expect(parseRecoverArgs(['--allow-unknown-keys'])).toHaveProperty('error');
     expect(parseRecoverArgs(['--apply', '--expect-junk', FP_A, '--allow-retired-keys', '--allow-unknown-keys']))
-      .toEqual({ apply: true, expectJunk: FP_A, allowRetiredKeys: true, allowUnknownKeys: true });
+      .toEqual({ apply: true, expectJunk: FP_A, allowRetiredKeys: true, allowUnknownKeys: true, allowFailedVerification: false });
   });
 
   it('--apply refuses while an agentgate_app session is connected', async () => {
@@ -207,6 +220,12 @@ describe('recoverRuns', () => {
 
   it('--apply refuses while a run\'s proposed event names a retired key id, unless --allow-retired-keys', async () => {
     await expect(recoverRuns(admin, config.auditHmacKeys, await apply({ allowRetiredKeys: false }))).rejects.toThrow(/retired audit key id/);
+    expect(await junkLeft()).toBe(JUNK);
+  });
+
+  it('--apply refuses while a run\'s proposed event names a ring key id and fails verification, unless --allow-failed-verification', async () => {
+    await expect(recoverRuns(admin, config.auditHmacKeys, await apply({ allowFailedVerification: false })))
+      .rejects.toThrow(/250 run\(s\).*does not verify.*--allow-failed-verification/s);
     expect(await junkLeft()).toBe(JUNK);
   });
 
@@ -277,7 +296,7 @@ describe('recoverRuns', () => {
     try {
       await expect(recoverRuns(admin, config.auditHmacKeys, { apply: false })).rejects.toThrow(/register-audit-keys/);
     } finally {
-      await admin.query(`INSERT INTO audit_key_registry (key_id) VALUES ('k1')`);
+      await admin.query(`INSERT INTO audit_key_registry (key_id, check_value) VALUES ('k1', $1)`, [keyCheckValue(K1, 'k1')]);
     }
   });
 });

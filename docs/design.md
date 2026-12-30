@@ -60,14 +60,18 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
     `proposed` event are left out of the run lists, never claimed by the executor and never
     swept (`src/audit/proposals.ts`). The audit key ids the gateway may use are listed in
     `audit_key_registry`, which only the database owner can write; the gateway refuses to start
-    if a listed id is missing from its ring; retired ids stay listed, marked (030). A run is
-    genuine only if its first `proposed` event verifies. The database bounds the circuit breaker
+    if a listed id is missing from its ring; retired ids stay listed, marked (030). Each listed
+    id has a check value (an HMAC of a fixed text and the id, set once its earliest event
+    verifies), and the gateway and every CLI that uses the ring refuse a wrong or missing one
+    (031). Every database connection forces the session settings that change how stored events
+    are read (DateStyle, TimeZone, client_encoding, ...) with startup options, which outrank role
+    and database settings. A run is genuine only if its first `proposed` event verifies. The database bounds the circuit breaker
     and the read rate cap (030), and the gateway ignores a trip longer than its own reset time.
     Junk rows it can still leave, and how to clear them (`recover-runs`, every run state, plus
     the breaker and rate tables): docs/operations.md, "If the gateway's database login is
     compromised".
 
-## 3. Data model (`migrations/`, 001–030)
+## 3. Data model (`migrations/`, 001–031)
 
 - `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
   The idempotency key is unique per (actor, key, `idem_tag`): the tag is an HMAC the gateway
@@ -78,7 +82,8 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 - `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
 - `audit_key_registry` (029) — the audit HMAC key ids that are genuine. Only the database owner
   writes it (`register-audit-keys`, `npm run migrate`); an id that was never registered protects
-  nothing. A retired id stays, with `retired_at` set (030).
+  nothing. A retired id stays, with `retired_at` set (030). `check_value` (031): an HMAC under the
+  key of a fixed text and the id, never the key; a ring value that doesn't give it is refused.
 - `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`. Moved only by the database as rows are stored (026).
 - `circuit_breaker`, `rate_cap` — safety-control state. Bounded by the database since 030: counts
   (0..1000, 0..1,000,000), times finite and not ahead of its clock, a trip ends at most a day ahead.

@@ -35,9 +35,15 @@ const mockClientSql: string[] = [];
 
 jest.mock('pg', () => ({
   Pool: jest.fn().mockImplementation(() => ({
-    // The audit key registry (migrations 029 and 030): k1, the ring's active key, is registered, not retired.
+    // The audit key registry (migrations 029 to 031): k1, the ring's active key, is registered, not retired,
+    // with the check value of the ring's k1 (an HMAC of a fixed text and the id, src/audit/keyRegistry.ts).
     query: jest.fn().mockImplementation((text: unknown) => /audit_key_registry/.test(String(text))
-      ? Promise.resolve({ rows: [{ ok: true, v030: true, key_id: 'k1', retired: false }] } as unknown as QueryResult)
+      ? Promise.resolve({ rows: [{
+        ok: true, v030: true, v031: true, key_id: 'k1', retired: false,
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        check_value: (require('node:crypto') as typeof import('node:crypto')).createHmac('sha256', 'test-audit-key-that-is-32-chars!!')
+          .update('pactra-audit-key-check-v1\nk1').digest('hex'),
+      }] } as unknown as QueryResult)
       : mockQueryImpl()),
     connect: jest.fn().mockImplementation(() => Promise.resolve({
       query: jest.fn().mockImplementation((text: string) => { mockClientSql.push(text); return mockClientQuery(text); }),
@@ -89,6 +95,7 @@ jest.mock('node:http', () => ({
 import { main, SERVER_TIMEOUTS } from '../src/server';
 import { join } from 'node:path';
 import { CLEANUP_SESSION_OPTIONS } from '../src/db/roleSettings';
+import { SESSION_PINS } from '../src/db/session';
 
 describe('SERVER_TIMEOUTS constants', () => {
   it('headersTimeout is less than requestTimeout (prevents 431 masking request errors)', () => {
@@ -145,11 +152,12 @@ describe('server main() — superuser guard', () => {
     mockQueryImpl = () => Promise.resolve({ rows: [{ rolsuper: false, statement_timeout_ms: '5000' }] } as QueryResult);
     await main();
     expect(Pool).toHaveBeenCalledTimes(3); // the clean-up connection, the short-lived probe, then the gateway pool
-    expect(Pool.mock.calls[0]![0]).toMatchObject({ max: 1, options: CLEANUP_SESSION_OPTIONS });
+    // Every connection carries the session pins (src/db/session.ts); the clean-up one its own options first.
+    expect(Pool.mock.calls[0]![0]).toMatchObject({ max: 1, options: `${CLEANUP_SESSION_OPTIONS} ${SESSION_PINS}` });
     expect(Pool.mock.calls[1]![0]).not.toHaveProperty('query_timeout');
-    expect(Pool.mock.calls[1]![0]).not.toHaveProperty('options');
+    expect(Pool.mock.calls[1]![0]).toMatchObject({ options: SESSION_PINS });
     expect(Pool.mock.calls[2]![0]).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 10_000, query_timeout: 10_000 });
-    expect(Pool.mock.calls[2]![0]).not.toHaveProperty('options');
+    expect(Pool.mock.calls[2]![0]).toMatchObject({ options: SESSION_PINS });
   });
 });
 

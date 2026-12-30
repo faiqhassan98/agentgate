@@ -24,6 +24,8 @@ import { userInfo } from 'node:os';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { CLI_POOL_OPTIONS, isUnavailableError, withClient } from '../db/pool';
+import { pinnedConnection } from '../db/session';
+import { ringProblem } from '../audit/keyRegistry';
 import type { KeyRing } from '../config';
 import { GENESIS_HASH, isoOrNull, UNREADABLE_TIME } from '../audit/chain';
 import { appendAuditEvent } from '../audit/writer';
@@ -385,6 +387,9 @@ function isConstraintError(err: unknown): boolean {
 // main
 // ---------------------------------------------------------------------------
 
+/** The ring doesn't match the key registry's check values: refused, nothing done. */
+class RingRefused extends Error {}
+
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv);
   if (typeof parsed === 'string') {
@@ -415,13 +420,16 @@ async function main(): Promise<void> {
     keyRing = kr;
   }
 
-  const pool = new Pool({ connectionString: dbUrl, max: 1, ...CLI_POOL_OPTIONS });
+  const pool = new Pool({ ...pinnedConnection(dbUrl), max: 1, ...CLI_POOL_OPTIONS });
   // A connection that dies while idle in the pool must not crash the CLI.
   pool.on('error', () => { /* ignore */ });
   let connected = false;
   try {
     await withClient(pool, async (client: PoolClient) => {
       connected = true;
+      // A wrong value for a registered id would write identity events nothing can verify (migration 031).
+      const problem = keyRing === null ? null : await ringProblem(client, keyRing);
+      if (problem !== null) throw new RingRefused(problem);
       switch (parsed.cmd) {
         case 'create':
           await cmdCreate(client, parsed.id, parsed.role, pepper!, keyRing!, parsed.displayName, parsed.tokenFile);
@@ -444,6 +452,11 @@ async function main(): Promise<void> {
     await pool.end().catch(() => { /* ignore */ });
     if (!connected) {
       process.stderr.write(`Connection failed: ${(err as Error).message}\n`);
+      process.exit(2);
+      return;
+    }
+    if (err instanceof RingRefused) {
+      process.stderr.write(`${err.message}\n`);
       process.exit(2);
       return;
     }

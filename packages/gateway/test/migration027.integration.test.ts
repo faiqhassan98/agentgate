@@ -90,6 +90,7 @@ it('upgrade from 026: existing receipts are kept; afterwards a decision can have
   // ...and 029 (the audit key registry; startGateway registers the ring's ids as the owner) and 030.
   await applyMigration(admin, '029');
   await applyMigration(admin, '030');
+  await applyMigration(admin, '031');
   const gw = await startGateway('m27-new', gatewayEnv());
   await gw.stop('SIGTERM');
 

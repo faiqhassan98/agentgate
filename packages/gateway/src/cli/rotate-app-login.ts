@@ -41,6 +41,7 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { Pool } from 'pg';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
+import { pinnedConnection } from '../db/session';
 import { TIMEOUT_DEFAULTS } from '../db/roleSettings';
 
 export const APP_ROLE = 'agentgate_app';
@@ -256,7 +257,7 @@ async function main(): Promise<number> {
   const pw = newPassword(args, process.env, args.passwordStdin ? await readStdin() : null);
   if ('error' in pw) { process.stderr.write(`${pw.error}\n`); return 2; }
 
-  const pool = new Pool({ connectionString: adminUrl, max: 1, ...CLI_POOL_OPTIONS });
+  const pool = new Pool({ ...pinnedConnection(adminUrl), max: 1, ...CLI_POOL_OPTIONS });
   pool.on('error', () => { /* the next query reports it */ });
   try {
     const report = await rotateAppLogin(pool, pw.password);

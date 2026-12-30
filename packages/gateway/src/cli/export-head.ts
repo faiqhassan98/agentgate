@@ -16,6 +16,8 @@ import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Pool } from 'pg';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
+import { pinnedConnection } from '../db/session';
+import { ringProblem } from '../audit/keyRegistry';
 import { exportChainHead } from '../audit/export';
 import type { KeyRing } from '../config';
 
@@ -75,7 +77,7 @@ export async function runExport(opts: RunExportOpts): Promise<RunExportResult> {
     return { exitCode: 2, output: `Destination directory does not exist: ${dir}` };
   }
 
-  const pool = new Pool({ connectionString: opts.databaseUrl, max: 1, ...CLI_POOL_OPTIONS });
+  const pool = new Pool({ ...pinnedConnection(opts.databaseUrl), max: 1, ...CLI_POOL_OPTIONS });
   // A connection that dies while idle in the pool must not crash the CLI.
   pool.on('error', () => { /* ignore */ });
 
@@ -86,6 +88,18 @@ export async function runExport(opts: RunExportOpts): Promise<RunExportResult> {
   } catch (err) {
     await pool.end().catch(() => { /* ignore */ });
     return { exitCode: 2, output: `Connection failed: ${(err as Error).message}` };
+  }
+
+  // A ring with a wrong value for a registered id would sign a head nothing can verify (migration 031).
+  try {
+    const problem = await ringProblem(pool, opts.auditHmacKeys);
+    if (problem !== null) {
+      await pool.end().catch(() => { /* ignore */ });
+      return { exitCode: 2, output: problem };
+    }
+  } catch (err) {
+    await pool.end().catch(() => { /* ignore */ });
+    return { exitCode: 3, output: `Error: ${(err as Error).message}` };
   }
 
   try {

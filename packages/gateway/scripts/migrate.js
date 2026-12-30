@@ -15,6 +15,7 @@
 'use strict';
 
 const { Pool }  = require('pg');
+const { pinnedConnection } = require('./session-pins');
 const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync } = require('node:fs');
 const { join }  = require('node:path');
@@ -47,8 +48,26 @@ function auditKeyIds() {
   return ids;
 }
 
+/**
+ * register-audit-keys from the build (dist/), which also sets the key check
+ * values (migration 031): those need the event checks in src/audit, which this
+ * script can't run on its own. Null if there is no build, or it predates 031.
+ */
+function loadRegistrar() {
+  try {
+    const cli = require('../dist/cli/register-audit-keys.js');
+    const cfg = require('../dist/config.js');
+    const reg = require('../dist/audit/keyRegistry.js');
+    if (typeof cli.registerAuditKeys !== 'function' || typeof cfg.loadAuditKeyRing !== 'function' || typeof reg.keyCheckValue !== 'function') return null;
+    return { registerAuditKeys: cli.registerAuditKeys, loadAuditKeyRing: cfg.loadAuditKeyRing };
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
-  const pool = new Pool({ connectionString: url });
+  // Pinned session settings (src/db/session.ts): a database or role setting can't change how rows are read.
+  const pool = new Pool({ ...pinnedConnection(url) });
   // Dedicated client held for the advisory lock — released by pool.end()
   const lockClient = await pool.connect();
   try {
@@ -140,18 +159,32 @@ async function main() {
       console.log(`Applied ${count} migration(s).`);
     }
 
-    // Register the audit key ids of the ring in this environment (migration 029): the
-    // gateway refuses to start until its active id is registered. Ids only; the keys
-    // are never sent. Same as `npm run register-audit-keys` (which can also retire one).
+    // Register the audit key ids of the ring in this environment (migration 029) and set
+    // their check values (031): the gateway refuses to start until its active id is
+    // registered and every registered id in its ring has a matching check value. The keys
+    // are never sent or printed. Same as `npm run register-audit-keys` (which can also retire
+    // one, or override an unverified earliest event).
     const ids = auditKeyIds();
     const { rows: reg } = await lockClient.query(`SELECT to_regclass('public.audit_key_registry') IS NOT NULL AS ok`);
     if (reg[0].ok) {
+      const registrar = ids === null ? null : loadRegistrar();
       if (ids === null) {
         console.warn('Warning: AUDIT_HMAC_KEYS is not set: run `npm run register-audit-keys` with the gateway\'s ring before starting it.');
-      } else {
+      } else if (registrar === null) {
         const { rows: added } = await lockClient.query(
           'INSERT INTO audit_key_registry (key_id) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING RETURNING key_id', [ids]);
         console.log(`  audit key ids registered: ${ids.join(', ')}${added.length > 0 ? ` (new: ${added.map(r => r.key_id).join(', ')})` : ''}`);
+        console.warn('Warning: no current build, so the audit key check values (migration 031) were not set: ' +
+          'run `npm run build`, then `npm run register-audit-keys` with the gateway\'s ring, before starting it.');
+      } else {
+        let report;
+        try {
+          report = await registrar.registerAuditKeys(pool, registrar.loadAuditKeyRing());
+        } catch (err) {
+          throw new Error(`the migrations were applied, but the audit keys were not registered (nothing changed there): ${err.message}`);
+        }
+        console.log(`  audit key ids registered: ${report.registered.join(', ')}${report.added.length > 0 ? ` (new: ${report.added.join(', ')})` : ''}`);
+        if (report.checkValuesSet.length > 0) console.log(`  check value set: ${report.checkValuesSet.join(', ')}`);
       }
     }
 

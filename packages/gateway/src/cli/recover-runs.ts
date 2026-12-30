@@ -34,6 +34,14 @@
  * refuses while there is one, unless --allow-unknown-keys; the dry run says so
  * in `warnings`. A first proposed event with no key id, or one that isn't
  * key-id-shaped, is junk for certain (the gateway never writes one).
+ * Safety net, whatever the cause: a run whose first proposed event names a key
+ * id in the ring and fails verification may be genuine too. Tampering looks
+ * like this, but so does a wrong key value or anything on this machine that
+ * reads stored events differently; 61d93d4 removed genuine runs, with no
+ * warning, under a wrong value and under the database DateStyle 'German, DMY'.
+ * Those two are now refused or pinned (the key check value, migration 031;
+ * src/db/session.ts), and --apply refuses while there is such a run, unless
+ * --allow-failed-verification. A run with no proposed event needs no flag.
  * Junk audit events stay: the chain is append-only and later genuine events
  * link to them. Readers skip them (and alert, capped).
  *
@@ -62,6 +70,7 @@
  *
  *   recover-runs                                    # dry run
  *   recover-runs --apply --expect-junk <fingerprint> [--allow-retired-keys] [--allow-unknown-keys]
+ *                [--allow-failed-verification]
  *
  * Exit codes: 0 done (dry run or applied); 1 refused or failed (nothing
  * changed); 2 usage or configuration error.
@@ -70,12 +79,13 @@ import { createHash } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import { loadAuditKeyRing, type KeyRing } from '../config';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
+import { pinnedConnection } from '../db/session';
 import { checkProposals, ProposalVerdicts } from '../audit/proposals';
 import { readKeyRegistry, registryProblem } from '../audit/keyRegistry';
 import { eventHashProblem, chainedEventFromRow } from '../audit/chain';
 import { loadRunView, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
 
-export const USAGE = 'Usage: recover-runs [--apply --expect-junk <fingerprint> [--allow-retired-keys] [--allow-unknown-keys]]\n' +
+export const USAGE = 'Usage: recover-runs [--apply --expect-junk <fingerprint> [--allow-retired-keys] [--allow-unknown-keys] [--allow-failed-verification]]\n' +
   'Dry run unless --apply; --expect-junk is the junkFingerprint the dry run printed. Needs DATABASE_ADMIN_URL\n' +
   '(the database owner) and the gateway\'s AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID.';
 
@@ -92,6 +102,7 @@ const KEY_IDS_LISTED = 20;
 const KEY_ID_SHAPE = /^[A-Za-z0-9_-]{1,32}$/;
 const FINGERPRINT_SHAPE = /^[0-9a-f]{64}$/;
 const REASON_UNKNOWN_KEY = 'key id neither in the ring nor retired (may be genuine)';
+const REASON_FAILED = 'proposed event does not verify';
 
 /** The command refused (or rolled back); nothing was changed. */
 export class RecoverRefused extends Error {}
@@ -116,6 +127,12 @@ export interface RecoverReport {
   junkUnderUnknownKey: number;
   /** Those key ids (at most 20). */
   unknownKeyIds: string[];
+  /**
+   * Junk runs whose first proposed event names a key id in the ring and fails
+   * verification: tampering, or a wrong key value or an environment problem,
+   * so they may be genuine.
+   */
+  junkFailedVerification: number;
   /** SHA-256 over the sorted junk run ids with their states and the sorted junk receipt ids: --expect-junk. */
   junkFingerprint: string;
   /** Plain-language warnings to read before --apply. */
@@ -145,6 +162,7 @@ export interface RecoverOptions {
   expectJunk?: string;
   allowRetiredKeys?: boolean;
   allowUnknownKeys?: boolean;
+  allowFailedVerification?: boolean;
 }
 
 export function parseRecoverArgs(args: string[]): RecoverOptions | { error: string } {
@@ -152,11 +170,13 @@ export function parseRecoverArgs(args: string[]): RecoverOptions | { error: stri
   let expectJunk: string | undefined;
   let allowRetiredKeys = false;
   let allowUnknownKeys = false;
+  let allowFailedVerification = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--apply' && !apply) apply = true;
     else if (a === '--allow-retired-keys' && !allowRetiredKeys) allowRetiredKeys = true;
     else if (a === '--allow-unknown-keys' && !allowUnknownKeys) allowUnknownKeys = true;
+    else if (a === '--allow-failed-verification' && !allowFailedVerification) allowFailedVerification = true;
     else if (a === '--expect-junk' && expectJunk === undefined) {
       const v = args[++i] ?? '';
       if (!FINGERPRINT_SHAPE.test(v)) return { error: '--expect-junk needs the junkFingerprint the dry run printed (64 hex characters)' };
@@ -164,10 +184,10 @@ export function parseRecoverArgs(args: string[]): RecoverOptions | { error: stri
     } else return { error: `unknown argument: ${a.slice(0, 40)}` };
   }
   if (apply && expectJunk === undefined) return { error: '--apply needs --expect-junk <fingerprint>: the junkFingerprint the dry run printed' };
-  if (!apply && (expectJunk !== undefined || allowRetiredKeys || allowUnknownKeys)) {
-    return { error: '--expect-junk, --allow-retired-keys and --allow-unknown-keys go with --apply' };
+  if (!apply && (expectJunk !== undefined || allowRetiredKeys || allowUnknownKeys || allowFailedVerification)) {
+    return { error: '--expect-junk, --allow-retired-keys, --allow-unknown-keys and --allow-failed-verification go with --apply' };
   }
-  return { apply, expectJunk, allowRetiredKeys, allowUnknownKeys };
+  return { apply, expectJunk, allowRetiredKeys, allowUnknownKeys, allowFailedVerification };
 }
 
 /**
@@ -213,7 +233,7 @@ export async function recoverRuns(
 ): Promise<RecoverReport> {
   const registry = await readKeyRegistry(admin);
   if (registry === null) throw new RecoverRefused('migration 029 is not applied (no audit key registry)');
-  if (registry === 'pre030') throw new RecoverRefused('migration 030 is not applied');
+  if (registry === 'pre030' || registry === 'pre031') throw new RecoverRefused('migration 031 is not applied (npm run migrate)');
   const problem = registryProblem(registry, keys);
   if (problem !== null) throw new RecoverRefused(`refused: ${problem}`);
   const retired = new Set(registry.retired);
@@ -244,6 +264,7 @@ export async function recoverRuns(
       let genuineCount = 0;
       let junkUnderRetiredKey = 0;
       let junkUnderUnknownKey = 0;
+      let junkFailedVerification = 0;
       for (let after = '00000000-0000-0000-0000-000000000000'; ;) {
         const { rows } = await c.query<{ id: string; correlation_id: string; current_state: string }>(
           `SELECT id, correlation_id, current_state FROM action_runs WHERE id > $1::uuid ORDER BY id LIMIT ${CHUNK}`, [after]);
@@ -282,7 +303,12 @@ export async function recoverRuns(
             if (unknownKeyIds.has(kid) || unknownKeyIds.size < KEY_IDS_LISTED) unknownKeyIds.add(kid);
             else unknownKeyIdsMore = true;
           }
-          else inc(junkByReason, eventHashProblem(ev, keys) === null ? 'verifies' : 'proposed event does not verify');
+          else if (eventHashProblem(ev, keys) === null) inc(junkByReason, 'verifies');
+          else {
+            // A ring key id: tampering, a wrong key value, or this machine reading the event differently.
+            junkFailedVerification++;
+            inc(junkByReason, REASON_FAILED);
+          }
         }
       }
 
@@ -311,6 +337,12 @@ export async function recoverRuns(
           '(for example a database upgraded with only a newer key registered). If you have the key, put it in the ring, ' +
           'register it (register-audit-keys) and run the dry run again. --apply refuses while there are any, unless --allow-unknown-keys.');
       }
+      if (junkFailedVerification > 0) {
+        warnings.push(`${junkFailedVerification} junk run(s) have a first proposed event under a key id in the ring that does not verify. ` +
+          'This can be tampering, OR a wrong key value or an environment problem (anything that makes this machine read stored ' +
+          'events differently), so genuine runs may be listed. Check the key values and the database settings before going on. ' +
+          '--apply refuses while there are any, unless --allow-failed-verification.');
+      }
       if (junkUnderRetiredKey > 0) {
         warnings.push(`${junkUnderRetiredKey} junk run(s) have a first proposed event under a retired audit key id. ` +
           'These may be genuine runs and can no longer be checked. --apply refuses while there are any, unless --allow-retired-keys.');
@@ -322,7 +354,7 @@ export async function recoverRuns(
       const { rows: rcap } = await c.query<{ n: number }>('SELECT count(*)::int AS n FROM rate_cap');
       const report: RecoverReport = {
         applied: false, examined, genuine: genuineCount, junk: junkIds.length, byState, junkByReason, junkByKeyId,
-        junkUnderRetiredKey, junkUnderUnknownKey, unknownKeyIds: [...unknownKeyIds], junkFingerprint: fingerprint, warnings, junkSample: junkCids.slice(0, SAMPLE), junkReceipts,
+        junkUnderRetiredKey, junkUnderUnknownKey, unknownKeyIds: [...unknownKeyIds], junkFailedVerification, junkFingerprint: fingerprint, warnings, junkSample: junkCids.slice(0, SAMPLE), junkReceipts,
         genuineRowDiffers: differs.length, genuineRowDiffersSample: differs.slice(0, SAMPLE),
         breakerRows: br[0]!.n, breakerTripped: br[0]!.tripped, breakerToolsSample: br[0]!.tools ?? [], rateCapRows: rcap[0]!.n,
       };
@@ -343,6 +375,11 @@ export async function recoverRuns(
         throw new RecoverRefused(`--apply refused: ${junkUnderUnknownKey} run(s) have a first proposed event under audit key id(s) ` +
           `${[...unknownKeyIds].join(', ')} neither in the ring nor retired (they may be genuine runs whose key is missing). ` +
           'Put the key in the ring and register it, or add --allow-unknown-keys to remove them');
+      }
+      if (junkFailedVerification > 0 && opts.allowFailedVerification !== true) {
+        throw new RecoverRefused(`--apply refused: ${junkFailedVerification} run(s) have a first proposed event under a key id in the ring ` +
+          'that does not verify (tampering, or a wrong key value or an environment problem: they may be genuine). ' +
+          'Read the dry run\'s warnings; add --allow-failed-verification to remove them');
       }
       if (junkIds.length === 0 && report.breakerRows === 0 && report.rateCapRows === 0) {
         await c.query('ROLLBACK');
@@ -406,7 +443,7 @@ async function main(): Promise<number> {
     process.stderr.write(`${String((err as Error).message).slice(0, 300)}\n${USAGE}\n`);
     return 2;
   }
-  const pool = new Pool({ connectionString: adminUrl, max: 1, ...CLI_POOL_OPTIONS });
+  const pool = new Pool({ ...pinnedConnection(adminUrl), max: 1, ...CLI_POOL_OPTIONS });
   pool.on('error', () => { /* the next query reports it */ });
   try {
     const report = await recoverRuns(pool, keys, args);
