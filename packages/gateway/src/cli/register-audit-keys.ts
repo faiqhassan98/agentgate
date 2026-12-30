@@ -9,9 +9,13 @@
  *  - when rotating the audit key: add the new key to the ring, run this, then
  *    make the new key active (docs/operations.md, "Rotating the audit key").
  *
- * --retire <id> removes one id. Only when no retained event needs it: events
- * signed with a retired id count as junk once the key leaves the ring. The
- * ring's active id can't be retired.
+ * --retire <id> marks one id retired (migration 030; the row stays). Gateways
+ * then no longer need its key in the ring. Do it only once no retained event
+ * needs the key: events under a retired id can't be checked once the key
+ * leaves the ring (recover-runs refuses to remove a run whose proposed event
+ * names one, unless --allow-retired-keys; an idempotent request whose earlier
+ * event names one is refused with 409). The ring's active id can't be
+ * retired, and a retired id stays retired.
  *
  * Run as the database owner (DATABASE_ADMIN_URL); the gateway's own login can
  * only read the registry.
@@ -39,7 +43,15 @@ export function parseRegisterArgs(args: string[]): RegisterArgs | { error: strin
   return { retire };
 }
 
-export interface RegisterReport { registered: string[]; added: string[]; retired: string | null }
+export interface RegisterReport {
+  /** Ids in use (not retired). */
+  registered: string[];
+  added: string[];
+  /** The id retired by this run, if any. */
+  retired: string | null;
+  /** Every retired id. */
+  retiredIds: string[];
+}
 
 /** Registers the ring's ids (and retires one, if asked) in one transaction. */
 export async function registerAuditKeys(admin: Pool, ring: KeyRing<string>, opts: { retire?: string | null } = {}): Promise<RegisterReport> {
@@ -53,13 +65,20 @@ export async function registerAuditKeys(admin: Pool, ring: KeyRing<string>, opts
         [[...ring.keys.keys()].filter(id => id !== retire)]);
       let retired: string | null = null;
       if (retire !== null) {
-        const { rowCount } = await c.query('DELETE FROM audit_key_registry WHERE key_id = $1', [retire]);
-        if (rowCount === 0) throw new Error(`${retire} is not registered`);
+        const { rows: r } = await c.query<{ retired: boolean }>(
+          'SELECT retired_at IS NOT NULL AS retired FROM audit_key_registry WHERE key_id = $1 FOR UPDATE', [retire]);
+        if (!r[0]) throw new Error(`${retire} is not registered`);
+        if (r[0].retired) throw new Error(`${retire} is already retired`);
+        await c.query('UPDATE audit_key_registry SET retired_at = clock_timestamp() WHERE key_id = $1', [retire]);
         retired = retire;
       }
-      const { rows } = await c.query<{ key_id: string }>('SELECT key_id FROM audit_key_registry ORDER BY key_id');
+      const { rows } = await c.query<{ key_id: string; retired: boolean }>(
+        'SELECT key_id, retired_at IS NOT NULL AS retired FROM audit_key_registry ORDER BY key_id');
       await c.query('COMMIT');
-      return { registered: rows.map(r => r.key_id), added: added.map(r => r.key_id).sort(), retired };
+      return {
+        registered: rows.filter(r => !r.retired).map(r => r.key_id), added: added.map(r => r.key_id).sort(), retired,
+        retiredIds: rows.filter(r => r.retired).map(r => r.key_id),
+      };
     } catch (err) {
       await c.query('ROLLBACK').catch(() => undefined);
       throw err;

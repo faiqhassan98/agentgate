@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
@@ -77,14 +78,14 @@ describe('GET /circuit-breakers — results', () => {
   it('returns a non-tripped row correctly', async () => {
     await pool.query(
       `INSERT INTO circuit_breaker (tool_name, error_count, tripped)
-       VALUES ('tool_a', 2, false)`,
+       VALUES ('test_read', 2, false)`,
     );
 
     const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
     expect(res.status).toBe(200);
 
     const row = (res.body.circuit_breakers as Array<Record<string, unknown>>)
-      .find(r => r['tool_name'] === 'tool_a');
+      .find(r => r['tool_name'] === 'test_read');
     expect(row).toBeDefined();
     expect(row!['error_count']).toBe(2);
     expect(row!['tripped']).toBe(false);
@@ -99,7 +100,7 @@ describe('GET /circuit-breakers — results', () => {
 
     await pool.query(
       `INSERT INTO circuit_breaker (tool_name, error_count, tripped, tripped_at, reset_at)
-       VALUES ('tool_b', 5, true, $1, $2)`,
+       VALUES ('test_write', 5, true, $1, $2)`,
       [trippedAt, resetAt],
     );
 
@@ -107,7 +108,7 @@ describe('GET /circuit-breakers — results', () => {
     expect(res.status).toBe(200);
 
     const row = (res.body.circuit_breakers as Array<Record<string, unknown>>)
-      .find(r => r['tool_name'] === 'tool_b');
+      .find(r => r['tool_name'] === 'test_write');
     expect(row).toBeDefined();
     expect(row!['tripped']).toBe(true);
     expect(row!['tripped_at']).not.toBeNull();
@@ -116,13 +117,27 @@ describe('GET /circuit-breakers — results', () => {
 
   it('returns multiple rows sorted by tool_name', async () => {
     await pool.query(`DELETE FROM circuit_breaker`);
-    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('zzz', 0, false)`);
-    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('aaa', 0, false)`);
-    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('mmm', 0, false)`);
+    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('write_tool', 0, false)`);
+    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('destructive_tool', 0, false)`);
+    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('read_tool', 0, false)`);
 
     const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
     expect(res.status).toBe(200);
     const names = (res.body.circuit_breakers as Array<{ tool_name: string }>).map(r => r.tool_name);
-    expect(names).toEqual(['aaa', 'mmm', 'zzz']);
+    expect(names).toEqual(['destructive_tool', 'read_tool', 'write_tool']);
+  });
+
+  it('lists only the catalog\'s tools: 100k rows under other names (the database login can add them) are left out', async () => {
+    await pool.query(`DELETE FROM circuit_breaker`);
+    await pool.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('read_tool', 1, false)`);
+    await pool.query(
+      `INSERT INTO circuit_breaker (tool_name, error_count, tripped) SELECT 'junk-' || g, 0, false FROM generate_series(1, 100000) g`);
+    const t0 = performance.now();
+    const res = await request(makeApp()).get('/circuit-breakers').set(approverHeaders());
+    const ms = performance.now() - t0;
+    expect(res.status).toBe(200);
+    expect((res.body.circuit_breakers as Array<{ tool_name: string }>).map(r => r.tool_name)).toEqual(['read_tool']);
+    expect(ms).toBeLessThan(1000); // fad9bdf: all 100,001 rows in one answer
+    await pool.query(`DELETE FROM circuit_breaker`);
   });
 });

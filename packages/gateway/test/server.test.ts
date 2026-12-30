@@ -35,9 +35,9 @@ const mockClientSql: string[] = [];
 
 jest.mock('pg', () => ({
   Pool: jest.fn().mockImplementation(() => ({
-    // The audit key registry (migration 029): k1, the ring's active key, is registered.
+    // The audit key registry (migrations 029 and 030): k1, the ring's active key, is registered, not retired.
     query: jest.fn().mockImplementation((text: unknown) => /audit_key_registry/.test(String(text))
-      ? Promise.resolve({ rows: [{ ok: true, key_id: 'k1' }] } as unknown as QueryResult)
+      ? Promise.resolve({ rows: [{ ok: true, v030: true, key_id: 'k1', retired: false }] } as unknown as QueryResult)
       : mockQueryImpl()),
     connect: jest.fn().mockImplementation(() => Promise.resolve({
       query: jest.fn().mockImplementation((text: string) => { mockClientSql.push(text); return mockClientQuery(text); }),

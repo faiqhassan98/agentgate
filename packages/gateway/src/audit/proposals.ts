@@ -3,11 +3,16 @@
  * many runs makes first (the executor, the sweeper, the run lists, recover-runs).
  *
  * The gateway writes a run's row and its 'proposed' event in one transaction,
- * so every genuine run has one. The database login can insert rows (and
- * 'proposed' events for them) but can't compute the event's HMAC. A run passes
- * if one of its 'proposed' events:
+ * so every genuine run has one, and it is the run's FIRST 'proposed' event (the
+ * lowest seq_no naming the run): the run id is a random UUID nobody else knows
+ * until that transaction commits, and the database refuses a run whose id
+ * already has events (migration 026). The database login can insert rows, and
+ * 'proposed' events naming any run (it can read genuine run ids), but can't
+ * compute an event's HMAC. So a run passes if its first 'proposed' event:
  *   - has a valid HMAC under a key in the ring (src/audit/chain.ts), and
  *   - names this run (action_run_id, covered by the HMAC).
+ * Only that one event is loaded per run: junk 'proposed' events naming a run
+ * cost nothing here, however many there are.
  * That is enough to show the gateway wrote the run. Nothing else is compared
  * here: a genuine run whose row was changed afterwards (any field) still
  * passes, so the paths that act on it (or show it) prove it in full
@@ -27,17 +32,33 @@ import type { EventRow, Queryable } from './proof';
 
 export interface RunRef { id: string; correlation_id: string }
 
-/** Verdicts by run, per process. Bounded: when full it starts again (only costs re-checks). */
+/**
+ * Verdicts by run, per process. Bounded at `max` entries in two generations:
+ * when the newer one is full, the older one is dropped and the newer one
+ * becomes the older (a verdict found in the older one moves back to the newer
+ * one). Dropping only costs re-checks, and a long walk never drops every
+ * verdict at once.
+ */
 export class ProposalVerdicts {
-  private readonly m = new Map<string, boolean>();
-  constructor(private readonly max = 500_000) {}
-  private static key(r: RunRef): string { return r.id; }
-  get(r: RunRef): boolean | undefined { return this.m.get(ProposalVerdicts.key(r)); }
-  set(r: RunRef, ok: boolean): void {
-    if (this.m.size >= this.max) this.m.clear();
-    this.m.set(ProposalVerdicts.key(r), ok);
+  private cur = new Map<string, boolean>();
+  private old = new Map<string, boolean>();
+  private readonly half: number;
+  constructor(max = 500_000) { this.half = Math.max(1, Math.floor(max / 2)); }
+  get(r: RunRef): boolean | undefined {
+    const v = this.cur.get(r.id);
+    if (v !== undefined) return v;
+    const o = this.old.get(r.id);
+    if (o !== undefined) this.set(r, o);
+    return o;
   }
-  get size(): number { return this.m.size; }
+  set(r: RunRef, ok: boolean): void {
+    if (!this.cur.has(r.id) && this.cur.size >= this.half) {
+      this.old = this.cur;
+      this.cur = new Map();
+    }
+    this.cur.set(r.id, ok);
+  }
+  get size(): number { return this.cur.size + this.old.size; }
 }
 
 /** The process's verdicts (shared by every path in this gateway instance). */
@@ -71,7 +92,10 @@ export async function checkProposals(
   for (let i = 0; i < todo.length; i += CHECK_CHUNK) {
     const part = todo.slice(i, i + CHECK_CHUNK);
     const { rows } = await db.query<EventRow>(
-      `SELECT * FROM audit_events WHERE action_run_id = ANY($1::uuid[]) AND event_type = 'proposed'`,
+      `SELECT e.* FROM unnest($1::uuid[]) AS r(id)
+         CROSS JOIN LATERAL (SELECT * FROM audit_events
+                              WHERE action_run_id = r.id AND event_type = 'proposed'
+                              ORDER BY seq_no LIMIT 1) e`,
       [part.map(r => r.id)]);
     const ok = new Set<string>();
     const byId = new Map(part.map(r => [r.id, r]));

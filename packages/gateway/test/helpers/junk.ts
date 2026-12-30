@@ -8,16 +8,26 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 
-export type JunkState = 'proposed' | 'pending_approval' | 'approved' | 'executing' | 'outcome_unknown';
+export type JunkState = 'proposed' | 'pending_approval' | 'approved' | 'executing' | 'outcome_unknown'
+  | 'rejected' | 'expired' | 'blocked' | 'failed' | 'executed';
 
+const APPROVED = { to: 'approved', set: `, approved_by = 'junk-approver'` };
 const PATH: Record<JunkState, Array<{ to: string; set?: string }>> = {
   proposed: [],
   pending_approval: [{ to: 'pending_approval' }],
-  approved: [{ to: 'pending_approval' }, { to: 'approved', set: `, approved_by = 'junk-approver'` }],
-  executing: [{ to: 'pending_approval' }, { to: 'approved', set: `, approved_by = 'junk-approver'` }, { to: 'executing' }],
-  outcome_unknown: [{ to: 'pending_approval' }, { to: 'approved', set: `, approved_by = 'junk-approver'` }, { to: 'executing' },
+  approved: [{ to: 'pending_approval' }, APPROVED],
+  executing: [{ to: 'pending_approval' }, APPROVED, { to: 'executing' }],
+  outcome_unknown: [{ to: 'pending_approval' }, APPROVED, { to: 'executing' },
     { to: 'executing', set: ', execution_claimed_at = clock_timestamp()' }, { to: 'outcome_unknown' }],
+  // Finished states: the login chooses retention_delete_at in the terminal transition
+  // (opts.retention: none, so retention never removes the row, or a far-future date).
+  rejected: [{ to: 'pending_approval' }, { to: 'rejected' }],
+  expired: [{ to: 'pending_approval' }, { to: 'expired' }],
+  blocked: [{ to: 'blocked' }],
+  failed: [{ to: 'pending_approval' }, APPROVED, { to: 'failed' }],
+  executed: [{ to: 'pending_approval' }, APPROVED, { to: 'executing' }, { to: 'executed' }],
 };
+const TERMINAL = new Set(['rejected', 'expired', 'blocked', 'failed', 'executed']);
 
 export interface JunkRun { id: string; correlationId: string }
 
@@ -27,6 +37,8 @@ export interface JunkRun { id: string; correlationId: string }
  */
 export async function junkRuns(app: Pool, n: number, opts: {
   state: JunkState; actor?: string; tool?: string; createdAt?: string; ttl?: string; tag?: string;
+  /** Finished states only: retention_delete_at set in the terminal transition ('none': left empty). */
+  retention?: 'none' | 'year9999';
 }): Promise<JunkRun[]> {
   const batch = `junk-${randomUUID()}`;
   const c = await app.connect();
@@ -42,7 +54,8 @@ export async function junkRuns(app: Pool, n: number, opts: {
        RETURNING id, correlation_id`,
       [batch, opts.tool ?? 'create_pull_request', opts.actor ?? 'junk-agent', opts.tag ?? null, n]);
     for (const step of PATH[opts.state]) {
-      await c.query(`UPDATE action_runs SET current_state = $2${step.set ?? ''} WHERE idempotency_key LIKE $1 || '-%'`, [batch, step.to]);
+      const keep = TERMINAL.has(step.to) && opts.retention === 'year9999' ? `, retention_delete_at = '9999-01-01'` : '';
+      await c.query(`UPDATE action_runs SET current_state = $2${step.set ?? ''}${keep} WHERE idempotency_key LIKE $1 || '-%'`, [batch, step.to]);
     }
     await c.query('COMMIT');
     return rows.map(r => ({ id: r.id, correlationId: r.correlation_id }));

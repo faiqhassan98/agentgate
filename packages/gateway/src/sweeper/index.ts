@@ -328,7 +328,10 @@ export async function purgeRateCap(
          DELETE FROM rate_cap
          WHERE (actor_id, tool_name, window_start) IN (
            SELECT actor_id, tool_name, window_start FROM rate_cap
+           -- Old windows, and windows ahead of the clock: the gateway only writes the current
+           -- minute (the database refuses later ones since migration 030; this clears any left).
            WHERE window_start < clock_timestamp() - interval '1 hour'
+              OR window_start > clock_timestamp() + interval '1 minute'
            LIMIT $1
          ) RETURNING 1
        ) SELECT count(*) AS cnt FROM deleted`,

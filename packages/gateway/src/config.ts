@@ -9,6 +9,9 @@ import { LOG_LEVELS } from './logging/logger';
 // ---- Key ring ---------------------------------------------------------------
 
 /** A set of named keys with one designated active key for new writes. */
+/** CIRCUIT_BREAKER_RESET_SECONDS' maximum: the database bound on circuit_breaker.reset_at (migration 030). */
+export const BREAKER_RESET_MAX_SECONDS = 86_400;
+
 export interface KeyRing<T> {
   keys: Map<string, T>;
   activeKeyId: string;
@@ -162,7 +165,7 @@ export interface GatewayConfig {
   executorPollMs: number;
   /** Executor batch size per poll cycle (EXECUTOR_BATCH_SIZE, default 5, min 1). */
   executorBatchSize: number;
-  /** Circuit breaker auto-reset cooldown in seconds (CIRCUIT_BREAKER_RESET_SECONDS, default 300). */
+  /** Circuit breaker auto-reset cooldown in seconds (CIRCUIT_BREAKER_RESET_SECONDS, default 300, at most 86400). */
   circuitBreakerResetSecs: number;
   /**
    * How long an authorisation stays executable, in seconds (EXECUTION_WINDOW_SECONDS,
@@ -571,8 +574,9 @@ export function loadConfig(): GatewayConfig {
 
   const cbResetRaw = get('CIRCUIT_BREAKER_RESET_SECONDS');
   const circuitBreakerResetSecs = cbResetRaw ? Number(cbResetRaw) : 300;
-  if (!Number.isInteger(circuitBreakerResetSecs) || circuitBreakerResetSecs < 1) {
-    throw new SafeMessageError('CIRCUIT_BREAKER_RESET_SECONDS must be a positive integer');
+  // At most one day: the database refuses a breaker reset_at further ahead (migration 030).
+  if (!Number.isInteger(circuitBreakerResetSecs) || circuitBreakerResetSecs < 1 || circuitBreakerResetSecs > BREAKER_RESET_MAX_SECONDS) {
+    throw new SafeMessageError(`CIRCUIT_BREAKER_RESET_SECONDS must be an integer in [1, ${BREAKER_RESET_MAX_SECONDS}]`);
   }
 
   // Renamed: it now covers policy auto-allows too. Fail closed rather than ignore a security setting.

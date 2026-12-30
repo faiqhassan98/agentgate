@@ -6,6 +6,9 @@ export interface BreakerWriteResult {
   errorCount: number;
 }
 
+/** error_count's ceiling (the database refuses more, migration 030): an increment never overflows. */
+export const BREAKER_COUNT_MAX = 1000;
+
 /**
  * Records a connector failure for toolName.
  *
@@ -15,6 +18,13 @@ export interface BreakerWriteResult {
  *
  * Threshold: 5 errors within 60 s → trip.
  * On trip: reset_at = now + resetSecs (auto-reset, no half-open state).
+ *
+ * The row may hold values the gateway never writes (the database login can
+ * write this table): step 1 starts a fresh window over a last_error_at ahead
+ * of the clock, and re-arms a trip that has ended (reset_at passed) or could
+ * not be the gateway's (no reset_at, or one further ahead than resetSecs), so
+ * such a row can't keep the breaker from tripping. The count is capped at
+ * BREAKER_COUNT_MAX.
  */
 export async function recordConnectorFailure(
   client: PoolClient,
@@ -25,39 +35,28 @@ export async function recordConnectorFailure(
   // PostgreSQL data-modifying CTEs use the same snapshot, so a two-CTE approach
   // cannot see a row inserted in the same statement. Two separate queries within
   // the caller's transaction guarantee step 2 sees the row written in step 1.
+  const fresh = `(circuit_breaker.last_error_at IS NULL
+                  OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
+                  OR circuit_breaker.last_error_at > clock_timestamp() + interval '2s'
+                  OR circuit_breaker.error_count NOT BETWEEN 0 AND ${BREAKER_COUNT_MAX})`;
+  // Clear trip state when starting a fresh error window, or when the trip has
+  // ended or isn't one the gateway wrote, so Step 2's NOT tripped check can re-arm it.
+  const clearTrip = `(${fresh}
+                      OR (circuit_breaker.tripped AND (circuit_breaker.reset_at IS NULL
+                          OR circuit_breaker.reset_at <= clock_timestamp()
+                          OR circuit_breaker.reset_at > clock_timestamp() + make_interval(secs => $2::int + 2))))`;
   const { rows: step1 } = await client.query<{ error_count: number; tripped: boolean }>(
     `INSERT INTO circuit_breaker (tool_name, error_count, last_error_at, tripped, tripped_at, reset_at)
      VALUES ($1, 1, clock_timestamp(), false, NULL, NULL)
      ON CONFLICT (tool_name) DO UPDATE SET
-       error_count   = CASE
-                         WHEN circuit_breaker.last_error_at IS NULL
-                              OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
-                         THEN 1
-                         ELSE circuit_breaker.error_count + 1
-                       END,
+       error_count   = CASE WHEN ${fresh} THEN 1
+                            ELSE LEAST(circuit_breaker.error_count + 1, ${BREAKER_COUNT_MAX}) END,
        last_error_at = clock_timestamp(),
-       -- Clear trip state when starting a fresh error window so Step 2's
-       -- NOT tripped check can re-arm the breaker for the new burst.
-       tripped       = CASE
-                         WHEN circuit_breaker.last_error_at IS NULL
-                              OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
-                         THEN false
-                         ELSE circuit_breaker.tripped
-                       END,
-       tripped_at    = CASE
-                         WHEN circuit_breaker.last_error_at IS NULL
-                              OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
-                         THEN NULL
-                         ELSE circuit_breaker.tripped_at
-                       END,
-       reset_at      = CASE
-                         WHEN circuit_breaker.last_error_at IS NULL
-                              OR circuit_breaker.last_error_at < clock_timestamp() - interval '60s'
-                         THEN NULL
-                         ELSE circuit_breaker.reset_at
-                       END
+       tripped       = CASE WHEN ${clearTrip} THEN false ELSE circuit_breaker.tripped END,
+       tripped_at    = CASE WHEN ${clearTrip} THEN NULL ELSE circuit_breaker.tripped_at END,
+       reset_at      = CASE WHEN ${clearTrip} THEN NULL ELSE circuit_breaker.reset_at END
      RETURNING error_count, tripped`,
-    [toolName],
+    [toolName, resetSecs],
   );
   const step1Row = step1[0];
   if (!step1Row) throw new SafeMessageError('recordConnectorFailure: upsert returned no row', { toolName });

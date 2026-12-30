@@ -615,7 +615,7 @@ test('circuit-breaker: tripped with future reset_at blocks (inside boundary)', a
 
   const c = await gw.connect();
   try {
-    const verdict = await circuitBreakerRule(c, tool, null);
+    const verdict = await circuitBreakerRule(c, tool, null, 300);
     expect(verdict.outcome).toBe('block');
   } finally { c.release(); }
 }, 10_000);
@@ -631,7 +631,7 @@ test('circuit-breaker: tripped with past reset_at allows (outside boundary)', as
 
   const c = await gw.connect();
   try {
-    const verdict = await circuitBreakerRule(c, tool, null);
+    const verdict = await circuitBreakerRule(c, tool, null, 300);
     expect(verdict.outcome).toBe('allow');
   } finally { c.release(); }
 }, 10_000);

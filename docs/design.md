@@ -60,10 +60,14 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
     `proposed` event are left out of the run lists, never claimed by the executor and never
     swept (`src/audit/proposals.ts`). The audit key ids the gateway may use are listed in
     `audit_key_registry`, which only the database owner can write; the gateway refuses to start
-    if a listed id is missing from its ring. Junk rows it can still leave, and how to clear them
-    (`recover-runs`): docs/operations.md, "If the gateway's database login is compromised".
+    if a listed id is missing from its ring; retired ids stay listed, marked (030). A run is
+    genuine only if its first `proposed` event verifies. The database bounds the circuit breaker
+    and the read rate cap (030), and the gateway ignores a trip longer than its own reset time.
+    Junk rows it can still leave, and how to clear them (`recover-runs`, every run state, plus
+    the breaker and rate tables): docs/operations.md, "If the gateway's database login is
+    compromised".
 
-## 3. Data model (`migrations/`, 001–029)
+## 3. Data model (`migrations/`, 001–030)
 
 - `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
   The idempotency key is unique per (actor, key, `idem_tag`): the tag is an HMAC the gateway
@@ -74,9 +78,10 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 - `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
 - `audit_key_registry` (029) — the audit HMAC key ids that are genuine. Only the database owner
   writes it (`register-audit-keys`, `npm run migrate`); an id that was never registered protects
-  nothing.
+  nothing. A retired id stays, with `retired_at` set (030).
 - `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`. Moved only by the database as rows are stored (026).
-- `circuit_breaker`, `rate_cap` — safety-control state.
+- `circuit_breaker`, `rate_cap` — safety-control state. Bounded by the database since 030: counts
+  (0..1000, 0..1,000,000), times finite and not ahead of its clock, a trip ends at most a day ahead.
 - `tool_catalogs` (008) — append-only copy of every catalog version the gateway has loaded.
   One row per (version, content) since 028; other content under the gateway's version is reported.
 - `identities` (017) — agent and approver identities for `IDENTITY_TABLE_MODE=db` (ADR 009).
@@ -198,7 +203,7 @@ created.
 
 ## 8. Circuit breaker
 
-5 errors in 60 s → trip; tripped → structured block; reset by cooldown only (`CIRCUIT_BREAKER_RESET_SECONDS`, default 300). There is no admin reset API.
+5 errors in 60 s → trip; tripped → structured block; reset by cooldown only (`CIRCUIT_BREAKER_RESET_SECONDS`, default 300, at most 86400). There is no admin reset API. A trip that ends later than the instance's own reset time from now was not written by the gateway and is ignored (030).
 Note: an agent can trip it deliberately (DoS on that tool) — accepted and documented.
 
 ## 9. Time authority

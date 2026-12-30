@@ -60,9 +60,17 @@ type LockedRow = RunRow & {
   payload_key_id: string | null;
 };
 
+/**
+ * A tool is allowed unless its breaker row is a trip that is still running and
+ * could be the gateway's: reset_at ahead of the clock by at most this
+ * instance's CIRCUIT_BREAKER_RESET_SECONDS (+ 2 s). A trip with no reset_at or
+ * one further ahead was not written by the gateway (the database login can
+ * write this table) and is ignored (the policy rule reports it). $4 = reset seconds.
+ */
 const BREAKER_ALLOW = `
-  (cb.tool_name IS NULL OR cb.tripped = false
-   OR (cb.reset_at IS NOT NULL AND cb.reset_at <= clock_timestamp()))
+  (cb.tool_name IS NULL OR cb.tripped = false OR cb.reset_at IS NULL
+   OR cb.reset_at <= clock_timestamp()
+   OR cb.reset_at > clock_timestamp() + make_interval(secs => $4::int + 2))
 `;
 
 /**
@@ -89,6 +97,7 @@ async function findOne(
   extraWhere: string,
   failedIds: string[],
   ids: string[],
+  resetSecs: number,
 ): Promise<LockedRow | null> {
   if (ids.length === 0) return null;
   const cols = RUN_ROW_COLUMNS.split(', ').map(c => `ar.${c}`).join(', ');
@@ -103,19 +112,20 @@ async function findOne(
        AND ar.id = ANY($3::uuid[])
      FOR UPDATE OF ar SKIP LOCKED
      LIMIT 1`,
-    [state, failedIds, ids],
+    [state, failedIds, ids, resetSecs],
   );
   const row = rows[0];
   if (!row) return null;
   return { ...row, risk_tier: Number(row.risk_tier), quorum_threshold: Number(row.quorum_threshold) };
 }
 
-async function isBreakerTripped(pool: Pool, toolName: string): Promise<boolean> {
+async function isBreakerTripped(pool: Pool, toolName: string, resetSecs: number): Promise<boolean> {
   const { rows } = await pool.query<{ tripped: boolean }>(
     `SELECT tripped FROM circuit_breaker
      WHERE tool_name = $1 AND tripped = true
-       AND (reset_at IS NULL OR reset_at > clock_timestamp())`,
-    [toolName],
+       AND reset_at > clock_timestamp()
+       AND reset_at <= clock_timestamp() + make_interval(secs => $2::int + 2)`,
+    [toolName, resetSecs],
   );
   return rows[0]?.tripped === true;
 }
@@ -319,7 +329,27 @@ async function recordResultTx(
   // Client errors (4xx) mean the target resource is missing/forbidden, not that
   // the connector is down — they must not trip the breaker globally.
   if (result.transient) {
-    await recordConnectorFailure(c, run.toolName, config.circuitBreakerResetSecs);
+    await recordBreakerFailure(c, run.id, run.toolName, config.circuitBreakerResetSecs);
+  }
+}
+
+/**
+ * Counts a connector failure towards the tool's circuit breaker, inside the
+ * outcome transaction but behind a savepoint: if the breaker row can't be
+ * updated (whatever the database login left in it), the outcome is still
+ * recorded and the failure is logged. A lost connection still fails the whole
+ * transaction (the outcome is queued and retried).
+ */
+async function recordBreakerFailure(c: PoolClient, runId: string, toolName: string, resetSecs: number): Promise<void> {
+  await c.query('SAVEPOINT breaker_update');
+  try {
+    await recordConnectorFailure(c, toolName, resetSecs);
+    await c.query('RELEASE SAVEPOINT breaker_update');
+  } catch (err) {
+    if (isUnavailableError(err)) throw err;
+    await c.query('ROLLBACK TO SAVEPOINT breaker_update');
+    logger.error({ step: 'breaker_update_failed', security: true, runId, err },
+      'executor: the circuit breaker could not be updated; the outcome is recorded without it');
   }
 }
 
@@ -466,8 +496,8 @@ export async function claimAndRun(
       await client.query('BEGIN');
 
       // Try approved first, then unclaimed executing.
-      const row = await findOne(client, 'approved', '', failedIds, runs.approved)
-         ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds, runs.executing);
+      const row = await findOne(client, 'approved', '', failedIds, runs.approved, config.circuitBreakerResetSecs)
+         ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds, runs.executing, config.circuitBreakerResetSecs);
 
       if (!row) {
         await client.query('ROLLBACK');
@@ -639,7 +669,7 @@ export async function claimAndRun(
   // --- Between phases: re-check breaker (may have tripped after claim committed) ---
   let tripped: boolean;
   try {
-    tripped = await isBreakerTripped(pool, run.toolName);
+    tripped = await isBreakerTripped(pool, run.toolName, config.circuitBreakerResetSecs);
   } catch (err) {
     // Fail closed: no call without a breaker check, whatever the reason it failed.
     // The run is executing under our claim and the connector was not called: record exactly that.

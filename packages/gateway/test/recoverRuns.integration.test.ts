@@ -1,13 +1,16 @@
 /**
  * recover-runs (src/cli/recover-runs.ts) against a real database: the owner-run
- * recovery that removes junk runs the gateway's database login left in working
- * states, with their junk receipts.
+ * recovery that removes junk runs the gateway's database login left, in every
+ * state, with their junk receipts, and empties circuit_breaker and rate_cap.
  *
  * Threat model: the attacker had the agentgate_app login and no key. Each junk
- * run here also has a 'proposed' event under a made-up key id, a junk decision
- * event and a junk receipt for that decision, so nothing the login can add
- * makes a junk run look protected. Genuine runs (including one whose row the
- * login moved to a state its audit events don't reach) must all survive.
+ * working-state run here also has a 'proposed' event under a made-up key id, a
+ * junk decision event and a junk receipt for that decision, so nothing the
+ * login can add makes a junk run look protected. Junk finished runs carry no
+ * retention date, or one in the year 9999 (retention never removes them).
+ * Genuine runs (including one whose row the login moved to a state its audit
+ * events don't reach, and a finished one) must all survive. Real runs written
+ * by older gateways are in legacyUpgrade.integration.test.ts.
  */
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
@@ -17,7 +20,7 @@ import { adminSeed } from './helpers/adminSeed';
 import { loadConfig, type GatewayConfig } from '../src/config';
 import { CATALOG_VERSION, createIdentity, decide, receiptOf, seedProposal } from './helpers/receiptSeed';
 import { junkEvents, junkProposal, junkRuns, type JunkRun } from './helpers/junk';
-import { recoverRuns, RecoverRefused } from '../src/cli/recover-runs';
+import { parseRecoverArgs, recoverRuns, RecoverRefused, type RecoverOptions } from '../src/cli/recover-runs';
 
 jest.setTimeout(180_000);
 
@@ -29,6 +32,8 @@ let app: Pool;
 let config: GatewayConfig;
 const genuine: Record<string, { id: string; correlationId: string }> = {};
 let junk: JunkRun[] = [];
+let retiredJunk: JunkRun[] = [];
+const JUNK = 500 + 250 + 1;
 const { privateKey } = generateKeyPairSync('ed25519', { privateKeyEncoding: { type: 'pkcs8', format: 'der' } });
 const RECEIPT_KEY = Buffer.from(privateKey as unknown as ArrayBuffer).toString('base64url');
 
@@ -53,7 +58,7 @@ async function count(sql: string, params: unknown[] = []): Promise<number> {
   const { rows } = await admin.query<{ n: string }>(sql, params);
   return Number(rows[0]!.n);
 }
-const junkLeft = () => count('SELECT count(*) AS n FROM action_runs WHERE id = ANY($1::uuid[])', [junk.map(r => r.id)]);
+const junkLeft = () => count('SELECT count(*) AS n FROM action_runs WHERE id = ANY($1::uuid[])', [[...junk, ...retiredJunk].map(r => r.id)]);
 const junkReceipts = () => count('SELECT count(*) AS n FROM approval_receipts WHERE correlation_id = ANY($1::text[])', [junk.map(r => r.correlationId)]);
 const genuineLeft = () => count('SELECT count(*) AS n FROM action_runs WHERE id = ANY($1::uuid[])', [Object.values(genuine).map(r => r.id)]);
 
@@ -85,6 +90,10 @@ beforeAll(async () => {
   const newCid = randomUUID();
   await adminSeed(admin, 'UPDATE action_runs SET correlation_id = $2 WHERE id = $1', [renamed.id, newCid]);
   genuine['renamed'] = { id: renamed.id, correlationId: newCid };
+  // A genuine finished run.
+  const rejected = await seedProposal(app, config);
+  await decide(app, config, rejected, 'reject', ['appr-a']);
+  genuine['rejected'] = { id: rejected.id, correlationId: rejected.correlationId };
 
   // 500 junk runs across the working states.
   junk = [
@@ -110,6 +119,27 @@ beforeAll(async () => {
        FROM unnest($1::text[], $2::bigint[], $3::text[]) AS d(cid, seq, hash)`,
     [dec.map(d => d.correlation_id), dec.map(d => Number(d.seq_no)), dec.map(d => d.event_hash)]);
   expect(await junkReceipts()).toBe(500);
+
+  // 250 junk finished runs that retention would never remove: no retention date, or the year 9999.
+  // Each with a 'proposed' event under the registered key id k1 that doesn't verify (no key).
+  const finished = [
+    ...await junkRuns(app, 100, { state: 'rejected', retention: 'none' }),
+    ...await junkRuns(app, 100, { state: 'executed', retention: 'year9999' }),
+    ...await junkRuns(app, 50, { state: 'blocked', retention: 'none' }),
+  ];
+  await junkEvents(app, finished.map(r => junkProposal(r, { keyId: 'k1' })));
+  junk.push(...finished);
+
+  // One junk pending run whose proposed event names a retired key id (k-old: registered, then retired).
+  await admin.query(`INSERT INTO audit_key_registry (key_id, retired_at) VALUES ('k-old', clock_timestamp())`);
+  retiredJunk = await junkRuns(app, 1, { state: 'pending_approval' });
+  await junkEvents(app, retiredJunk.map(r => junkProposal(r, { keyId: 'k-old' })));
+
+  // Breaker and rate rows the gateway never wrote (within migration 030's bounds).
+  await app.query(`INSERT INTO circuit_breaker (tool_name, error_count, tripped, tripped_at, reset_at)
+                   VALUES ('create_pull_request', 1000, true, clock_timestamp(), clock_timestamp() + interval '23 hours')`);
+  await app.query(`INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
+                   VALUES ('agent-seed', 'get_issue', date_trunc('minute', clock_timestamp()), 1000000)`);
 });
 
 afterAll(async () => {
@@ -117,68 +147,107 @@ afterAll(async () => {
   await admin?.end();
 });
 
+const apply = (extra: Partial<RecoverOptions> = {}): RecoverOptions => ({ apply: true, expectJunk: JUNK, allowRetiredKeys: true, ...extra });
+
 describe('recoverRuns', () => {
-  it('dry run (the default) reports the junk and changes nothing', async () => {
+  it('dry run (the default) reports the junk by state, reason and key id, and changes nothing', async () => {
     const r = await recoverRuns(admin, config.auditHmacKeys, { apply: false });
-    expect(r).toMatchObject({ applied: false, junk: 500, genuine: 4, junkReceipts: 500 });
-    expect(r.junkByReason).toEqual({ 'unregistered or unknown key id': 500 });
+    expect(r).toMatchObject({ applied: false, junk: JUNK, genuine: 5, junkReceipts: 500, junkUnderRetiredKey: 1 });
+    expect(r.junkByReason).toEqual({
+      'unregistered or unknown key id': 500, 'proposed event does not verify': 250, 'retired key id (can\'t be checked)': 1,
+    });
+    expect(r.junkByKeyId).toEqual({ 'k-made-up': 500, k1: 250, 'k-old': 1 });
+    expect(r.byState).toEqual({
+      proposed: { genuine: 0, junk: 100 }, pending_approval: { genuine: 2, junk: 151 },
+      approved: { genuine: 2, junk: 100 }, executing: { genuine: 0, junk: 100 }, outcome_unknown: { genuine: 0, junk: 50 },
+      rejected: { genuine: 1, junk: 100 }, executed: { genuine: 0, junk: 100 }, blocked: { genuine: 0, junk: 50 },
+    });
     expect(r.genuineRowDiffers).toBe(2); // the moved and the renamed run: reported, kept
-    expect(await junkLeft()).toBe(500);
+    expect(r).toMatchObject({ breakerRows: 1, breakerTripped: 1, breakerToolsSample: ['create_pull_request'], rateCapRows: 1 });
+    expect(await junkLeft()).toBe(JUNK);
     expect(await junkReceipts()).toBe(500);
+  });
+
+  it('arguments: --apply needs --expect-junk', () => {
+    expect(parseRecoverArgs([])).toEqual({ apply: false, expectJunk: undefined, allowRetiredKeys: false });
+    expect(parseRecoverArgs(['--apply'])).toHaveProperty('error');
+    expect(parseRecoverArgs(['--apply', '--expect-junk', 'x'])).toHaveProperty('error');
+    expect(parseRecoverArgs(['--expect-junk', '3'])).toHaveProperty('error');
+    expect(parseRecoverArgs(['--apply', '--expect-junk', '3', '--allow-retired-keys']))
+      .toEqual({ apply: true, expectJunk: 3, allowRetiredKeys: true });
   });
 
   it('--apply refuses while an agentgate_app session is connected', async () => {
     await app.query('SELECT 1'); // the pool holds an idle session
-    await expect(recoverRuns(admin, config.auditHmacKeys, { apply: true })).rejects.toThrow(RecoverRefused);
-    await expect(recoverRuns(admin, config.auditHmacKeys, { apply: true })).rejects.toThrow(/agentgate_app|gateway_role/);
-    expect(await junkLeft()).toBe(500);
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply())).rejects.toThrow(RecoverRefused);
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply())).rejects.toThrow(/agentgate_app|gateway_role/);
+    expect(await junkLeft()).toBe(JUNK);
     await app.end();
+  });
+
+  it('--apply refuses when the junk count differs from --expect-junk', async () => {
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply({ expectJunk: JUNK - 1 }))).rejects.toThrow(/expect-junk/);
+    expect(await junkLeft()).toBe(JUNK);
+  });
+
+  it('--apply refuses while a run\'s proposed event names a retired key id, unless --allow-retired-keys', async () => {
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply({ allowRetiredKeys: false }))).rejects.toThrow(/retired audit key id/);
+    expect(await junkLeft()).toBe(JUNK);
   });
 
   it('refuses to run at all when a registered key id is missing from its ring', async () => {
     await admin.query(`INSERT INTO audit_key_registry (key_id) VALUES ('k-gone')`);
     try {
       await expect(recoverRuns(admin, config.auditHmacKeys, { apply: false })).rejects.toThrow(/k-gone/);
-      await expect(recoverRuns(admin, config.auditHmacKeys, { apply: true })).rejects.toThrow(RecoverRefused);
+      await expect(recoverRuns(admin, config.auditHmacKeys, apply())).rejects.toThrow(RecoverRefused);
     } finally {
       await admin.query(`DELETE FROM audit_key_registry WHERE key_id = 'k-gone'`);
     }
-    expect(await junkLeft()).toBe(500);
+    expect(await junkLeft()).toBe(JUNK);
   });
 
   it('rolls back when, after deleting, a genuine run is gone or a delete trigger is still disabled', async () => {
-    await expect(recoverRuns(admin, config.auditHmacKeys, { apply: true }, {
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply(), {
       afterDelete: c => c.query('DELETE FROM action_runs WHERE id = $1', [genuine['pending']!.id]).then(() => undefined),
     })).rejects.toThrow(/rolled back/);
-    await expect(recoverRuns(admin, config.auditHmacKeys, { apply: true }, {
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply(), {
+      afterDelete: c => c.query('DELETE FROM action_runs WHERE id = $1', [genuine['rejected']!.id]).then(() => undefined),
+    })).rejects.toThrow(/rolled back/);
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply(), {
       afterEnable: c => c.query('ALTER TABLE action_runs DISABLE TRIGGER trig_action_runs_delete').then(() => undefined),
     })).rejects.toThrow(/rolled back/);
-    expect(await junkLeft()).toBe(500);
-    expect(await genuineLeft()).toBe(4);
+    await expect(recoverRuns(admin, config.auditHmacKeys, apply(), {
+      afterDelete: c => c.query(`INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
+                                 VALUES ('x', 'y', date_trunc('minute', clock_timestamp()), 1)`).then(() => undefined),
+    })).rejects.toThrow(/rolled back/);
+    expect(await junkLeft()).toBe(JUNK);
+    expect(await genuineLeft()).toBe(5);
+    expect(await count('SELECT count(*) AS n FROM circuit_breaker')).toBe(1);
     const { rows } = await admin.query<{ tgenabled: string }>(
       `SELECT tgenabled FROM pg_trigger WHERE tgname IN ('trig_action_runs_delete', 'approval_receipts_no_mutate')`);
     expect(rows.map(r => r.tgenabled)).toEqual(['O', 'O']);
   });
 
-  it('--apply removes every junk run and its receipts, and no genuine run', async () => {
-    const r = await recoverRuns(admin, config.auditHmacKeys, { apply: true });
-    expect(r).toMatchObject({ applied: true, junk: 500, genuine: 4, junkReceipts: 500 });
-    expect(await junkLeft()).toBe(0);
+  it('--apply removes every junk run (every state) and its receipts, empties the breaker and rate tables, and keeps every genuine run', async () => {
+    const r = await recoverRuns(admin, config.auditHmacKeys, apply());
+    expect(r).toMatchObject({ applied: true, junk: JUNK, genuine: 5, junkReceipts: 500 });
+    expect(await junkLeft()).toBe(0); // fad9bdf: the 250 finished junk runs stayed
     expect(await junkReceipts()).toBe(0);
-    expect(await genuineLeft()).toBe(4);
+    expect(await genuineLeft()).toBe(5);
+    expect(await count('SELECT count(*) AS n FROM circuit_breaker')).toBe(0);
+    expect(await count('SELECT count(*) AS n FROM rate_cap')).toBe(0);
     expect(await receiptOf(admin, genuine['approved']!.correlationId)).toBeDefined();
     // The audit events stay: the chain is append-only, and later genuine events link to them.
-    expect(await count('SELECT count(*) AS n FROM audit_events WHERE action_run_id = ANY($1::uuid[])', [junk.map(j => j.id)])).toBe(1000);
-    // A run can't be re-created under a removed id (migration 026's insert guard).
+    expect(await count('SELECT count(*) AS n FROM audit_events WHERE action_run_id = ANY($1::uuid[])', [junk.map(j => j.id)])).toBe(1250);
     const { rows } = await admin.query<{ tgenabled: string }>(
       `SELECT tgenabled FROM pg_trigger WHERE tgname IN ('trig_action_runs_delete', 'approval_receipts_no_mutate')`);
     expect(rows.map(x => x.tgenabled)).toEqual(['O', 'O']);
   });
 
   it('a second --apply removes nothing', async () => {
-    const r = await recoverRuns(admin, config.auditHmacKeys, { apply: true });
-    expect(r).toMatchObject({ applied: true, junk: 0, genuine: 4, junkReceipts: 0 });
-    expect(await genuineLeft()).toBe(4);
+    const r = await recoverRuns(admin, config.auditHmacKeys, apply({ expectJunk: 0 }));
+    expect(r).toMatchObject({ applied: true, junk: 0, genuine: 5, junkReceipts: 0 });
+    expect(await genuineLeft()).toBe(5);
   });
 
   it('refuses before migration 029\'s key registry has been filled', async () => {

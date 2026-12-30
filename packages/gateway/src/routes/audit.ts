@@ -262,7 +262,12 @@ export function auditRouter(pool: Pool): express.Router {
 // GET /circuit-breakers — current breaker state per tool
 // ---------------------------------------------------------------------------
 
-export function circuitBreakersRouter(pool: Pool): express.Router {
+/**
+ * The breaker rows of the catalog's tools only: the database login can insert
+ * rows under any tool name, and those don't block anything the gateway runs,
+ * so they are not listed (the answer stays as small as the catalog).
+ */
+export function circuitBreakersRouter(pool: Pool, toolNames: () => string[]): express.Router {
   const router = express.Router();
 
   router.get('/', requireRole('approver'), async (_req, res, next): Promise<void> => {
@@ -273,7 +278,9 @@ export function circuitBreakersRouter(pool: Pool): express.Router {
       }>(
         `SELECT tool_name, error_count, last_error_at, tripped, tripped_at, reset_at
          FROM circuit_breaker
+         WHERE tool_name = ANY($1::text[])
          ORDER BY tool_name`,
+        [toolNames()],
       );
 
       res.status(200).json({

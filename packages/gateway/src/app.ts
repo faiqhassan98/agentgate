@@ -149,7 +149,7 @@ export function createApp(
   app.use('/approval',          approvalRouter(approvalService));
   app.use('/runs',              runsRouter(pool, catalog, config.auditHmacKeys));
   app.use('/audit',             auditRouter(pool));
-  app.use('/circuit-breakers',  circuitBreakersRouter(pool));
+  app.use('/circuit-breakers',  circuitBreakersRouter(pool, () => catalog.listAll().map(t => t.name)));
   app.use('/catalog',           catalogRouter(config.catalogVersion, catalog));
   app.use('/agents',            agentsRouter(evidenceService));
 

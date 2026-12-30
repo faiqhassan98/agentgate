@@ -59,7 +59,7 @@ export function createPolicyEngine(config: GatewayConfig, catalog: ToolCatalog):
 
     // Rules run in order 1–8; all run regardless of earlier verdicts (do not short-circuit).
     // Order determines which block/escalate reason is reported first.
-    verdicts.push(await circuitBreakerRule(client, toolName, clockOverride));
+    verdicts.push(await circuitBreakerRule(client, toolName, clockOverride, config.circuitBreakerResetSecs));
 
     verdicts.push(actionClassRule(actionClass));
 

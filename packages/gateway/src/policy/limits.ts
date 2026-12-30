@@ -17,6 +17,8 @@ export const MISMATCH_WINDOW_MS = 5 * 60_000;
  * actions have no rate cap: they always escalate, so ESCALATION_CAP is their real limit.
  */
 export const READ_RATE_CAP = 200;
+/** rate_cap.action_count's ceiling (the database refuses more, migration 030). */
+export const RATE_COUNT_MAX = 1_000_000;
 
 /** Max canonical-JSON bytes of connector output stored for the agent. */
 export const RESULT_MAX_BYTES = 256 * 1024;

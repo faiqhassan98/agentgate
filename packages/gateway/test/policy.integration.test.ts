@@ -73,10 +73,15 @@ describe('circuitBreakerRule (integration)', () => {
     expect(res.body.reason).not.toBe(ReasonCode.BLOCKED_CIRCUIT_OPEN);
   });
 
-  it('tripped=true with NULL reset_at → block BLOCKED_CIRCUIT_OPEN', async () => {
+  it('tripped=true with NULL reset_at: refused by the database (migration 030); a trip ending beyond the reset time is ignored', async () => {
+    // Before 030 a trip with no end blocked the tool for good (the database login can write this table).
+    await expect(pool.query(
+      `INSERT INTO circuit_breaker (tool_name, tripped, reset_at) VALUES ('cb_test_tool', true, NULL)`,
+    )).rejects.toThrow(/chk_circuit_breaker_tripped_reset/);
+    // Within the database's one-day bound, but longer than this gateway's CIRCUIT_BREAKER_RESET_SECONDS: not the gateway's trip.
     await pool.query(
-      `INSERT INTO circuit_breaker (tool_name, tripped, reset_at) VALUES ('cb_test_tool', true, NULL)
-       ON CONFLICT (tool_name) DO UPDATE SET tripped = true, reset_at = NULL`,
+      `INSERT INTO circuit_breaker (tool_name, tripped, reset_at) VALUES ('cb_test_tool', true, clock_timestamp() + interval '23 hours')
+       ON CONFLICT (tool_name) DO UPDATE SET tripped = true, reset_at = clock_timestamp() + interval '23 hours'`,
     );
     catalog.register('cb_test_tool', {
       actionClass: 'read', riskTier: 1,
@@ -86,8 +91,7 @@ describe('circuitBreakerRule (integration)', () => {
     const res = await request(app).post('/actions').set(agentHeaders())
       .send({ idempotency_key: uniqueKey(), tool_name: 'cb_test_tool', payload: {} });
     expect(res.status).toBe(200);
-    expect(res.body.status).toBe('blocked');
-    expect(res.body.reason).toBe(ReasonCode.BLOCKED_CIRCUIT_OPEN);
+    expect(res.body.status).not.toBe('blocked');
   });
 
   it('tripped=true with future reset_at → block', async () => {

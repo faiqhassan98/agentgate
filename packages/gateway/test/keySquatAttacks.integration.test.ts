@@ -321,11 +321,16 @@ describe('other keys the login can pre-occupy', () => {
 
   it('circuit_breaker and rate_cap keys taken first: the gateway\'s own upserts still work', async () => {
     expect(await attempt(`INSERT INTO circuit_breaker (tool_name, error_count, tripped) VALUES ('get_issue', 0, false)`)).toBeNull();
+    // The current minute's key, taken first, is accepted; windows ahead of the clock are refused since migration 030.
     expect(await attempt(
       `INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
-       SELECT $1, 'get_issue', date_trunc('minute', clock_timestamp()) + make_interval(mins => g), 0 FROM generate_series(0, 3) g`, [AGENT])).toBeNull();
+       VALUES ($1, 'get_issue', date_trunc('minute', clock_timestamp()), 0)`, [AGENT])).toBeNull();
+    expect(await attempt(
+      `INSERT INTO rate_cap (actor_id, tool_name, window_start, action_count)
+       SELECT $1, 'get_issue', date_trunc('minute', clock_timestamp()) + make_interval(mins => g), 0 FROM generate_series(1, 3) g`, [AGENT]))
+      .toMatch(/window_start/);
     const r = await call(gw, 'POST', '/actions', AGENT_TOKEN, { idempotency_key: randomUUID(), tool_name: 'get_issue', payload: { owner: 'octo', repo: 'ok', number: 1 } });
     expect(r.status).toBe(200);
-    // The values in those tables are the subject of Stage 3 (breaker and rate caps from audit events).
+    // The values in those tables are bounded by migration 030 (test/breakerBounds.integration.test.ts).
   });
 });

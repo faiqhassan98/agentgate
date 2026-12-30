@@ -2,21 +2,38 @@ import type { PoolClient } from 'pg';
 import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
 import { coalesceNow } from '@gateway/db/time';
+import { alertOnce } from '@gateway/audit/alerts';
 
-/** Blocks if the circuit is tripped AND (reset_at IS NULL OR reset_at > DB now). */
+/**
+ * Blocks if the circuit is tripped and still running: reset_at > DB now.
+ *
+ * A trip the gateway writes ends CIRCUIT_BREAKER_RESET_SECONDS after it
+ * starts. A trip with no reset_at, or one further ahead than `resetSecs`
+ * (+ 2 s), was not written by this gateway (the database login can write the
+ * table; migration 030 bounds it to one day): it is ignored, and reported once
+ * per tool as a security alert, so such a row can't block a tool for good.
+ * Every instance should use the same CIRCUIT_BREAKER_RESET_SECONDS.
+ */
 export async function circuitBreakerRule(
   client: PoolClient,
   toolName: string,
   clockOverride: Date | null,
+  resetSecs: number,
 ): Promise<PolicyVerdict> {
-  const { rows } = await client.query<{ tripped: boolean }>(
-    `SELECT tripped FROM circuit_breaker
-     WHERE tool_name = $1
-       AND tripped = true
-       AND (reset_at IS NULL OR reset_at > ${coalesceNow('$2')})`,
-    [toolName, clockOverride],
+  const { rows } = await client.query<{ running: boolean; foreign: boolean }>(
+    `SELECT reset_at IS NOT NULL AND reset_at > ${coalesceNow('$2')} AS running,
+            reset_at IS NULL OR reset_at > ${coalesceNow('$2')} + make_interval(secs => $3::int + 2) AS foreign
+       FROM circuit_breaker
+      WHERE tool_name = $1 AND tripped = true`,
+    [toolName, clockOverride, resetSecs],
   );
-  if (rows[0]?.tripped) {
+  const row = rows[0];
+  if (row?.foreign) {
+    alertOnce(`breaker:${toolName}`, { step: 'breaker_row_ignored', toolName },
+      'a circuit breaker trip the gateway did not write (no end, or one beyond CIRCUIT_BREAKER_RESET_SECONDS) was ignored');
+    return { rule: 'circuitBreaker', outcome: 'allow' };
+  }
+  if (row?.running) {
     return { rule: 'circuitBreaker', outcome: 'block', reason: ReasonCode.BLOCKED_CIRCUIT_OPEN };
   }
   return { rule: 'circuitBreaker', outcome: 'allow' };

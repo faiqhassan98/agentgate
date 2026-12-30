@@ -13,7 +13,7 @@ import type { IdentityProvider } from './auth/identity';
 import { logger } from './logger';
 import { installProcessHandlers } from './logging/process';
 import { safePath } from './logging/serializeError';
-import { registeredKeyIds, registryProblem } from './audit/keyRegistry';
+import { readKeyRegistry, registryProblem } from './audit/keyRegistry';
 import { repairContext, repairMissingReceipts } from './receipt/repair';
 import { gatewayPoolOptions, withClient } from './db/pool';
 import { CLEANUP_SESSION_OPTIONS, normaliseRoleSettings } from './db/roleSettings';
@@ -151,13 +151,18 @@ export async function main(): Promise<void> {
     return;
   }
 
-  // Migration 029: the audit key ids that signed genuine events, registered by the database
+  // Migrations 029/030: the audit key ids that signed genuine events, registered by the database
   // owner. A registered id missing from the ring, or an active id that isn't registered, stops
   // the gateway: a key removed by mistake would make its genuine runs look like junk.
   try {
-    const registered = await registeredKeyIds(pool);
+    const registered = await readKeyRegistry(pool);
     if (registered === null) {
       logger.fatal('database schema is out of date: apply migration 029 (npm run migrate), then run register-audit-keys');
+      process.exit(1);
+      return;
+    }
+    if (registered === 'pre030') {
+      logger.fatal('database schema is out of date: apply migration 030 (npm run migrate)');
       process.exit(1);
       return;
     }
@@ -168,7 +173,7 @@ export async function main(): Promise<void> {
       return;
     }
   } catch (err) {
-    logger.fatal({ err }, 'could not read the audit key registry (apply migration 029)');
+    logger.fatal({ err }, 'could not read the audit key registry (apply migrations 029 and 030)');
     process.exit(1);
     return;
   }
