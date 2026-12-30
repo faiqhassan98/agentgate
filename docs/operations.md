@@ -321,13 +321,27 @@ receipt signing key. The database role it runs as can insert rows into `action_r
 merely say. It signs only a decision it can **prove** from the HMAC-chained audit log.
 
 **A receipt counts only if its signature verifies.** Any number of `approval_receipts` rows may
-name a decision (migration 027), because the database login can insert one. The gateway uses
-the first row, in insertion order, that verifies with one of its receipt keys and names that
-exact decision event (sequence number, hash, type, correlation ID). Every other row is ignored
-and logged once as `receipt_invalid` (`error`, `security: true`, with the row's `receiptRowId`).
-A junk row never stops repair: the genuine receipt is stored next to it. If a decision has only
-junk rows, `GET /approval/:id/receipt` answers `409 RECEIPT_INVALID` and the evidence export
-sets `receipt_invalid: true` on the run. At most 1000 rows per decision are checked.
+name a decision (migration 027), because the database login can insert them. No row count or
+row order decides which one counts (migration 028):
+
+- **The decision's slot.** Every receipt the gateway writes carries a slot tag: an HMAC, under
+  the audit key the decision event was written with, over the event's sequence number and hash.
+  `(decision_seq_no, slot_tag)` is unique, and the gateway reads the receipt from there. The
+  login can't compute the tag, so a row it inserts before the genuine one can't sit in the
+  slot, and it can't copy the genuine row into the slot afterwards. The login can't choose row
+  ids either (only the database does).
+- **Receipts from before migration 028** have no tag. They are the rows with an id up to
+  `receipt_legacy_cutoff.last_untagged_id`, fixed when 028 ran. All of them are checked, in
+  pages of 1000, so a genuine one behind any number of older junk rows is found. Untagged rows
+  inserted after 028 are never read.
+
+A row counts only if it verifies with one of the gateway's receipt keys and names that exact
+decision event (sequence number, hash, type, correlation ID). If none does and rows name the
+decision, the gateway logs `receipt_invalid` once per decision (`error`, `security: true`, with
+up to 10 of the rows' ids in `receiptRowIds`, from one bounded query). `GET
+/approval/:id/receipt` then answers `409 RECEIPT_INVALID` and the evidence export sets
+`receipt_invalid: true` on the run. A junk row never stops repair: the genuine receipt goes in
+the slot next to it.
 
 **What repair checks** before signing. It uses the chain's own verification code
 (`src/audit/chain.ts`) and the audit HMAC keys.
@@ -382,8 +396,11 @@ skipped for 10 minutes and then retried.
 
 **Other behaviour:**
 
-- Several instances can repair at once; each decision gets one valid receipt (a lock per
-  decision around "is there a valid one? if not, store it").
+- Several instances can repair at once, as often as they like: a decision gets at most one
+  receipt from the gateway, ever. A lock per decision serialises "is there a valid one? if not,
+  store it", and the slot holds one row (a second insert does nothing). If the slot holds a row
+  that doesn't verify (signed with a receipt key since removed from `RECEIPT_SIGNING_KEYS`),
+  nothing more is stored and `receipt_slot_taken` (`error`, `security: true`) is logged.
 - With signing off, repair does nothing and doesn't query the database.
 - Repairs are logged as `receipt_repaired` (`info`) and counted in each `sweep cycle` line as
   `receiptsRepaired`. At startup the total is logged as `missing approval receipts created`.
@@ -573,17 +590,41 @@ same writes. None of them can cause an execution or a valid receipt.
 
 | Left behind | Effect | Clear it (as the owner) |
 |---|---|---|
-| A run inserted under an agent's future idempotency key | That key answers `409 AUDIT_PROOF_FAILED` (logged as `run_unproven`), never the junk run's status. The run never executes. | Have the agent use a new key, or delete the run: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM action_runs WHERE id = '<id>'; COMMIT;` (only runs with no audit events). |
+| A run inserted under an agent's future idempotency key | Since migration 028, nothing: the agent's key is per (actor, key, gateway tag), and the junk run is never looked at. One inserted before 028 (tagged `legacy`) still makes that key answer `409 AUDIT_PROOF_FAILED` (logged as `run_unproven`). Neither run executes. | For a `legacy` one: have the agent use a new key, or delete the run: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM action_runs WHERE id = '<id>'; COMMIT;` (only runs with no audit events). |
 | A run row with no genuine proposal (any state) | Not served: status, result, detail and evidence answer `409 AUDIT_PROOF_FAILED`; agent-range evidence leaves it out; deciding it is refused; the queue and History mark it "Can't be verified". | Delete it as above. |
 | Genuine runs moved to another state, or `execution_result` / `failure_message` rewritten | Nothing executes or is decided on the row's word. Status, results, the runs list and evidence take the state from the chain (logged as `run_row_mismatch`). A rewritten failure message is replaced by a notice; a rewritten `execution_result` is left out of evidence (`execution_result_unverified`). A genuine pending run moved this way can't be decided any more (`409 AUDIT_PROOF_FAILED`) until its TTL ends it. | Re-propose under a new key. The audit chain holds the true lifecycle. |
-| A junk `execution_claimed` event for a genuine run | The real claim hits the one-claim-per-run index. The run fails closed (not executed). | Re-propose. |
+| A junk `execution_claimed` event for a genuine run | Since migration 028, ignored and logged (`audit_event_unverified`): only a claim that verifies makes a later claim a replay, and the one-claim index is per (run, gateway claim tag). The run executes once. | Nothing to do. |
 | Junk `quorum_votes` rows | Ignored: only verified `quorum_vote` events count, and the real vote is recorded. | Nothing to do (disk only). |
 | Junk audit events next to a run (fake decisions, votes, binding-hash strikes) | Ignored and logged (`audit_event_unverified`). `verify` reports the first one. | Keep the report with the incident record. |
-| Junk `approval_receipts` rows | Ignored and logged (`receipt_invalid`). Repair signs the real receipt next to them. A decision with only junk rows answers `409 RECEIPT_INVALID`. | Nothing to do; for an unmarked or legacy decision, run `repair-receipts` (see [Missing approval receipts](#missing-approval-receipts)). |
+| Junk `approval_receipts` rows | Ignored. Repair signs the real receipt into the decision's slot, which junk can't take. A decision with only junk rows answers `409 RECEIPT_INVALID` (logged as `receipt_invalid`). Rows the login inserted before 028 are still read for that decision (up to the cutoff), which costs time, not correctness. | Nothing to do; for an unmarked or legacy decision, run `repair-receipts` (see [Missing approval receipts](#missing-approval-receipts)). |
 | `circuit_breaker` rows (tripped, far-future `reset_at`) | The tool is blocked. Stage 3 derives the breaker from audit events. | `DELETE FROM circuit_breaker;` |
 | `rate_cap` rows (inflated or future windows) | The actor and tool are rate-limited. Stage 3 counts from audit events. | `DELETE FROM rate_cap;` (current-window counts start again). |
-| A `tool_catalogs` row under a version the gateway hasn't recorded yet | The stored copy of that catalog is wrong (the gateway uses its own file). Stage 3 checks the content at startup. | Delete the row in replica mode, then restart the gateway. |
+| A `tool_catalogs` row under a version the gateway hasn't recorded yet | Since migration 028 the gateway still records its own copy (one row per version and content), and logs `tool_catalog_mismatch` (`error`, `security: true`) at every start while other content sits under its version. The gateway uses its own file either way. | Delete the other row in replica mode: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM tool_catalogs WHERE version = '<v>' AND md5(content::text) <> '<md5 of the genuine row>'; COMMIT;` |
 | Junk rows in append-only tables, large objects (`lo_create`) | Disk use only. | `SELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE lomowner = 'agentgate_app'::regrole;` |
+
+### Keys the login could pre-occupy
+
+Every table `agentgate_app` can insert into, and every key in it the login could choose or
+take before the gateway (migration 028; attacked in
+`packages/gateway/test/keySquatAttacks.integration.test.ts`, upgrade in
+`migration028.integration.test.ts`):
+
+| Table | Key | Before 028 | Now |
+|---|---|---|---|
+| `approval_receipts` | `id` (identity) | The login could choose it (`OVERRIDING SYSTEM VALUE`): rows with lower ids hid a genuine receipt from a 1000-row lookup, and rows at the ids the sequence hands out next made genuine inserts fail, so decisions committed without receipts. | INSERT on the gateway's columns only (not `id`, not `created_at`). Ids were renumbered 1..N, so no earlier row sits where the sequence goes. Lookups use the decision's slot. |
+| `approval_receipts` | `(decision_seq_no, slot_tag)` (unique) | — | Holds the gateway's receipt. The tag is an HMAC the login can't compute; copies of the genuine row can't reuse it. |
+| `approval_receipts_id_seq` | the one sequence in the schema | No privilege (USAGE, SELECT, UPDATE all off) | Same, checked by test: `nextval`, `setval` and `ALTER SEQUENCE` are refused. |
+| `action_runs` | `id`, `correlation_id` | Random v4 UUIDs chosen by the gateway at insert time: the login can't predict them. The insert trigger (026) refuses a run id that already has events or a correlation ID already used. | Unchanged. |
+| `action_runs` | `(actor_id, idempotency_key)` | A row on an agent's next key made that key fail (`409`) for good. | Unique per `(actor_id, idempotency_key, idem_tag)`; the tag is an HMAC under `REDACTION_HMAC_KEY`. Runs from before are `legacy`; no new row can be, and the tag can't be changed. |
+| `audit_events` | `seq_no` | Append only at head + 1 (026); nothing to pre-occupy. | Unchanged. |
+| `audit_events` | one `execution_claimed` per run (partial unique index) | A junk claim made the genuine claim fail; the run failed, not executed. | One per (run, `claim_tag`), the tag an HMAC under the audit key of the run's proposal. Only a verified claim counts as a replay. |
+| `tool_catalogs` | `version` (primary key) | A forged copy stored first kept the genuine catalog out. | One row per (version, content); INSERT on `version` and `content` only (not `created_at`). Other content under the gateway's version is reported. |
+| `circuit_breaker` | `tool_name` | The gateway upserts (`ON CONFLICT DO UPDATE`): a row taken first doesn't block its write. The values are Stage 3. | Unchanged. |
+| `rate_cap` | `(actor_id, tool_name, window_start)` | Upserted the same way. The values are Stage 3. | Unchanged. |
+| `quorum_votes` | `id` (UUID), `(action_run_id, approver_id)` | `ON CONFLICT DO NOTHING`, and the table is never read for a decision (verified `quorum_vote` events are). | Unchanged. |
+
+The login can't insert into `identities`, `audit_chain_head`, `audit_binding_cutoff`,
+`retention_policy` or `receipt_legacy_cutoff`.
 
 ### While they are connected
 
@@ -625,6 +666,21 @@ row is only an index:
 `GET /audit` and the History list are an index of what the tables hold, not a proof: use
 `verify` and the evidence export for that.
 
+### Upgrading to migration 028
+
+Migration 028 takes the receipt id away from the login, renumbers receipt ids, records the
+legacy cutoff, and adds the slot, idempotency and claim tags (see
+[Keys the login could pre-occupy](#keys-the-login-could-pre-occupy)). It needs no preparation
+and keeps every row; ids in `approval_receipts` change (1..N, in their old order).
+
+**Stop every gateway instance first.** A gateway built before 028 can't run on it: its
+idempotency and catalog inserts name constraints 028 replaces, and the receipts it stored would
+carry no tag after the cutoff, so they would never be read. A gateway with this change refuses
+to start until 028 is applied (`apply migration 027 and migration 028`).
+
+**Changing `REDACTION_HMAC_KEY`** after 028 also ends idempotency for keys used before the
+change: a retry under an old key makes a new run. Runs from before 028 keep their keys.
+
 ### Upgrading to migration 027
 
 Migration 027 lets several receipt rows name one decision (see
@@ -647,6 +703,34 @@ UPDATE audit_chain_head h SET seq_no = e.seq_no, event_hash = e.event_hash
 
 Stop every gateway instance first. A gateway built before 026 locks and moves the head itself,
 which the app role can no longer do, so all its audit writes would fail.
+
+## Audit chain write limit
+
+Every audit event goes through one chain head: a writer locks it, appends at head + 1 and holds
+the lock until its transaction commits. Appends are therefore serial, and adding instances or
+connections doesn't raise the limit. Measured on PostgreSQL 16 in Docker on the development
+machine (4 CPUs, SSD, `fsync` and `synchronous_commit` on), with one event per transaction:
+
+| Writers | Appends/s | p50 | p99 |
+|---|---|---|---|
+| 1 | 307 | 3.1 ms | 7.4 ms |
+| 4 | 244 | 11.4 ms | 37.9 ms |
+| 16 | 206 | 62.5 ms | 169 ms |
+| 64 | 205 | 205 ms | 1.29 s |
+
+So plan for **about 200 audited writes per second in total** across all instances (each commit
+waits for its WAL flush inside the lock; on a data directory in memory the same test gave
+470–580/s). A proposal, a decision and an execution each append one to three events in one
+transaction, and every approval detail view appends one. Past the limit, writes queue on the
+lock and fail with `lock_timeout` (3 s for `agentgate_app`). The figure depends on the disk's
+flush latency: measure on your own storage before relying on it.
+
+Reads don't load a run's `detail_viewed` events (or any type its proof doesn't use), so views
+don't slow later reads: with 5000 views on a run, detail and status answered in 7.7 ms and
+4.6 ms (median) against 107 ms each before. Junk events of a type the proof does read are still
+loaded and checked: 100,000 junk `quorum_vote` rows on one run make each read of that run take
+about 5.3 s (0.7 s to load them, 1.2 s to check their HMACs, the rest to log each one as
+`audit_event_unverified`). The read still answers correctly.
 
 ## Logging
 

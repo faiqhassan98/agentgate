@@ -6,7 +6,7 @@ import { resolveTarget } from '../tools/target';
 import type { KeyRing } from '../config';
 import { chainedEventFromRow, type ChainedEvent } from '../audit/chain';
 import {
-  attempt, ChainProof, loadBindingCutoff, reportRowMismatch, reportUnproven, viewRun, VIEW_ROW_COLUMNS,
+  attempt, ChainProof, loadBindingCutoff, PROOF_EVENT_TYPES, reportRowMismatch, reportUnproven, viewRun, VIEW_ROW_COLUMNS,
   type EventRow, type Proof, type RunView, type ViewRow,
 } from '../audit/proof';
 
@@ -48,7 +48,9 @@ async function viewPage(pool: Pool, keys: KeyRing<string>, rows: ViewRow[]): Pro
   if (rows.length === 0) return out;
   const [cutoff, { rows: evRows }] = await Promise.all([
     loadBindingCutoff(pool),
-    pool.query<EventRow>('SELECT * FROM audit_events WHERE action_run_id = ANY($1::uuid[]) ORDER BY seq_no', [rows.map(r => r.id)]),
+    // Only the event types a proof reads (a run can have any number of detail_viewed events).
+    pool.query<EventRow>('SELECT * FROM audit_events WHERE action_run_id = ANY($1::uuid[]) AND event_type = ANY($2::text[]) ORDER BY seq_no',
+      [rows.map(r => r.id), PROOF_EVENT_TYPES]),
   ]);
   const byRun = new Map<string, ChainedEvent[]>();
   for (const r of evRows) {

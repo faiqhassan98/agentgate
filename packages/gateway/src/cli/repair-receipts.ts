@@ -37,7 +37,7 @@ import { Pool } from 'pg';
 import { loadConfig } from '../config';
 import { CLI_POOL_OPTIONS, isUnavailableError } from '../db/pool';
 import {
-  findCandidates, hasValidReceipt, insertReceipt, proveDecision, repairContext, type RepairContext, type RefusalCheck,
+  findCandidates, hasValidReceipt, insertReceipt, proveDecision, repairContext, repairKeys, type RepairContext, type RefusalCheck,
 } from '../receipt/repair';
 import { signReceipt } from '../receipt/signer';
 
@@ -129,14 +129,14 @@ export async function runRepairReceipts(pool: Pool, ctx: RepairContext, args: Re
           const proof = await proveDecision(pool, ctx, c, { allowUnmarked: args.includeUnmarked, allowLegacy: args.includeLegacy ?? false });
           if (!proof.ok) { refused.push({ correlation_id: c.correlation_id, check: proof.check, detail: proof.detail }); continue; }
           const r = proof.receipt;
-          if (await hasValidReceipt(pool, ctx, c, r)) { already.push(r.correlation_id); continue; }
+          if (await hasValidReceipt(pool, ctx, c, proof.decision)) { already.push(r.correlation_id); continue; }
           if (c.has_receipt_rows) junkFor.push(r.correlation_id);
           const item: Listed = {
             correlation_id: r.correlation_id, decision: r.decision, approver_id: r.approver_id,
             decided_at: r.decided_at, marked: r.unverified === undefined, unverified: r.unverified ?? [],
           };
           if (args.mode === 'dry-run') { sign.push(item); continue; }
-          if (await insertReceipt(pool, signReceipt(r, ctx.receiptKeys), ctx.receiptKeys)) sign.push(item);
+          if (await insertReceipt(pool, signReceipt(r, ctx.receiptKeys), repairKeys(ctx), proof.decision)) sign.push(item);
           else already.push(r.correlation_id);
         } catch (err) {
           if (isUnavailableError(err)) throw err;

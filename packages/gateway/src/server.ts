@@ -130,31 +130,45 @@ export async function main(): Promise<void> {
     process.exit(1);
     return;
   }
-  // Migration 027: receipts are looked up by decision and row id (several rows may name one decision).
+  // Migrations 027 and 028: receipts are looked up by decision slot (several rows may name one
+  // decision), idempotency keys and execution claims are per gateway tag.
   try {
     const { rows } = await pool.query<{ ok: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM information_schema.columns
-                       WHERE table_schema = 'public' AND table_name = 'approval_receipts' AND column_name = 'id') AS ok`,
+                       WHERE table_schema = 'public' AND table_name = 'approval_receipts' AND column_name = 'slot_tag')
+              AND EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = 'public' AND table_name = 'action_runs' AND column_name = 'idem_tag') AS ok`,
     );
     if (rows[0]?.ok === false) {
-      logger.fatal('database schema is out of date: apply migration 027 (npm run migrate)');
+      logger.fatal('database schema is out of date: apply migration 027 and migration 028 (npm run migrate)');
       process.exit(1);
       return;
     }
   } catch (err) {
-    logger.fatal({ err }, 'could not check the database schema (apply migration 027)');
+    logger.fatal({ err }, 'could not check the database schema (apply migration 028)');
     process.exit(1);
     return;
   }
 
-  // Record this catalog version if it's new. ON CONFLICT DO NOTHING is safe
-  // because tool_catalogs is append-only and version is the PK.
+  // Record this catalog version if it's new: one row per (version, content) (migration 028),
+  // so a copy the database login stored first under this version doesn't keep it out.
   try {
     await pool.query(
-      `INSERT INTO tool_catalogs (version, content) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
+      `INSERT INTO tool_catalogs (version, content) VALUES ($1, $2)
+       ON CONFLICT (version, (md5(content::text))) DO NOTHING`,
       [catalog.version, catalog.content],
     );
     logger.info({ catalog_version: catalog.version.slice(0, 12) }, 'tool catalog version recorded');
+    // Other content under this version was not written by a gateway (the version is the
+    // content's hash). Bounded: one row is enough to report it.
+    const { rows: other } = await pool.query<{ created_at: Date }>(
+      `SELECT created_at FROM tool_catalogs WHERE version = $1 AND md5(content::text) <> md5($2::jsonb::text) LIMIT 1`,
+      [catalog.version, catalog.content],
+    );
+    if (other.length > 0) {
+      logger.error({ step: 'tool_catalog_mismatch', security: true, catalog_version: catalog.version.slice(0, 12) },
+        'tool_catalogs holds other content under this catalog version; it was not recorded by a gateway');
+    }
   } catch (err) {
     logger.fatal({ err }, 'could not record catalog version');
     process.exit(1);

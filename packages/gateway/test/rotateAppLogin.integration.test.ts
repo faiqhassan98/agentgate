@@ -13,6 +13,7 @@ import { Client, Pool } from 'pg';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
 import { APP_ROLE, rotateAppLogin } from '../src/cli/rotate-app-login';
+import { passwordsChecked, requirePasswordChecks } from './helpers/passwordAuth';
 
 jest.setTimeout(60_000);
 
@@ -20,6 +21,8 @@ const DB_URL = testDatabaseUrl();
 const DB_NAME = new URL(DB_URL).pathname.slice(1);
 let admin: Pool;
 let appPw = '';
+/** False on a server that doesn't check passwords here (pg_hba.conf 'trust'): see helpers/passwordAuth. */
+let checked = true;
 
 const appUrl = (pw = appPw) => { const u = new URL(DB_URL); return `postgres://${APP_ROLE}:${pw}@${u.host}${u.pathname}`; };
 
@@ -49,6 +52,9 @@ async function resetRole(): Promise<void> {
 beforeAll(async () => {
   admin = new Pool({ connectionString: DB_URL, max: 2 });
   await resetAndMigrate(admin);
+  await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${`rotate-probe-${randomUUID()}`}'`);
+  checked = await passwordsChecked(DB_URL, APP_ROLE);
+  if (!checked) console.warn(`rotateAppLogin: the server at ${new URL(DB_URL).host} does not check passwords (trust); the old-password test will fail and say why`);
 });
 
 beforeEach(async () => {
@@ -96,7 +102,8 @@ describe('rotateAppLogin', () => {
         current_setting('local_preload_libraries') AS lpl, current_setting('idle_session_timeout') AS ist`);
       expect(rows[0]).toEqual({ st: '5s', lt: '3s', lpl: '', ist: '0' });
     } finally { await c.end(); }
-    // The old password doesn't.
+    // The old password doesn't (only testable where the server checks passwords).
+    requirePasswordChecks(checked, DB_URL, APP_ROLE);
     await expect(appClient(appPw)).rejects.toThrow(/password authentication failed/);
   });
 

@@ -213,7 +213,8 @@ export async function loadBindingCutoff(db: Queryable): Promise<number> {
 /** All events recorded for a run, in seq order. Nothing here is trusted yet. */
 export async function loadRunEvents(db: Queryable, runId: string): Promise<ChainedEvent[]> {
   const { rows } = await db.query<EventRow>(
-    'SELECT * FROM public.audit_events WHERE action_run_id = $1 ORDER BY seq_no', [runId]);
+    'SELECT * FROM public.audit_events WHERE action_run_id = $1 AND event_type = ANY($2::text[]) ORDER BY seq_no',
+    [runId, PROOF_EVENT_TYPES]);
   return rows.map(chainedEventFromRow);
 }
 
@@ -237,6 +238,18 @@ export const EVENT_FOR_STATE: Readonly<Record<State, string>> = {
 };
 
 const TRANSITION_TYPES: ReadonlySet<string> = new Set(Object.values(EVENT_FOR_STATE));
+
+/**
+ * The event types a run's proof reads (loadRunEvents; index audit_events_run_type_seq,
+ * migration 028): its transitions, quorum votes, binding-hash strikes and execution
+ * claims. The rest of a run's events (detail_viewed, evidence_exported,
+ * receipt_write_failed, idempotency_mismatch, ...) prove nothing about it, and a run
+ * can have any number of them, so they aren't loaded. Every check here applies to
+ * every event of these types.
+ */
+export const PROOF_EVENT_TYPES: readonly string[] = [
+  ...TRANSITION_TYPES, 'quorum_vote', 'approval_hash_mismatch', 'execution_claimed',
+];
 
 export interface LifecycleEvent { seqNo: number; eventType: string; metadata?: unknown }
 
@@ -623,7 +636,8 @@ export interface ProvenExecution {
  * that transaction's client. The run row is `row` (already locked);
  * `rowState` is its current_state ('approved' or 'executing').
  *
- *  1. No execution_claimed event exists for the run, verified or not (replay).
+ *  1. No verified execution_claimed event exists for the run (replay). Unverified
+ *     ones (junk the database login inserted) are reported and ignored.
  *  2. The proposal is proven and bound (proposed_event, ..., legacy).
  *  3. The verified events form a legal lifecycle ending in rowState (lifecycle, not_authorised).
  *  4. Every bound event names the row's correlation_id (correlation_id).
@@ -647,10 +661,13 @@ export async function proveExecution(
   const cutoff = await loadBindingCutoff(client);
   const all = await loadRunEvents(client, row.id);
 
-  const claims = all.filter(e => e.eventType === 'execution_claimed');
+  // A claim counts only if it verifies: the login can insert execution_claimed rows (each with
+  // its own claim_tag, migration 028), and one must not stop the run's genuine execution.
+  // keepValid reports those (audit_event_invalid).
+  const verified = chain.keepValid(all);
+  const claims = verified.filter(e => e.eventType === 'execution_claimed');
   if (claims.length > 0) refuse('replay', `the run was already claimed for execution (audit event #${claims[0]!.seqNo})`);
 
-  const verified = chain.keepValid(all);
   const proposal = proveProposal(row, verified, cutoff);
   if (proposal.legacy) refuse('legacy', 'the proposal predates correlation binding (migration 026)');
 

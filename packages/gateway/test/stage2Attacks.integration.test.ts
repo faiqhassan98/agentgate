@@ -416,8 +416,13 @@ describe('idempotency', () => {
     const junk = await junkRun({ state: 'executed', tool: 'get_issue', actionClass: 'read', riskTier: 1, idem: key,
       payloadHash: bindingHash('get_issue', catalogVersion, payload) });
     const res = await call('POST', '/actions', AGENT_TOKEN, { idempotency_key: key, tool_name: 'get_issue', payload });
-    expect(res).toMatchObject({ status: 409, json: { error: 'AUDIT_PROOF_FAILED' } }); // older build: 200 'executed' with the junk correlation_id
+    // Since migration 028 the key is the agent's (keyed idem_tag): the junk row is never looked at and
+    // the agent's proposal is a new run. 7986c58: 409 AUDIT_PROOF_FAILED for good; older build: 200
+    // 'executed' with the junk correlation_id.
+    expect(res.status).toBe(200);
+    expect(res.json['correlation_id']).toEqual(expect.any(String));
     expect(JSON.stringify(res.json)).not.toContain(junk.correlationId);
-    expect(alerts('run_unproven', junk.correlationId)[0]).toMatchObject({ level: 50, security: true });
+    const again = await call('POST', '/actions', AGENT_TOKEN, { idempotency_key: key, tool_name: 'get_issue', payload });
+    expect(again.json['correlation_id']).toBe(res.json['correlation_id']); // still idempotent
   });
 });

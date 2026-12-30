@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { createPublicKey, createPrivateKey, sign } from 'node:crypto';
 import type { GatewayConfig, KeyRing } from '../config';
 import type { StoredReceipt } from '../receipt/types';
-import { findReceipt } from '../receipt/repair';
+import { findReceipt, receiptKeysOf } from '../receipt/repair';
 import {
   attempt, ChainProof, loadBindingCutoff, metaOf, reportRowMismatch, reportUnproven, viewRun, VIEW_ROW_COLUMNS,
   type RunView, type ViewRow,
@@ -354,8 +354,8 @@ async function buildEvidenceRun(
 
   const d = view.decision;
   if (d) {
-    const found = await findReceipt(pool, config.receiptSigningKeys, {
-      correlationId: prop.correlationId, decision: d.eventType as 'approved' | 'rejected', seqNo: d.seqNo, eventHash: d.eventHash,
+    const found = await findReceipt(pool, receiptKeysOf(config), {
+      correlationId: prop.correlationId, decision: d.eventType as 'approved' | 'rejected', seqNo: d.seqNo, eventHash: d.eventHash, hmacKeyId: d.hmacKeyId,
     }, 'evidence_export');
     if (found.kind === 'valid') {
       if (representable(found.stored, BUNDLE_RUN_FIELD_DEPTH)) base.receipt = found.stored;

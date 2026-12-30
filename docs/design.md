@@ -52,20 +52,33 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
     from its HMAC-verified audit events, never from the row alone: a run the chain can't prove
     is refused (`AUDIT_PROOF_FAILED`), and where the row differs, the chain wins
     (`src/audit/proof.ts`, `viewRun`). A stored receipt counts only if its signature verifies
-    (`findReceipt`). Junk rows it can still leave, and how to clear them: docs/operations.md,
-    "If the gateway's database login is compromised".
+    (`findReceipt`). No key the login can choose or insert first (receipt ids, an agent's
+    idempotency key, a run's execution claim, a catalog version) can take the place of the
+    gateway's own row (migration 028, keyed tags in `src/audit/tags.ts`). Junk rows it can still
+    leave, and how to clear them: docs/operations.md, "If the gateway's database login is
+    compromised".
 
-## 3. Data model (`migrations/`, 001–025)
+## 3. Data model (`migrations/`, 001–028)
 
-- `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
+- `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
+  The idempotency key is unique per (actor, key, `idem_tag`): the tag is an HMAC the gateway
+  writes (028), so a row the database login inserts can't take an agent's key; runs from before
+  028 are tagged `legacy`. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
 - `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
 - `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`. Moved only by the database as rows are stored (026).
 - `circuit_breaker`, `rate_cap` — safety-control state.
 - `tool_catalogs` (008) — append-only copy of every catalog version the gateway has loaded.
+  One row per (version, content) since 028; other content under the gateway's version is reported.
 - `identities` (017) — agent and approver identities for `IDENTITY_TABLE_MODE=db` (ADR 009).
 - `approval_receipts` (020) — signed approval/rejection receipts, stored in the decision's own
   transaction. Since 027 any number of rows may name a decision (row `id` is the key); only one
-  whose Ed25519 signature verifies for that decision event counts.
+  whose Ed25519 signature verifies for that decision event counts. Since 028 the database
+  chooses `id` and `created_at`, and the gateway's receipt sits in the decision's slot:
+  `(decision_seq_no, slot_tag)` is unique, and the tag is an HMAC (audit key of the decision
+  event) over its seq_no and hash. Rows from before 028 (no tag) are those up to
+  `receipt_legacy_cutoff.last_untagged_id`; untagged rows after it are never read.
+- `audit_events` execution claims: one per (run, `claim_tag`) (028); only a claim that verifies
+  makes a later claim a replay.
 - `quorum_votes` (022) — one row per approver vote on a tier-3 run. An index only: quorum is
   counted from verified `quorum_vote` audit events.
 - Run results (024) — encrypted tool output and sanitized failure details as columns on `action_runs`.
@@ -108,6 +121,9 @@ resource allowlist, against the current catalog).
 - Same key + same payload hash, run terminal → return the terminal result. No re-execution.
 - Same key + different payload hash → `409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH` + audit event.
 - New attempt = new key = full policy check again.
+- A key is the agent's within (actor, key, an HMAC under `REDACTION_HMAC_KEY`) (migration 028): a
+  run the database login inserts under it is never looked at. Changing `REDACTION_HMAC_KEY`
+  therefore also ends idempotency for keys used before the change (a retry then makes a new run).
 
 ## 6. Policy engine
 

@@ -30,6 +30,7 @@ import { loadConfig, makeKeyRing, type GatewayConfig } from '../src/config';
 import { runVerify } from '../src/cli/verify-chain';
 import { createIdentity, insertRawEvent } from './helpers/receiptSeed';
 import { adminSeed } from './helpers/adminSeed';
+import { passwordsChecked, requirePasswordChecks } from './helpers/passwordAuth';
 
 jest.setTimeout(120_000);
 
@@ -50,6 +51,8 @@ let tmp = '';
 let stubLog = '';
 let catalogPath = '';
 let gw: GatewayProcess;
+/** False on a server that doesn't check passwords here (pg_hba.conf 'trust'): see helpers/passwordAuth. */
+let checked = true;
 
 const tokenHash = (t: string) => createHmac('sha256', PEPPER).update(t).digest();
 
@@ -138,6 +141,7 @@ beforeAll(async () => {
   admin = new Pool({ connectionString: DB_URL, max: 4 });
   await resetAndMigrate(admin);
   await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${appPw}'`);
+  checked = await passwordsChecked(DB_URL, 'agentgate_app');
   const u = new URL(DB_URL);
   app = new Pool({ connectionString: `postgres://agentgate_app:${appPw}@${u.host}${u.pathname}`, max: 4 });
 
@@ -469,6 +473,7 @@ describe('the owner-run rotation command (rotate-app-login) is the recovery', ()
     // The attacker's session is gone, and the old password no longer works.
     await expect(attacker.query('SELECT 1')).rejects.toThrow();
     attacker.release(true);
+    requirePasswordChecks(checked, DB_URL, 'agentgate_app');
     const old = new Pool({ connectionString: appUrlWith(oldPw), max: 1 });
     await expect(old.query('SELECT 1')).rejects.toThrow(/password authentication failed/);
     await old.end();

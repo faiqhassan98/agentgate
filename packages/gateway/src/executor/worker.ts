@@ -17,6 +17,7 @@ import { redactPayload } from '@gateway/audit/redact';
 import { recordConnectorFailure } from '@gateway/connectors/circuitBreakerWriter';
 import { ReasonCode } from '@gateway/errors/codes';
 import { appendAuditEvent } from '@gateway/audit/writer';
+import { executionClaimTag } from '@gateway/audit/tags';
 import { attempt, proveExecution, RUN_ROW_COLUMNS, type ProofCheck, type RunRow } from '@gateway/audit/proof';
 
 export interface ExecutorConfig {
@@ -566,12 +567,19 @@ export async function claimAndRun(
       );
       const claimedAt = claimRows[0]?.claimed_at;
       if (!claimedAt) throw new SafeMessageError('executor: claim update matched no row');
-      // The claim is in the audit chain too, at most once per run (unique index): a later
-      // claim of the same run, whatever the row says, is refused as a replay.
+      // The claim is in the audit chain too, at most once per run: a later claim of the same
+      // run, whatever the row says, is refused as a replay (proveExecution), and the claim tag
+      // (same for every instance, unknown to the database login) is unique per run, so a
+      // second genuine claim can't be recorded while a junk claim can't take its place.
+      const claimTag = executionClaimTag(config.auditHmacKeys, run.id, proof.value.proposal.event.hmacKeyId);
+      if (claimTag === null) throw new SafeMessageError('executor: the proposal\'s audit key is not in the key ring');
       await appendAuditEvent(client, {
         actionRunId: run.id, correlationId: run.correlationId, eventType: 'execution_claimed',
         actorId: run.actorId, toolName: run.toolName, payloadHash: run.payloadHash,
-        metadata: { claimed_at: claimedAt, authorised_by_seq: proof.value.authorisedBySeq, authorisation: proof.value.authorisation.kind },
+        metadata: {
+          claimed_at: claimedAt, authorised_by_seq: proof.value.authorisedBySeq, authorisation: proof.value.authorisation.kind,
+          claim_tag: claimTag,
+        },
       }, config.auditHmacKeys);
 
       try {

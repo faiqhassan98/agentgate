@@ -11,7 +11,8 @@ import { withClient } from '../db/pool';
 import type { Clock } from '../clock';
 import { signReceipt } from '../receipt/signer';
 import type { DecisionReceiptMarker, StoredReceipt } from '../receipt/types';
-import { buildReceipt, findReceipt, insertReceiptRow } from '../receipt/repair';
+import { buildReceipt, findReceipt, insertReceiptRow, receiptKeysOf } from '../receipt/repair';
+import { receiptSlotTag } from '../audit/tags';
 import { TxAudit } from '../audit/TxAudit';
 import type { ChainedEvent } from '../audit/chain';
 import {
@@ -486,7 +487,11 @@ async function storeReceiptTx(
     return;
   }
   let stored: StoredReceipt;
+  let slot: string;
   try {
+    const tag = receiptSlotTag(config.auditHmacKeys, ev);
+    if (tag === null) throw new Error('the decision event\'s audit key is not in the key ring');
+    slot = tag;
     stored = signReceipt(buildReceipt({
       correlationId: prop.correlationId,
       toolName: prop.toolName,
@@ -506,7 +511,7 @@ async function storeReceiptTx(
   }
   await c.query('SAVEPOINT receipt');
   try {
-    await insertReceiptRow(c, stored);
+    await insertReceiptRow(c, stored, slot);
     await c.query('RELEASE SAVEPOINT receipt');
   } catch (err) {
     if (isUnavailableError(err)) throw err;
@@ -534,11 +539,12 @@ async function appendReceiptFailedEvent(
 async function receiptFor(pool: Pool, config: GatewayConfig, view: RunView, site: string): Promise<GetReceiptResult> {
   const d = view.decision;
   if (!d) return { kind: 'not_found' };
-  const found = await findReceipt(pool, config.receiptSigningKeys, {
+  const found = await findReceipt(pool, receiptKeysOf(config), {
     correlationId: view.proposal.correlationId,
     decision: d.eventType as 'approved' | 'rejected',
     seqNo: d.seqNo,
     eventHash: d.eventHash,
+    hmacKeyId: d.hmacKeyId,
   }, site);
   if (found.kind === 'valid') return { kind: 'found', stored: found.stored };
   return found.kind === 'invalid' ? { kind: 'invalid' } : { kind: 'not_found' };

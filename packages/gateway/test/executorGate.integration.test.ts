@@ -218,14 +218,19 @@ describe('refused: no call, failed with an audited reason, a security log', () =
     expect(lines.some(l => l['step'] === 'audit_event_unverified' && l['security'] === true)).toBe(true);
   });
 
-  it('app: a junk execution_claimed row blocks the run (a known per-run denial of service), it never executes twice', async () => {
+  it('app: a junk execution_claimed row doesn\'t block the run (migration 028), and it never executes twice', async () => {
     const run = await approvedRun();
     await insertRawEvent(app, { runId: run.id, type: 'execution_claimed', actor: AGENT, tool: 'test_read', payloadHash: run.hash,
       metadata: { correlation_id: run.correlationId }, createdAt: new Date() });
     const conn = recorder();
     await execute(run.id, conn);
-    expect(conn.calls).toEqual([]);
-    expect(await stateOf(run.id)).toMatchObject({ state: 'failed', reason: ReasonCode.AUDIT_PROOF_FAILED, check: 'replay' });
+    // 7986c58: no call, failed (replay) — a per-run denial of service that outlived the attacker.
+    expect(conn.calls).toHaveLength(1);
+    expect((await stateOf(run.id))?.state).toBe('executed');
+    // The genuine claim (verified) is now there: put back to approved, the run is a replay.
+    await adminSeed(admin, `UPDATE action_runs SET current_state = 'approved', execution_claimed_at = NULL, terminal_at = NULL,
+      retention_delete_at = NULL, result_encrypted = NULL, result_key_id = NULL, result_expires_at = NULL, result_too_large = false WHERE id = $1`, [run.id]);
+    await expectRefused(run.id, 'replay', ReasonCode.AUDIT_PROOF_FAILED, undefined, 2); // the junk claim and the one genuine claim
   });
 
   it('owner: an executed run put back to approved is a replay', async () => {

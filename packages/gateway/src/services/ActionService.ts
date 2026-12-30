@@ -21,6 +21,7 @@ import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } 
 import { coalesceNow, intervalSecs } from '../db/time';
 import { postPendingRun } from '../connectors/slack/notify';
 import { SafeMessageError } from '../logging/safeError';
+import { idempotencyTag } from '../audit/tags';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -91,25 +92,34 @@ async function propose(
       await client.query('BEGIN');
 
       const quorumThreshold = toolDef.riskTier === 3 ? config.tier3ApprovalQuorum : 1;
+      // The key is the agent's within (actor, key, idem_tag): the tag is an HMAC the database
+      // login can't compute, so a row it inserts on this key doesn't take it (migration 028).
+      // A run from before 028 ('legacy') still holds its key.
+      const idemTag = idempotencyTag(config.redactionHmacKey, actorId, idempotencyKey);
+      const { rows: legacy } = await client.query(
+        `SELECT 1 FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2 AND idem_tag = 'legacy'`, [actorId, idempotencyKey]);
+      if (legacy.length > 0) {
+        return await handleIdempotentConflict(client, config, actorId, idempotencyKey, idemTag, payload, toolName, clockOverride, clock);
+      }
       const { rows: inserted } = await client.query<{
         id: string; correlation_id: string; current_state: string;
         ttl_expires_at: Date; payload_hash: string;
       }>(
         `INSERT INTO action_runs
            (idempotency_key, correlation_id, tool_name, action_class, actor_id,
-            payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold)
+            payload_hash, payload_encrypted, payload_key_id, current_state, risk_tier, ttl_expires_at, catalog_version, quorum_threshold, idem_tag)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9,
                  -- Millisecond precision so the TTL in the HMAC'd proposed event is exact.
-                 date_trunc('milliseconds', ${coalesceNow('$10')} + ${intervalSecs('$11')}), $12, $13)
-         ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+                 date_trunc('milliseconds', ${coalesceNow('$10')} + ${intervalSecs('$11')}), $12, $13, $14)
+         ON CONFLICT (actor_id, idempotency_key, idem_tag) DO NOTHING
          RETURNING id, correlation_id, current_state, ttl_expires_at, payload_hash`,
         [idempotencyKey, correlationId, toolName, toolDef.actionClass, actorId,
-         hash, encrypted, payloadKeyId, toolDef.riskTier, clockOverride, config.defaultTtlSeconds, catalogVersion, quorumThreshold],
+         hash, encrypted, payloadKeyId, toolDef.riskTier, clockOverride, config.defaultTtlSeconds, catalogVersion, quorumThreshold, idemTag],
       );
 
       if (inserted.length === 0) {
         // Reuse the same client — no second pool acquire while one client is held.
-        return await handleIdempotentConflict(client, config, actorId, idempotencyKey, payload, toolName, clockOverride, clock);
+        return await handleIdempotentConflict(client, config, actorId, idempotencyKey, idemTag, payload, toolName, clockOverride, clock);
       }
 
       const run = inserted[0]!;
@@ -200,8 +210,9 @@ async function propose(
 export const IDEM_MISMATCH_LOCK_NS = 1229867329; // 0x494D4341 'IMCA'
 
 /**
- * Called when ON CONFLICT DO NOTHING produced no row — an existing run with the
- * same (actor_id, idempotency_key) pair already exists.
+ * Called when ON CONFLICT DO NOTHING produced no row — the gateway already
+ * recorded a run under this (actor_id, idempotency_key) — or when a run from
+ * before migration 028 holds the key.
  *
  * Uses the SAME `client` throughout: after ROLLBACK the connection returns to
  * autocommit mode and we start a fresh BEGIN for the audit write.  This means
@@ -213,14 +224,19 @@ async function handleIdempotentConflict(
   config: GatewayConfig,
   actorId: string,
   idempotencyKey: string,
+  idemTag: string,
   payload: Record<string, unknown>,
   toolName: string,
   clockOverride: Date | null,
   clock: Clock | undefined,
 ): Promise<ProposeResult> {
+  // The gateway's run under this key: tagged by this gateway, or from before migration 028.
+  // Rows the database login inserted under the key (no tag, or another one) are not looked at.
   const { rows } = await client.query<ViewRow>(
-    `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2`,
-    [actorId, idempotencyKey],
+    `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs
+      WHERE actor_id = $1 AND idempotency_key = $2 AND idem_tag IN ($3, 'legacy')
+      ORDER BY idem_tag = 'legacy' DESC LIMIT 1`,
+    [actorId, idempotencyKey, idemTag],
   );
 
   if (!rows[0]) {

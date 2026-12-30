@@ -85,6 +85,8 @@ it('upgrade from 026: existing receipts are kept; afterwards a decision can have
   await expect(startGateway('m27-old', gatewayEnv())).rejects.toThrow(/exited during start \(1\).*migration 027/);
 
   await applyMigration(admin, '027');
+  // This gateway also needs 028 (keyed receipt slots); 028 keeps the rows (test/migration028).
+  await applyMigration(admin, '028');
   const gw = await startGateway('m27-new', gatewayEnv());
   await gw.stop('SIGTERM');
 
