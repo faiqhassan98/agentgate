@@ -34,6 +34,19 @@ function sha256(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+/** The key ids of AUDIT_HMAC_KEYS (or AUDIT_HMAC_KEYS_FILE), or null if neither is set. Never the keys. */
+function auditKeyIds() {
+  let raw = process.env.AUDIT_HMAC_KEYS;
+  const file = process.env.AUDIT_HMAC_KEYS_FILE;
+  if (file) raw = readFileSync(file, 'utf8');
+  if (!raw || !raw.trim()) return null;
+  const ids = raw.trim().split(',').map(e => e.slice(0, Math.max(e.indexOf(':'), 0)).trim());
+  for (const id of ids) {
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) throw new Error('AUDIT_HMAC_KEYS: every entry must be <id>:<key> with an id matching ^[A-Za-z0-9_-]{1,32}$');
+  }
+  return ids;
+}
+
 async function main() {
   const pool = new Pool({ connectionString: url });
   // Dedicated client held for the advisory lock — released by pool.end()
@@ -125,6 +138,21 @@ async function main() {
       console.log('Nothing to apply — database is up to date.');
     } else {
       console.log(`Applied ${count} migration(s).`);
+    }
+
+    // Register the audit key ids of the ring in this environment (migration 029): the
+    // gateway refuses to start until its active id is registered. Ids only; the keys
+    // are never sent. Same as `npm run register-audit-keys` (which can also retire one).
+    const ids = auditKeyIds();
+    const { rows: reg } = await lockClient.query(`SELECT to_regclass('public.audit_key_registry') IS NOT NULL AS ok`);
+    if (reg[0].ok) {
+      if (ids === null) {
+        console.warn('Warning: AUDIT_HMAC_KEYS is not set: run `npm run register-audit-keys` with the gateway\'s ring before starting it.');
+      } else {
+        const { rows: added } = await lockClient.query(
+          'INSERT INTO audit_key_registry (key_id) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING RETURNING key_id', [ids]);
+        console.log(`  audit key ids registered: ${ids.join(', ')}${added.length > 0 ? ` (new: ${added.map(r => r.key_id).join(', ')})` : ''}`);
+      }
     }
 
     // Set the agentgate_app login password from DATABASE_URL so local dev needs

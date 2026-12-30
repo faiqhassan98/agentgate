@@ -9,6 +9,12 @@ export const QUEUE_PAGE_SIZE = 25;
 export interface RunsResponse {
   runs: QueueRun[];
   next_cursor: string | null;
+  /** Rows in the list's states the gateway can't verify (inserted into its database directly): hidden. */
+  unverified_hidden?: number;
+  /** false: at least unverified_hidden (the gateway hasn't checked every row yet). */
+  unverified_hidden_exact?: boolean;
+  /** The page stopped before it was full; next_cursor continues it. */
+  scan_stopped_early?: boolean;
 }
 
 /** One page plus the timing of the request that fetched it, for that page's TTL countdowns. */

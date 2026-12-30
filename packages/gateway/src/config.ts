@@ -207,6 +207,15 @@ function validateKeyId(id: string, varName: string): void {
   }
 }
 
+/**
+ * Only the audit key ring (AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID, or their
+ * _FILE mounts), parsed and checked as loadConfig does. For the owner-run
+ * commands that need nothing else (register-audit-keys, recover-runs).
+ */
+export function loadAuditKeyRing(): KeyRing<string> {
+  return parseHmacKeyRing(resolveSecret('AUDIT_HMAC_KEYS') ?? '', resolveSecret('AUDIT_HMAC_ACTIVE_KEY_ID') ?? '');
+}
+
 function parseHmacKeyRing(keysStr: string, activeId: string): KeyRing<string> {
   validateKeyId(activeId, 'AUDIT_HMAC_ACTIVE_KEY_ID');
   const keys = new Map<string, string>();

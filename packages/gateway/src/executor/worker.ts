@@ -18,6 +18,7 @@ import { recordConnectorFailure } from '@gateway/connectors/circuitBreakerWriter
 import { ReasonCode } from '@gateway/errors/codes';
 import { appendAuditEvent } from '@gateway/audit/writer';
 import { executionClaimTag } from '@gateway/audit/tags';
+import { walkVerified } from '@gateway/audit/proposals';
 import { attempt, proveExecution, RUN_ROW_COLUMNS, type ProofCheck, type RunRow } from '@gateway/audit/proof';
 
 export interface ExecutorConfig {
@@ -64,13 +65,32 @@ const BREAKER_ALLOW = `
    OR (cb.reset_at IS NOT NULL AND cb.reset_at <= clock_timestamp()))
 `;
 
-/** Finds and locks one run (approved-state or unclaimed executing-state). */
+/**
+ * The runs the executor may pick up: approved, or executing and never claimed,
+ * and with a verified proposal (src/audit/proposals.ts). A row the gateway never
+ * wrote is skipped here, with nothing written for it, so junk rows can't keep
+ * the executor busy failing them one at a time; recover-runs removes them.
+ */
+export interface Eligible { approved: string[]; executing: string[] }
+
+export async function eligibleRuns(pool: Pool, config: ExecutorConfig, want: number): Promise<Eligible> {
+  const keys = config.auditHmacKeys;
+  const [approved, executing] = await Promise.all([
+    walkVerified(pool, keys, 'approved', '', [], want, { site: 'executor' }),
+    walkVerified(pool, keys, 'executing', 'AND execution_claimed_at IS NULL', [], want, { site: 'executor' }),
+  ]);
+  return { approved, executing };
+}
+
+/** Finds and locks one run (approved-state or unclaimed executing-state) among `ids`. */
 async function findOne(
   client: PoolClient,
   state: 'approved' | 'executing',
   extraWhere: string,
   failedIds: string[],
+  ids: string[],
 ): Promise<LockedRow | null> {
+  if (ids.length === 0) return null;
   const cols = RUN_ROW_COLUMNS.split(', ').map(c => `ar.${c}`).join(', ');
   const { rows } = await client.query<LockedRow>(
     `SELECT ${cols}, ar.current_state, ar.approved_by, ar.payload_encrypted, ar.payload_key_id
@@ -80,9 +100,10 @@ async function findOne(
        ${extraWhere}
        AND ${BREAKER_ALLOW}
        AND NOT (ar.id = ANY($2::uuid[]))
+       AND ar.id = ANY($3::uuid[])
      FOR UPDATE OF ar SKIP LOCKED
      LIMIT 1`,
-    [state, failedIds],
+    [state, failedIds, ids],
   );
   const row = rows[0];
   if (!row) return null;
@@ -432,7 +453,9 @@ export async function claimAndRun(
   failedIds: string[] = [],
   queue: OutcomeQueue = new OutcomeQueue(),
   skip: SkipRun = () => undefined,
+  eligible?: Eligible,
 ): Promise<boolean> {
+  const runs = eligible ?? await eligibleRuns(pool, config, failedIds.length + 1);
   // --- Phase 1: claim ---
   let foundId: string | null = null;
   let commitUnknown = false;
@@ -443,8 +466,8 @@ export async function claimAndRun(
       await client.query('BEGIN');
 
       // Try approved first, then unclaimed executing.
-      const row = await findOne(client, 'approved', '', failedIds)
-         ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds);
+      const row = await findOne(client, 'approved', '', failedIds, runs.approved)
+         ?? await findOne(client, 'executing', 'AND ar.execution_claimed_at IS NULL', failedIds, runs.executing);
 
       if (!row) {
         await client.query('ROLLBACK');

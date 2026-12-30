@@ -25,7 +25,9 @@
     "manage-identity": "node dist/cli/manage-identity.js",
     "verify-evidence": "node dist/cli/verify-evidence.js",
     "repair-receipts": "node dist/cli/repair-receipts.js",
-    "rotate-app-login": "node --env-file-if-exists .env dist/cli/rotate-app-login.js"
+    "rotate-app-login": "node --env-file-if-exists .env dist/cli/rotate-app-login.js",
+    "register-audit-keys": "node --env-file-if-exists .env dist/cli/register-audit-keys.js",
+    "recover-runs": "node --env-file-if-exists .env dist/cli/recover-runs.js"
   },
   "keywords": [],
   "author": "",

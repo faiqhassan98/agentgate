@@ -28,7 +28,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { KeyRing } from '../config';
 import { chainedEventFromRow, eventHashProblem, linkProblem, type ChainedEvent } from './chain';
 import { ReasonCode } from '../errors/codes';
-import { alertOnce, alertUnverified, resetAuditAlerts_TEST_ONLY } from './alerts';
+import { alertOnce, resetAuditAlerts_TEST_ONLY, UnverifiedAlerts } from './alerts';
 import { SafeMessageError } from '../logging/safeError';
 import type { State } from '../state-machine/machine';
 
@@ -125,16 +125,19 @@ export class ChainProof {
   }
 
   /**
-   * Keeps the events whose own HMAC is valid. Every other one is reported
-   * (audit_event_unverified) and ignored: it was not written by the gateway.
+   * Keeps the events whose own HMAC is valid. Every other one is ignored (it
+   * was not written by the gateway) and reported: the first few one by one
+   * (audit_event_unverified), the rest as one count (UnverifiedAlerts).
    */
   keepValid(events: ChainedEvent[]): ChainedEvent[] {
     const out: ChainedEvent[] = [];
+    const alerts = new UnverifiedAlerts(this.site.step, this.site.runId);
     for (const e of events) {
       const why = eventHashProblem(e, this.keys);
       if (why === null) { out.push(e); continue; }
-      alertUnverified(this.site.step, e, why, this.site.runId);
+      alerts.add(e, why);
     }
+    alerts.finish();
     return out;
   }
 

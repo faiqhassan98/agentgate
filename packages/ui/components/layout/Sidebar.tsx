@@ -24,7 +24,8 @@ export const PENDING_COUNT_REFRESH_MS = 15_000;
 
 /**
  * Pending approvals for the sidebar: exact when the queue fits on its first
- * page, "25+" when there is a next page, nothing while loading or when it
+ * page, "25+" when there is a next page, "N+" when the gateway stopped checking
+ * rows before the page was full, nothing while loading or when it
  * never loaded. If a refresh fails, the last count stays, marked "?" and
  * spoken as not up to date, rather than vanishing (which reads as none pending).
  * Uses the Queue table's page-1 key, so on the Queue page it shares its cache.
@@ -35,6 +36,9 @@ function usePendingCount(): { text: string; spoken: string; stale: boolean } | n
   if (!data || !Array.isArray(data.data?.runs)) return null;
   const stale = error !== undefined;
   const n = data.data.runs.length;
+  // The gateway stopped checking rows before page 1 was full (junk rows in its database): at
+  // least n, never a wrong exact count.
+  if (data.data.scan_stopped_early) return { text: `${n}+`, spoken: `at least ${n} pending`, stale };
   if (data.data.next_cursor) return { text: `${QUEUE_PAGE_SIZE}+`, spoken: `more than ${QUEUE_PAGE_SIZE} pending`, stale };
   if (n === 0) return stale ? { text: '0', spoken: 'none pending', stale } : null;
   return { text: String(n), spoken: `${n} pending`, stale };

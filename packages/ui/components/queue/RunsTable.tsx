@@ -5,6 +5,7 @@ import useSWRInfinite from 'swr/infinite';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { RunRow, type QueueRun } from './RunRow';
 import { QUEUE_URL, fetchRunsPage, type RunsPage } from '@/lib/queuePage';
+import { UnverifiedBanner } from '@/components/ui/UnverifiedBanner';
 
 export { QUEUE_URL, fetchRunsPage, type RunsPage };
 import { ActionDetailPanel } from './ActionDetailPanel';
@@ -205,6 +206,8 @@ export function RunsTable() {
   const rows = useMemo(() => flattenPages(pages), [pages]);
   const runs = useMemo(() => rows.map(r => r.run), [rows]);
   const nextCursor = pages?.[pages.length - 1]?.data.next_cursor ?? null;
+  // The last page stopped before it was full: Load more continues the gateway's check.
+  const stoppedEarly = pages?.[pages.length - 1]?.data.scan_stopped_early === true;
   // A page was asked for (Load more) but isn't there: still loading, or it failed.
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = runsError !== undefined && morePending;
@@ -294,6 +297,13 @@ export function RunsTable() {
         />
       )}
 
+      <UnverifiedBanner counts={pages?.[0]?.data} where="queue" />
+      {stoppedEarly && runsError === undefined && (
+        <p data-scan-stopped className="mb-4 text-sm text-fg-muted">
+          The gateway stopped checking rows for now: many rows it can’t verify come first. Use Check more rows to continue.
+        </p>
+      )}
+
       {/* Hidden while the catalog request fails: the cached list may be out of date. */}
       {blockedTools.length > 0 && catalogError === undefined && (
         <div data-blocked-tools className="mb-4 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
@@ -359,7 +369,7 @@ export function RunsTable() {
       {nextCursor && runsError === undefined && (
         <div className="mt-4 flex justify-center">
           <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} className="min-w-28" data-load-more>
-            {loadMore.busy ? 'Loading…' : 'Load more'}
+            {loadMore.busy ? 'Loading…' : stoppedEarly ? 'Check more rows' : 'Load more'}
           </Button>
         </div>
       )}

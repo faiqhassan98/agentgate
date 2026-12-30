@@ -503,8 +503,10 @@ under [While they are connected](#while-they-are-connected).
 
 ### Cut them off
 
-Run `rotate-app-login` as the database owner, then restart every gateway instance with the new
-password. The new password is the one in `DATABASE_URL`, the URL the restarted gateway will use
+Stop every gateway instance, run `rotate-app-login` as the database owner, then remove what they
+left behind with `recover-runs` (see
+[Recovering from a compromised database login](#recovering-from-a-compromised-database-login)),
+and only then restart every gateway instance with the new password. The new password is the one in `DATABASE_URL`, the URL the restarted gateway will use
 (or stdin with `--password-stdin`). It must be 16–1024 printable ASCII characters without
 spaces. It never appears on the command line, in the output, or in the database's own logs: the
 command sends PostgreSQL only a SCRAM-SHA-256 verifier.
@@ -542,6 +544,57 @@ session. Some act before the first query on a new session:
 
 The login can also change its own password between your `ALTER ROLE` and the end of its
 sessions. The order above closes both.
+
+### Recovering from a compromised database login
+
+The whole procedure, in order. Each step is its own command, so a failed step never undoes an
+earlier one (the password rotation is committed before recovery starts):
+
+1. **Stop every gateway instance.** `recover-runs --apply` refuses while any session of
+   `agentgate_app` (or of another member of `gateway_role`) is connected.
+2. **Rotate the login:** `npm run rotate-app-login` (above).
+3. **Take a backup** of the database as the owner, and keep it with the incident record:
+   `pg_dump --format=custom --file=pactra-before-recovery.dump "$DATABASE_ADMIN_URL"`.
+4. **Dry run:** `npm run recover-runs`. It changes nothing and prints JSON: how many working-state
+   runs it looked at (`examined`), how many are genuine and how many are junk, why each junk run
+   is junk (`junkByReason`), the receipts that name junk runs (`junkReceipts`), and up to 20
+   correlation IDs of each kind. `genuineRowDiffers` counts genuine runs whose row says something
+   their audit events don't (moved by the login): they are kept, and the gateway reads them from
+   the chain (see the table below).
+5. **Apply:** `npm run recover-runs -- --apply`.
+6. **Restart every gateway instance** with the new password.
+
+Both commands need `DATABASE_ADMIN_URL` (the owner) and the gateway's `AUDIT_HMAC_KEYS` /
+`AUDIT_HMAC_ACTIVE_KEY_ID` (or their `_FILE` mounts). They never print a key. Exit 0: done (dry
+run or applied). Exit 1: refused or failed, and nothing was changed. Exit 2: usage or
+configuration error.
+
+**What is junk.** A run in a working state (`proposed`, `pending_approval`, `approved`,
+`executing`, `outcome_unknown`) with no `proposed` event that verifies under a key in the ring,
+names the run and (since migration 026) carries its correlation ID. The gateway writes a run's
+row and that event in one transaction, so every genuine run has one. Nothing the login can add
+makes a junk run look protected:
+- An event under a key id that was never registered (migration 029) counts for nothing. If a
+  *registered* id is missing from the ring, the command refuses to run at all, so a genuine run
+  is never junk for want of its key.
+- A receipt protects nothing on its own. A genuine receipt exists only for a verified decision,
+  and a verified decision only on a run with a verified proposal, which is kept anyway. Receipts
+  naming junk runs are removed with them, without checking their signatures: a made-up key id
+  there can't block the command.
+
+**What `--apply` does**, in one transaction: locks `action_runs`, `approval_receipts` and
+`quorum_votes` against writes, checks for gateway sessions, classifies every working-state run,
+removes the junk runs' receipts and the junk runs (their quorum votes go with them) with the two
+delete guards (`trig_action_runs_delete`, `approval_receipts_no_mutate`) disabled for that
+transaction only, and enables them again. Before committing it checks that both guards are
+enabled, that every genuine run is still there and that exactly the junk was removed. Anything
+else rolls the whole transaction back (`final check failed ... everything was rolled back`).
+Running it again removes nothing.
+
+**What stays.** Junk audit events: the chain is append-only and later genuine events link to
+them, so deleting them would break `verify` for genuine history. Readers skip them and log a few
+of them per read plus a count (`audit_event_unverified`, `audit_event_unverified_more`). Junk runs
+in terminal states (they show nowhere: the lists hide them) are purged by retention like any run.
 
 #### The gateway's own clean-up (best effort)
 
@@ -590,8 +643,8 @@ same writes. None of them can cause an execution or a valid receipt.
 
 | Left behind | Effect | Clear it (as the owner) |
 |---|---|---|
-| A run inserted under an agent's future idempotency key | Since migration 028, nothing: the agent's key is per (actor, key, gateway tag), and the junk run is never looked at. One inserted before 028 (tagged `legacy`) still makes that key answer `409 AUDIT_PROOF_FAILED` (logged as `run_unproven`). Neither run executes. | For a `legacy` one: have the agent use a new key, or delete the run: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM action_runs WHERE id = '<id>'; COMMIT;` (only runs with no audit events). |
-| A run row with no genuine proposal (any state) | Not served: status, result, detail and evidence answer `409 AUDIT_PROOF_FAILED`; agent-range evidence leaves it out; deciding it is refused; the queue and History mark it "Can't be verified". | Delete it as above. |
+| A run inserted under an agent's future idempotency key | Nothing (migration 029): the gateway finds an agent's earlier run from its verified `proposed` event, not from the row, so junk rows and junk events under the key are never the answer. This doesn't depend on any key staying unchanged. | `recover-runs` removes it while it is in a working state. |
+| A run row with no genuine proposal (any state), however many, with any `created_at` or TTL | The database sets `created_at` itself and refuses a TTL more than 7 days ahead or an `updated_at` in the future (029). The queue and History hide such rows and say how many there are (`unverified_hidden`; see [Junk rows in the run lists](#junk-rows-in-the-run-lists)). The executor and the sweeper skip them and write nothing for them (logged once per instance as `run_unverified_skipped`). Status, result, detail and evidence answer `409 AUDIT_PROOF_FAILED`; deciding it is refused. | `recover-runs` (working states). |
 | Genuine runs moved to another state, or `execution_result` / `failure_message` rewritten | Nothing executes or is decided on the row's word. Status, results, the runs list and evidence take the state from the chain (logged as `run_row_mismatch`). A rewritten failure message is replaced by a notice; a rewritten `execution_result` is left out of evidence (`execution_result_unverified`). A genuine pending run moved this way can't be decided any more (`409 AUDIT_PROOF_FAILED`) until its TTL ends it. | Re-propose under a new key. The audit chain holds the true lifecycle. |
 | A junk `execution_claimed` event for a genuine run | Since migration 028, ignored and logged (`audit_event_unverified`): only a claim that verifies makes a later claim a replay, and the one-claim index is per (run, gateway claim tag). The run executes once. | Nothing to do. |
 | Junk `quorum_votes` rows | Ignored: only verified `quorum_vote` events count, and the real vote is recorded. | Nothing to do (disk only). |
@@ -615,7 +668,8 @@ take before the gateway (migration 028; attacked in
 | `approval_receipts` | `(decision_seq_no, slot_tag)` (unique) | — | Holds the gateway's receipt. The tag is an HMAC the login can't compute; copies of the genuine row can't reuse it. |
 | `approval_receipts_id_seq` | the one sequence in the schema | No privilege (USAGE, SELECT, UPDATE all off) | Same, checked by test: `nextval`, `setval` and `ALTER SEQUENCE` are refused. |
 | `action_runs` | `id`, `correlation_id` | Random v4 UUIDs chosen by the gateway at insert time: the login can't predict them. The insert trigger (026) refuses a run id that already has events or a correlation ID already used. | Unchanged. |
-| `action_runs` | `(actor_id, idempotency_key)` | A row on an agent's next key made that key fail (`409`) for good. | Unique per `(actor_id, idempotency_key, idem_tag)`; the tag is an HMAC under `REDACTION_HMAC_KEY`. Runs from before are `legacy`; no new row can be, and the tag can't be changed. |
+| `action_runs` | `(actor_id, idempotency_key)` | A row on an agent's next key made that key fail (`409`) for good. After 028, a gateway with another `REDACTION_HMAC_KEY` created a second run for the same key. | The earlier run is found from its verified `proposed` event (029, index `audit_events_proposed_idem`), and requests for one (actor, key) are serialised by a transaction lock on every instance. The tag (`idem_tag`, an HMAC under `REDACTION_HMAC_KEY`) is kept only for uniqueness: a row with the gateway's tag but no verified proposal is refused (`idempotency_tag_taken`). |
+| `action_runs` | `created_at`, `updated_at`, `ttl_expires_at` | Any value: rows dated 1970 sorted first in the queue, 3000 topped History and kept an agent over its per-10-minute run limit for good, TTLs ran for years. | The database sets `created_at` (029), refuses `updated_at` ahead of its clock and a TTL more than 7 days ahead. |
 | `audit_events` | `seq_no` | Append only at head + 1 (026); nothing to pre-occupy. | Unchanged. |
 | `audit_events` | one `execution_claimed` per run (partial unique index) | A junk claim made the genuine claim fail; the run failed, not executed. | One per (run, `claim_tag`), the tag an HMAC under the audit key of the run's proposal. Only a verified claim counts as a replay. |
 | `tool_catalogs` | `version` (primary key) | A forged copy stored first kept the genuine catalog out. | One row per (version, content); INSERT on `version` and `content` only (not `created_at`). Other content under the gateway's version is reported. |
@@ -624,7 +678,7 @@ take before the gateway (migration 028; attacked in
 | `quorum_votes` | `id` (UUID), `(action_run_id, approver_id)` | `ON CONFLICT DO NOTHING`, and the table is never read for a decision (verified `quorum_vote` events are). | Unchanged. |
 
 The login can't insert into `identities`, `audit_chain_head`, `audit_binding_cutoff`,
-`retention_policy` or `receipt_legacy_cutoff`.
+`retention_policy`, `receipt_legacy_cutoff` or `audit_key_registry`.
 
 ### While they are connected
 
@@ -643,6 +697,53 @@ Each item below ends when their sessions are ended (`rotate-app-login` above).
 - **Changing its own session defaults mid-run.** New connections pick them up until
   `rotate-app-login` and the restart.
 - **Filling the disk** with junk rows. Watch the database size, and see the table above.
+- **Flooding the run tables.** Junk rows slow the run lists, the executor and the sweeper (measured in [Junk rows in the run lists](#junk-rows-in-the-run-lists)), but genuine
+  runs are still listed on page 1, executed and expired. Rows naming an agent count towards that
+  agent's limit of runs per 10 minutes, so it can be refused (`429`) for up to 10 minutes after
+  they are cut off.
+
+### Junk rows in the run lists
+
+`GET /runs` (the queue and History) walks a list's rows in order and keeps only runs with a
+verified proposal. Rows without one are hidden and counted: `unverified_hidden` (with
+`unverified_hidden_exact: false` when it is a lower bound). The UI shows the count in a red
+banner. `?include_unverified=true` lists every row as before, the unverified ones marked
+`verified: false`.
+
+Each gateway instance remembers which runs it has checked, so a row is checked once. Per request
+at most 20,000 runs are checked for the first time (`RUNS_CHECK_BUDGET`). If that runs out before
+a page is full, the page stops early (`scan_stopped_early: true`): the UI says so and offers
+**Check more rows**, which continues from `next_cursor`, and the sidebar shows `N+`. The hidden
+count is kept for 10 seconds per instance, so many approvers polling share it.
+
+The executor and the sweeper walk the runs in each state the same way (index
+`action_runs_state_id`) and act only on runs with a verified proposal. Known junk costs one index
+row: no query of its own, no lock, no write.
+
+Measured on a 4-core laptop, Postgres 16 in Docker (tmpfs), one gateway instance, built
+gateway (`dist/`). Times are wall-clock from the test client.
+
+| Scenario | Without junk | With junk |
+| --- | --- | --- |
+| Queue page 1, 5 approvers polling every 15 s (110k junk pending rows, half with a junk `proposed` event) | 20k genuine pending rows: p50 25 ms, p95 78 ms | p50 336 ms, p95 373 ms; the genuine run on page 1 in 50 of 50 polls, no errors |
+| Queue page 1, first request after a restart | 20k genuine: 769 ms | stops early after 20,000 checks (829 ms); **Check more rows** 5 times, 2.6 s in all, to reach the genuine run; after that every poll is warm |
+| CPU while polling (one core = 100 %) | gateway 1.9 %, Postgres 7.2 % | gateway 13.5 % (4.8 % idle), Postgres 23.9 % (19.4 % idle, mostly autovacuum after the inserts): about 280 ms gateway and 140 ms Postgres CPU per request |
+| History page 1 (10k junk rejected rows) | 35 ms cold, 8 ms warm | 452 ms cold, 49 ms warm (p50); genuine runs on page 1, count exact |
+| Executor: approval to execution (10k junk approved/executing rows) | 494 ms (first poll after start 578 ms) | 554 ms (first poll after start 824 ms); no junk run claimed, failed or written to |
+| Sweeper: TTL to `expired` (10k junk pending rows past their TTL), sweep every 1 s | 264 ms | 557 ms; no junk run expired or written to |
+| Slack: proposal to notification, button to `approved` | 106 ms, 16 ms | 72 ms, 15 ms (Slack only handles runs the gateway made) |
+| `?include_unverified=true` page 1 (110k junk) | | 78 ms, genuine run not on page 1 (as before 029) |
+
+Each instance keeps its verdicts in memory (bounded at 500,000 runs); a restarted instance pays
+the first-request cost again. The hidden count shown is exact when the page walk saw the whole
+list, otherwise it is kept for 10 seconds and may be a lower bound (`N+` in the sidebar).
+
+Junk audit events on a genuine run are a different matter: they can't be removed (the chain is
+append-only), and every read of that run loads and checks them. Alert lines are capped (at most
+5 per read, plus one count), but the time is not: with 100k junk `quorum_vote` events on one run
+its approval screen took 1.9–2.0 s per read; with 300k, 5.5–5.8 s, a rejection 5.7 s and its
+evidence export 18.4 s (all still succeeded). Only runs that existed while the login was
+compromised can be affected; new runs are not.
 
 ### Runs the chain can't prove
 
@@ -666,6 +767,43 @@ row is only an index:
 `GET /audit` and the History list are an index of what the tables hold, not a proof: use
 `verify` and the evidence export for that.
 
+### Upgrading to migration 029
+
+Migration 029 adds the audit key id registry (`audit_key_registry`, written by the owner only),
+makes the database set `created_at` on new runs and bound their TTL and `updated_at`, and adds the
+indexes the run lists, the executor, the sweeper and idempotency use. It keeps every row.
+
+1. Stop every gateway instance.
+2. `npm run migrate`. With `AUDIT_HMAC_KEYS` set in its environment (the gateway's ring), it also
+   registers those key ids, and prints them (ids only). Otherwise run `npm run register-audit-keys`
+   with the gateway's ring as the owner. The ring must hold every key that signed events you keep.
+3. Start the gateways.
+
+A gateway with this change refuses to start before 029 (`apply migration 029`), while no audit
+key id is registered, if a registered id is missing from its `AUDIT_HMAC_KEYS`, or if its active
+id isn't registered. The registry is filled from the gateway's ring, never from `audit_events`:
+the login can append events under any made-up key id, and registering those would stop every
+gateway.
+
+### Rotating the audit key
+
+An event under a key id that was never registered is junk. One under a registered id is checked
+with that key, so a gateway must have every registered key in its ring:
+
+1. Add the new key to `AUDIT_HMAC_KEYS` on every instance, keeping `AUDIT_HMAC_ACTIVE_KEY_ID` on
+   the old one, and restart them.
+2. `npm run register-audit-keys` as the owner, with that ring.
+3. Set `AUDIT_HMAC_ACTIVE_KEY_ID` to the new id on every instance and restart them.
+
+Keep the old key in the ring for as long as you keep events signed with it. To retire it after
+that: remove it from the ring on every instance and run
+`npm run register-audit-keys -- --retire <id>` (the active id can't be retired). An instance
+whose ring lacks a registered id refuses to start. An instance still running from before the id
+was registered refuses an idempotent request whose earlier run it can't check
+(`409 AUDIT_PROOF_FAILED`, logged as `audit_key_missing`) rather than create a second run.
+
+`REDACTION_HMAC_KEY` can change without affecting idempotency (since 029).
+
 ### Upgrading to migration 028
 
 Migration 028 takes the receipt id away from the login, renumbers receipt ids, records the
@@ -678,8 +816,7 @@ idempotency and catalog inserts name constraints 028 replaces, and the receipts 
 carry no tag after the cutoff, so they would never be read. A gateway with this change refuses
 to start until 028 is applied (`apply migration 027 and migration 028`).
 
-**Changing `REDACTION_HMAC_KEY`** after 028 also ends idempotency for keys used before the
-change: a retry under an old key makes a new run. Runs from before 028 keep their keys.
+Since migration 029, changing `REDACTION_HMAC_KEY` no longer affects idempotency.
 
 ### Upgrading to migration 027
 

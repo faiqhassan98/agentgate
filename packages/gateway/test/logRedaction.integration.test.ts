@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { Pool } from 'pg';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
+import { registerAuditKeyIds } from './helpers/gatewayProcess';
 
 jest.setTimeout(60_000);
 
@@ -190,6 +191,7 @@ beforeAll(async () => {
     AUTH_FAIL_BURST: '3', AUTH_FAIL_PER_MIN: '1',
     FETCH_STUB_CANARY: C.upstream, FETCH_STUB_LOG: stubLog,
   };
+  await registerAuditKeyIds(env); // migration 029: the gateway starts only with its key ids registered
   child = spawn(process.execPath, ['--require', FETCH_STUB, SERVER_JS], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
   child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });

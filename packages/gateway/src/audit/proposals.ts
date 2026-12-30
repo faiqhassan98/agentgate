@@ -1,0 +1,135 @@
+/**
+ * Which runs have a verified proposal: the cheap check every path that walks
+ * many runs makes first (the executor, the sweeper, the run lists, recover-runs).
+ *
+ * The gateway writes a run's row and its 'proposed' event in one transaction,
+ * so every genuine run has one. The database login can insert rows (and
+ * 'proposed' events for them) but can't compute the event's HMAC. A run passes
+ * if one of its 'proposed' events:
+ *   - has a valid HMAC under a key in the ring (src/audit/chain.ts), and
+ *   - names this run (action_run_id, covered by the HMAC).
+ * That is enough to show the gateway wrote the run. Nothing else is compared
+ * here: a genuine run whose row was changed afterwards (any field) still
+ * passes, so the paths that act on it (or show it) prove it in full
+ * (src/audit/proof.ts) and refuse it with an audited reason, as before.
+ * Failing means the gateway never wrote the run: it is skipped, and nothing is
+ * written for it.
+ *
+ * The answer never changes once the row is visible (the event commits with
+ * the row; events are append-only; a run id can't be reused, migration 026),
+ * so it is kept per process (ProposalVerdicts): junk is checked once, not on
+ * every poll. The ring can only change with a restart.
+ */
+import type { KeyRing } from '../config';
+import { chainedEventFromRow, eventHashProblem } from './chain';
+import { alertOnce } from './alerts';
+import type { EventRow, Queryable } from './proof';
+
+export interface RunRef { id: string; correlation_id: string }
+
+/** Verdicts by run, per process. Bounded: when full it starts again (only costs re-checks). */
+export class ProposalVerdicts {
+  private readonly m = new Map<string, boolean>();
+  constructor(private readonly max = 500_000) {}
+  private static key(r: RunRef): string { return r.id; }
+  get(r: RunRef): boolean | undefined { return this.m.get(ProposalVerdicts.key(r)); }
+  set(r: RunRef, ok: boolean): void {
+    if (this.m.size >= this.max) this.m.clear();
+    this.m.set(ProposalVerdicts.key(r), ok);
+  }
+  get size(): number { return this.m.size; }
+}
+
+/** The process's verdicts (shared by every path in this gateway instance). */
+export const processVerdicts = new ProposalVerdicts();
+
+/** Runs checked per query. */
+const CHECK_CHUNK = 1000;
+/** Run ids named in one junk report line. */
+const JUNK_IDS_REPORTED = 5;
+
+/**
+ * Verdicts for `runs`, checking at most `budget` runs not yet known (the rest
+ * stay undefined). Junk found here is reported in one line per call, naming a
+ * few run ids and the count (security alert).
+ */
+export async function checkProposals(
+  db: Queryable, keys: KeyRing<string>, runs: readonly RunRef[],
+  opts: { site: string; verdicts?: ProposalVerdicts; budget?: number },
+): Promise<{ verdict: Map<string, boolean>; checked: number }> {
+  const verdicts = opts.verdicts ?? processVerdicts;
+  const verdict = new Map<string, boolean>();
+  const todo: RunRef[] = [];
+  for (const r of runs) {
+    const v = verdicts.get(r);
+    if (v !== undefined) verdict.set(r.id, v);
+    else if (todo.length < (opts.budget ?? Infinity)) todo.push(r);
+  }
+  if (todo.length === 0) return { verdict, checked: 0 };
+
+  const junk: string[] = [];
+  for (let i = 0; i < todo.length; i += CHECK_CHUNK) {
+    const part = todo.slice(i, i + CHECK_CHUNK);
+    const { rows } = await db.query<EventRow>(
+      `SELECT * FROM audit_events WHERE action_run_id = ANY($1::uuid[]) AND event_type = 'proposed'`,
+      [part.map(r => r.id)]);
+    const ok = new Set<string>();
+    const byId = new Map(part.map(r => [r.id, r]));
+    for (const row of rows) {
+      const e = chainedEventFromRow(row);
+      const run = byId.get(e.actionRunId ?? '');
+      if (!run || ok.has(run.id) || eventHashProblem(e, keys) !== null) continue;
+      ok.add(run.id);
+    }
+    for (const r of part) {
+      const v = ok.has(r.id);
+      verdicts.set(r, v);
+      verdict.set(r.id, v);
+      if (!v) junk.push(r.id);
+    }
+  }
+  if (junk.length > 0) {
+    alertOnce(`junkruns:${opts.site}:${junk[0]}:${junk.length}`, {
+      step: 'run_unverified_skipped', site: opts.site, count: junk.length, runIds: junk.slice(0, JUNK_IDS_REPORTED),
+    }, 'runs with no verified proposed event were skipped: the gateway did not write them (remove them with recover-runs)');
+  }
+  return { verdict, checked: todo.length };
+}
+
+/** Runs walked per query by walkVerified. */
+const WALK_CHUNK = 2000;
+/** At most this many rows walked per call (ids only). */
+export const WALK_MAX = 200_000;
+
+/**
+ * Walks the runs in `state` (plus `extraWhere`, SQL over action_runs with
+ * parameters from $3 on) in id order, in chunks (index action_runs_state_id),
+ * and returns up to `want` ids that have a verified proposal. Known junk costs
+ * one index row each: no query of its own, no lock, no write. Stops after
+ * WALK_MAX rows.
+ */
+export async function walkVerified(
+  db: Queryable, keys: KeyRing<string>, state: string, extraWhere: string, extraParams: unknown[], want: number,
+  opts: { site: string; verdicts?: ProposalVerdicts },
+): Promise<string[]> {
+  const out: string[] = [];
+  const verdicts = opts.verdicts ?? processVerdicts;
+  let after = '00000000-0000-0000-0000-000000000000';
+  for (let walked = 0; walked < WALK_MAX && out.length < want;) {
+    const { rows } = await db.query<RunRef>(
+      `SELECT id, correlation_id FROM action_runs
+        WHERE current_state = $2 AND id > $1::uuid ${extraWhere}
+        ORDER BY id LIMIT ${WALK_CHUNK}`,
+      [after, state, ...extraParams]);
+    if (rows.length === 0) break;
+    walked += rows.length;
+    after = rows[rows.length - 1]!.id;
+    const { verdict } = await checkProposals(db, keys, rows, { site: opts.site, verdicts });
+    for (const r of rows) {
+      if (verdict.get(r.id) === true) out.push(r.id);
+      if (out.length >= want) break;
+    }
+    if (rows.length < WALK_CHUNK) break;
+  }
+  return out;
+}

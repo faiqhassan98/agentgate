@@ -35,6 +35,7 @@ import {
 } from '../src/policy/limits';
 import { bindingHash } from '../src/audit/canonical';
 import { testDatabaseUrl } from './helpers/testDb';
+import { adminSeed } from './helpers/adminSeed';
 
 const KEY = makeKeyRing('db-clock-test-key');
 const url = testDatabaseUrl();
@@ -412,9 +413,13 @@ async function seedAuditEvents(
   } finally { c.release(); }
 }
 
-/** Seed N action_runs at a fixed past time using an explicit created_at. */
+/**
+ * Seed N action_runs at a fixed past time using an explicit created_at. Since
+ * migration 029 the database sets created_at on insert, so the owner seeds this
+ * history with the triggers bypassed for the one transaction (adminSeed).
+ */
 async function seedActionRuns(actorId: string, count: number, pastSecs: number): Promise<void> {
-  await admin.query(
+  await adminSeed(admin,
     `INSERT INTO action_runs
        (idempotency_key, correlation_id, tool_name, action_class, actor_id,
         payload_hash, current_state, risk_tier, ttl_expires_at, created_at)

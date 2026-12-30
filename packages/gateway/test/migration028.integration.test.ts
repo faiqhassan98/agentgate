@@ -284,6 +284,8 @@ it('action_runs: runs from before keep their keys as legacy; no new row is legac
 });
 
 it('the gateway starts on the upgraded database: legacy receipt served, legacy key still idempotent, new keys too', async () => {
+  // This gateway also needs 029 (the audit key registry; startGateway registers the ring's ids as the owner).
+  await applyMigration(admin, '029');
   const gw = await startGateway('m28-new', gatewayEnv());
   try {
     const call = async (method: string, path: string, token: string, body?: object) => {

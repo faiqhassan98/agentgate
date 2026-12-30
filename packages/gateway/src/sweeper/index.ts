@@ -6,6 +6,7 @@ import type { RepoConfig } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
 import { logger } from '../logger';
 import { repairMissingReceipts, type RepairContext } from '../receipt/repair';
+import { walkVerified } from '../audit/proposals';
 
 export interface SweeperConfig {
   sweeperIntervalMs: number;
@@ -185,16 +186,23 @@ export async function sweepExpiredApprovals(
   config: SweeperConfig & RepoConfig,
   isStopping: () => boolean = () => false,
 ): Promise<number> {
+  // Only runs with a verified proposal (src/audit/proposals.ts): nothing is written for junk rows.
+  // One walk per sweep, on the sweep's first connection.
+  let ids: string[] | undefined;
   return sweepRows(pool, config.sweeperBatchSize, isStopping, 'expire_run',
     async (client, failedIds) => {
+      ids ??= await walkVerified(client, config.auditHmacKeys, 'pending_approval', 'AND ttl_expires_at <= clock_timestamp()', [],
+        config.sweeperBatchSize, { site: 'expiry_sweeper' });
+      if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
          WHERE current_state = 'pending_approval'
            AND ttl_expires_at <= clock_timestamp()
            AND NOT (id = ANY($1::uuid[]))
+           AND id = ANY($2::uuid[])
          FOR UPDATE SKIP LOCKED
          LIMIT 1`,
-        [failedIds],
+        [failedIds, ids],
       );
       return rows[0]?.id ?? null;
     },
@@ -216,17 +224,23 @@ export async function sweepNeverClaimed(
   config: SweeperConfig & RepoConfig,
   isStopping: () => boolean = () => false,
 ): Promise<number> {
+  let ids: string[] | undefined;
   return sweepRows(pool, config.sweeperBatchSize, isStopping, 'not_executed_run',
     async (client, failedIds) => {
+      ids ??= await walkVerified(client, config.auditHmacKeys, 'executing',
+        'AND execution_claimed_at IS NULL AND updated_at <= clock_timestamp() - make_interval(secs => $3)', [config.executingStaleSeconds],
+        config.sweeperBatchSize, { site: 'stale_sweeper' });
+      if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
          WHERE current_state = 'executing'
            AND execution_claimed_at IS NULL
            AND updated_at <= clock_timestamp() - make_interval(secs => $1)
            AND NOT (id = ANY($2::uuid[]))
+           AND id = ANY($3::uuid[])
          FOR UPDATE SKIP LOCKED
          LIMIT 1`,
-        [config.executingStaleSeconds, failedIds],
+        [config.executingStaleSeconds, failedIds, ids],
       );
       return rows[0]?.id ?? null;
     },
@@ -248,17 +262,23 @@ export async function sweepStaleExecuting(
   config: SweeperConfig & RepoConfig,
   isStopping: () => boolean = () => false,
 ): Promise<number> {
+  let ids: string[] | undefined;
   return sweepRows(pool, config.sweeperBatchSize, isStopping, 'mark_stale_run',
     async (client, failedIds) => {
+      ids ??= await walkVerified(client, config.auditHmacKeys, 'executing',
+        'AND execution_claimed_at IS NOT NULL AND updated_at <= clock_timestamp() - make_interval(secs => $3)', [config.executingStaleSeconds],
+        config.sweeperBatchSize, { site: 'stale_sweeper' });
+      if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
          WHERE current_state = 'executing'
            AND execution_claimed_at IS NOT NULL
            AND updated_at <= clock_timestamp() - make_interval(secs => $1)
            AND NOT (id = ANY($2::uuid[]))
+           AND id = ANY($3::uuid[])
          FOR UPDATE SKIP LOCKED
          LIMIT 1`,
-        [config.executingStaleSeconds, failedIds],
+        [config.executingStaleSeconds, failedIds, ids],
       );
       return rows[0]?.id ?? null;
     },

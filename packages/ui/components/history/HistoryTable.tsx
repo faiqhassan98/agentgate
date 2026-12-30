@@ -5,6 +5,7 @@ import useSWRInfinite from 'swr/infinite';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HistoryDetailPanel } from './HistoryDetailPanel';
 import { LoadError } from '@/components/ui/LoadError';
+import { UnverifiedBanner } from '@/components/ui/UnverifiedBanner';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { ChipGroup } from '@/components/ui/ChipGroup';
@@ -116,6 +117,8 @@ export function HistoryTable() {
   const allRuns = useMemo(() => list.merge(merged), [list, merged]);
 
   const nextCursor = pages?.[pages.length - 1]?.next_cursor ?? null;
+  // The last page stopped before it was full: Load more continues the gateway's check.
+  const stoppedEarly = pages?.[pages.length - 1]?.scan_stopped_early === true;
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = pagesError !== undefined && morePending;
 
@@ -187,6 +190,8 @@ export function HistoryTable() {
         <ChipGroup label="Outcome" options={OUTCOME_CHIPS} value={chip} onChange={setChip} />
         <NewRowsButton className="ml-auto" count={held} noun={DECISION_NOUN} onShow={() => { focusFirstRow.current = true; reveal(); }} />
       </div>
+
+      <UnverifiedBanner counts={merged?.[0]} where="history" />
 
       {error !== undefined && runs.length > 0 && (
         <LoadError
@@ -288,7 +293,7 @@ export function HistoryTable() {
       {nextCursor && error === undefined && (
         <div className="flex justify-center">
           <Button ref={loadMore.buttonRef} onClick={loadMore.onLoadMore} busy={loadMore.busy} className="min-w-28" data-load-more>
-            {loadMore.busy ? 'Loading…' : 'Load more'}
+            {loadMore.busy ? 'Loading…' : stoppedEarly ? 'Check more rows' : 'Load more'}
           </Button>
         </div>
       )}

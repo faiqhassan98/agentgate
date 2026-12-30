@@ -13,7 +13,7 @@ import { batchFlush } from '../audit/writer';
 import { TERMINAL_STATES } from '../state-machine/machine';
 import { canonicalize, resultHash } from '../audit/canonical';
 import { chainedEventFromRow, eventHashProblem, isoOrNull, UNREADABLE_TIME } from '../audit/chain';
-import { alertUnverified } from '../audit/alerts';
+import { UnverifiedAlerts } from '../audit/alerts';
 import { SafeMessageError } from '../logging/safeError';
 import { ServiceUnavailableError, withClient } from '../db/pool';
 
@@ -274,16 +274,19 @@ async function fetchAuditEvents(
     params,
   );
 
+  // Reported per export: the first few one by one, the rest as one count.
+  const alerts = new UnverifiedAlerts('evidence_export');
   const toEvent = (r: AuditEventDbRow): BundleAuditEvent => {
     const ev = bundleEventFromRow(r, auditKeys);
     if (ev.unverified) {
       const e = chainedEventFromRow(r);
-      alertUnverified('evidence_export', e, eventHashProblem(e, auditKeys) ?? 'unverified', r.action_run_id ?? undefined);
+      alerts.add(e, eventHashProblem(e, auditKeys) ?? 'unverified');
     }
     return ev;
   };
 
   const allWindowEvents = windowRows.map(toEvent);
+  alerts.finish();
 
   // Step 4: slice the global window rows into per-run windows
   const result = new Map<string, RunWindow>();

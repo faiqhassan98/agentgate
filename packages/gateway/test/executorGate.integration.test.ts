@@ -199,14 +199,26 @@ describe('refused: no call, failed with an audited reason, a security log', () =
     expect(lines.find(l => l['step'] === 'executor_proof_refused')).toMatchObject({ security: true, runId: run.id, correlationId: run.correlationId, check: 'not_authorised' });
   });
 
-  it('app: a run the role inserted itself and moved to executing (no proposal in the chain)', async () => {
+  it('app: a run the role inserted itself and moved to executing (no proposal in the chain): no call, skipped, nothing written', async () => {
     const { rows } = await app.query<{ id: string }>(
       `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, current_state, risk_tier, ttl_expires_at)
        VALUES ($1, $2, 'test_read', 'read', $3, repeat('a', 64), 'proposed', 1, clock_timestamp() + interval '5 minutes') RETURNING id`,
       [`forged-${randomUUID()}`, randomUUID(), AGENT]);
     const id = rows[0]!.id;
     await app.query(`UPDATE action_runs SET current_state = 'executing' WHERE id = $1`, [id]);
-    await expectRefused(id, 'proposed_event');
+    // Migration 029: a run with no verified proposed event was never the gateway's. The executor
+    // skips it without writing anything (1ddc867: failed it, one audit event per junk run per
+    // flood), and reports it; recover-runs removes it.
+    const conn = recorder();
+    const logs = spyLogs();
+    let lines: Array<Record<string, unknown>>;
+    try { await execute(id, conn); } finally { lines = logs.lines(); logs.restore(); }
+    expect(conn.calls).toEqual([]);
+    expect((await stateOf(id)).state).toBe('executing');
+    const { rows: ev } = await admin.query<{ n: number }>('SELECT count(*)::int AS n FROM audit_events WHERE action_run_id = $1', [id]);
+    expect(ev[0]!.n).toBe(0);
+    expect(lines.find(l => l['step'] === 'run_unverified_skipped' && (l['runIds'] as string[]).includes(id)))
+      .toMatchObject({ security: true });
   });
 
   it('app: a fake approved event (no audit key) next to a pending run', async () => {

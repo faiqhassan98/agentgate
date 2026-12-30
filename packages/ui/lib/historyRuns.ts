@@ -28,6 +28,10 @@ export interface HistoryRun {
 export interface HistoryResponse {
   runs: HistoryRun[];
   next_cursor: string | null;
+  /** As RunsResponse (lib/queuePage.ts): hidden rows the gateway can't verify. */
+  unverified_hidden?: number;
+  unverified_hidden_exact?: boolean;
+  scan_stopped_early?: boolean;
 }
 
 /** Outcome chips. Each maps to the /runs `state` parameter; All is today's list (no executing). */

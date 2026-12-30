@@ -226,7 +226,8 @@ describe('executor worker — unit', () => {
       call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: { number: 1, title: 'Issue title' } })),
     };
 
-    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+    // The run is one the executor may pick up (verified proposal: src/audit/proposals.ts, tested against a real database).
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector, [], undefined, undefined, { approved: [runRow.id], executing: [] });
 
     expect(result).toBe(true);
     expect(mockConnector.call).toHaveBeenCalledTimes(1);
@@ -249,7 +250,8 @@ describe('executor worker — unit', () => {
       })),
     };
 
-    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+    // The run is one the executor may pick up (verified proposal: src/audit/proposals.ts, tested against a real database).
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector, [], undefined, undefined, { approved: [runRow.id], executing: [] });
 
     expect(result).toBe(true);
     expect(mockConnector.call).toHaveBeenCalledTimes(1);
@@ -291,7 +293,8 @@ describe('executor worker — unit', () => {
       call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
     };
 
-    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+    // The run is one the executor may pick up (verified proposal: src/audit/proposals.ts, tested against a real database).
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector, [], undefined, undefined, { approved: [runRow.id], executing: [] });
 
     expect(result).toBe(true);
     // Connector must NOT have been called.
@@ -382,7 +385,8 @@ describe('executor worker — unit', () => {
       call: jest.fn(async (): Promise<ConnectorResult> => ({ ok: true, data: {} })),
     };
 
-    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector);
+    // The run is one the executor may pick up (verified proposal: src/audit/proposals.ts, tested against a real database).
+    const result = await claimAndRun(pool, baseConfig, catalog, mockConnector, [], undefined, undefined, { approved: [runRow.id], executing: [] });
 
     expect(result).toBe(true);
     expect(mockConnector.call).not.toHaveBeenCalled();

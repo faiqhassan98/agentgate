@@ -2,7 +2,7 @@ import { performance } from 'node:perf_hooks';
 import type { Pool } from 'pg';
 import type { ToolCatalog } from '@gateway/tools/registry';
 import type { GitHubConnector } from '@gateway/connectors/types';
-import { claimAndRun, OutcomeQueue, type ExecutorConfig } from './worker';
+import { claimAndRun, eligibleRuns, OutcomeQueue, type Eligible, type ExecutorConfig } from './worker';
 import { isUnavailableError } from '@gateway/db/pool';
 import { logger } from '@gateway/logger';
 
@@ -72,10 +72,19 @@ export function createExecutor(
     const failedIds: string[] = [...skipped.keys()];
     const skip = (id: string, ms: number): void => { skipped.set(id, performance.now() + ms); };
     let available = true;
+    // One walk per poll: the runs with a verified proposal (junk is skipped, and known
+    // junk costs an index row). Claimed runs leave these states, so the list is reused.
+    let eligible: Eligible;
+    try {
+      eligible = await eligibleRuns(pool, config, config.executorBatchSize + failedIds.length);
+    } catch (err) {
+      if (isUnavailableError(err)) { noteDatabase(false); return; }
+      throw err;
+    }
     for (let i = 0; i < config.executorBatchSize; i++) {
       if (stopping) break;
       try {
-        const found = await claimAndRun(pool, config, catalog, connector, failedIds, queue, skip);
+        const found = await claimAndRun(pool, config, catalog, connector, failedIds, queue, skip, eligible);
         if (!found) break;
       } catch (err) {
         if (isUnavailableError(err)) { available = false; break; }

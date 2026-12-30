@@ -139,8 +139,16 @@ function logLines(): Array<Record<string, unknown>> {
     try { return [JSON.parse(l) as Record<string, unknown>]; } catch { return []; }
   });
 }
-const alerts = (step: string, correlationId: string) =>
+const alertsNow = (step: string, correlationId: string) =>
   logLines().filter(l => l['step'] === step && l['correlationId'] === correlationId);
+/**
+ * The alert lines, once at least one has arrived: the gateway writes the line before it
+ * responds, but the child's stdout reaches this process separately from the response.
+ */
+async function alerts(step: string, correlationId: string): Promise<Array<Record<string, unknown>>> {
+  await waitFor(`a ${step} line`, () => alertsNow(step, correlationId).length > 0, 5_000).catch(() => undefined);
+  return alertsNow(step, correlationId);
+}
 
 let catalogVersion = '';
 
@@ -261,11 +269,15 @@ describe('decisions are proven from the audit chain before they are made', () =>
       .toMatchObject({ status: 409, json: { error: 'AUDIT_PROOF_FAILED' } });
     expect(await eventTypes(junk.correlationId)).toEqual(['proposed']); // only the junk one: nothing written for it
 
+    // Migration 029: hidden from the queue by default and counted; still listed, marked, on request.
     const listed = await call('GET', '/runs?state=pending_approval&limit=100', APPROVER_A);
-    const row = (listed.json['runs'] as Array<Record<string, unknown>>).find(r => r['correlation_id'] === junk.correlationId);
+    expect((listed.json['runs'] as Array<Record<string, unknown>>).some(r => r['correlation_id'] === junk.correlationId)).toBe(false);
+    expect(listed.json['unverified_hidden']).toBeGreaterThanOrEqual(1);
+    const all = await call('GET', '/runs?state=pending_approval&limit=100&include_unverified=true', APPROVER_A);
+    const row = (all.json['runs'] as Array<Record<string, unknown>>).find(r => r['correlation_id'] === junk.correlationId);
     expect(row).toMatchObject({ verified: false });
-    expect(alerts('run_unproven', junk.correlationId).length).toBeGreaterThan(0);
-    expect(alerts('run_unproven', junk.correlationId)[0]).toMatchObject({ level: 50, security: true });
+    expect((await alerts('run_unproven', junk.correlationId)).length).toBeGreaterThan(0);
+    expect((await alerts('run_unproven', junk.correlationId))[0]).toMatchObject({ level: 50, security: true });
   });
 
   it('A2: a genuine pending run moved to rejected by UPDATE: the agent still sees it pending; deciding it is refused', async () => {
@@ -284,7 +296,7 @@ describe('decisions are proven from the audit chain before they are made', () =>
     const listed = await call('GET', '/runs?state=rejected&limit=100', APPROVER_A);
     expect((listed.json['runs'] as Array<Record<string, unknown>>).find(r => r['correlation_id'] === run.id))
       .toMatchObject({ current_state: 'pending_approval', verified: false, decided_by: null, decided_at: null });
-    expect(alerts('run_row_mismatch', run.id)[0]).toMatchObject({ level: 50, security: true, fields: ['current_state'] });
+    expect((await alerts('run_row_mismatch', run.id))[0]).toMatchObject({ level: 50, security: true, fields: ['current_state'] });
   });
 
   it('A3: a quorum_votes row inserted for an approver does not stop that approver voting', async () => {
@@ -338,7 +350,7 @@ describe('read paths report what the chain proves', () => {
     expect(after.status).toBe(200);
     expect(JSON.stringify(after.json)).not.toContain('Forged'); // older build: served as the failure message
     expect(after.json['failure']).toMatchObject({ status_code: 422, message: expect.stringContaining('do not match the audit log') });
-    expect(alerts('run_row_mismatch', id)[0]).toMatchObject({ fields: ['failure_message'] });
+    expect((await alerts('run_row_mismatch', id))[0]).toMatchObject({ fields: ['failure_message'] });
   });
 
   it('B2: a rewritten execution_result is left out of the evidence export', async () => {
@@ -389,7 +401,7 @@ describe('receipts count only if their signature verifies', () => {
     const body = res.json as { receipt: ApprovalReceipt; signature: string };
     expect(body.receipt).not.toHaveProperty('forged');
     expect(verifyReceiptSig(body.receipt, body.signature, PUB)).toBe(true);
-    expect(alerts('receipt_invalid', gapWithJunk.correlationId).length).toBeGreaterThan(0);
+    expect((await alerts('receipt_invalid', gapWithJunk.correlationId)).length).toBeGreaterThan(0);
   });
 
   it('C2: a later decision event that doesn\'t verify doesn\'t block repair of the genuine one', async () => {
@@ -404,7 +416,7 @@ describe('receipts count only if their signature verifies', () => {
   it('C3: a junk receipt for a decision with no genuine one is reported, never served', async () => {
     const res = await servedReceipt(unmarkedWithJunk.correlationId);
     expect(res).toEqual({ status: 409, json: { error: 'RECEIPT_INVALID' } }); // older build: 200 with the junk receipt
-    expect(alerts('receipt_invalid', unmarkedWithJunk.correlationId)[0]).toMatchObject({ level: 50, security: true });
+    expect((await alerts('receipt_invalid', unmarkedWithJunk.correlationId))[0]).toMatchObject({ level: 50, security: true });
   });
 });
 

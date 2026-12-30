@@ -26,7 +26,8 @@
  * pg_stat_statements, and it is never printed.
  *
  * Run as the database owner (DATABASE_ADMIN_URL, as for migrations), then
- * restart every gateway instance with the new password.
+ * run recover-runs (a separate step: a failed recovery never undoes the
+ * rotation), then restart every gateway instance with the new password.
  *
  *   rotate-app-login                    # new password from DATABASE_URL
  *   rotate-app-login --password-stdin   # new password from stdin
@@ -224,7 +225,7 @@ export async function rotateAppLogin(pool: Pool, password: string): Promise<Rota
     timeouts: { ...TIMEOUT_DEFAULTS },
     sessions_ended: ended,
     prepared_transactions: px[0].n as number,
-    next: 'restart every gateway instance with the new password in DATABASE_URL',
+    next: 'keep every gateway instance stopped; run recover-runs (dry run, then --apply) as the database owner; then restart every gateway instance with the new password in DATABASE_URL',
   };
 }
 

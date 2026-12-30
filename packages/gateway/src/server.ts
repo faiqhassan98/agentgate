@@ -13,6 +13,7 @@ import type { IdentityProvider } from './auth/identity';
 import { logger } from './logger';
 import { installProcessHandlers } from './logging/process';
 import { safePath } from './logging/serializeError';
+import { registeredKeyIds, registryProblem } from './audit/keyRegistry';
 import { repairContext, repairMissingReceipts } from './receipt/repair';
 import { gatewayPoolOptions, withClient } from './db/pool';
 import { CLEANUP_SESSION_OPTIONS, normaliseRoleSettings } from './db/roleSettings';
@@ -146,6 +147,28 @@ export async function main(): Promise<void> {
     }
   } catch (err) {
     logger.fatal({ err }, 'could not check the database schema (apply migration 028)');
+    process.exit(1);
+    return;
+  }
+
+  // Migration 029: the audit key ids that signed genuine events, registered by the database
+  // owner. A registered id missing from the ring, or an active id that isn't registered, stops
+  // the gateway: a key removed by mistake would make its genuine runs look like junk.
+  try {
+    const registered = await registeredKeyIds(pool);
+    if (registered === null) {
+      logger.fatal('database schema is out of date: apply migration 029 (npm run migrate), then run register-audit-keys');
+      process.exit(1);
+      return;
+    }
+    const problem = registryProblem(registered, config.auditHmacKeys);
+    if (problem !== null) {
+      logger.fatal({ step: 'audit_key_registry' }, problem);
+      process.exit(1);
+      return;
+    }
+  } catch (err) {
+    logger.fatal({ err }, 'could not read the audit key registry (apply migration 029)');
     process.exit(1);
     return;
   }

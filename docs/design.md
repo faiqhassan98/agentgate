@@ -54,17 +54,27 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
     (`src/audit/proof.ts`, `viewRun`). A stored receipt counts only if its signature verifies
     (`findReceipt`). No key the login can choose or insert first (receipt ids, an agent's
     idempotency key, a run's execution claim, a catalog version) can take the place of the
-    gateway's own row (migration 028, keyed tags in `src/audit/tags.ts`). Junk rows it can still
-    leave, and how to clear them: docs/operations.md, "If the gateway's database login is
-    compromised".
+    gateway's own row (migration 028, keyed tags in `src/audit/tags.ts`). Idempotency follows
+    the agent's verified `proposed` event, not the row (029). The database sets a run's
+    `created_at`, caps its TTL and refuses future `updated_at` (029). Runs with no verified
+    `proposed` event are left out of the run lists, never claimed by the executor and never
+    swept (`src/audit/proposals.ts`). The audit key ids the gateway may use are listed in
+    `audit_key_registry`, which only the database owner can write; the gateway refuses to start
+    if a listed id is missing from its ring. Junk rows it can still leave, and how to clear them
+    (`recover-runs`): docs/operations.md, "If the gateway's database login is compromised".
 
-## 3. Data model (`migrations/`, 001–028)
+## 3. Data model (`migrations/`, 001–029)
 
 - `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
   The idempotency key is unique per (actor, key, `idem_tag`): the tag is an HMAC the gateway
   writes (028), so a row the database login inserts can't take an agent's key; runs from before
-  028 are tagged `legacy`. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
+  028 are tagged `legacy`. Since 029 the database sets `created_at` (and the first `updated_at`)
+  itself, refuses a TTL more than 7 days after `created_at`, and refuses an `updated_at` in the
+  future. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
 - `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
+- `audit_key_registry` (029) — the audit HMAC key ids that are genuine. Only the database owner
+  writes it (`register-audit-keys`, `npm run migrate`); an id that was never registered protects
+  nothing.
 - `audit_chain_head` — single row (`id = 1`), seeded with genesis `seq_no = 0`, hash `'0' * 64`. Moved only by the database as rows are stored (026).
 - `circuit_breaker`, `rate_cap` — safety-control state.
 - `tool_catalogs` (008) — append-only copy of every catalog version the gateway has loaded.
@@ -121,9 +131,13 @@ resource allowlist, against the current catalog).
 - Same key + same payload hash, run terminal → return the terminal result. No re-execution.
 - Same key + different payload hash → `409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH` + audit event.
 - New attempt = new key = full policy check again.
-- A key is the agent's within (actor, key, an HMAC under `REDACTION_HMAC_KEY`) (migration 028): a
-  run the database login inserts under it is never looked at. Changing `REDACTION_HMAC_KEY`
-  therefore also ends idempotency for keys used before the change (a retry then makes a new run).
+- The run for (actor, key) is the one named by the oldest `proposed` audit event for that actor
+  and key whose HMAC verifies (migration 029); a run row alone, or a `proposed` event that doesn't
+  verify, is never looked at. Requests for the same (actor, key) are serialised by a database
+  advisory lock. The row's tag (an HMAC under `REDACTION_HMAC_KEY`, 028) only keeps rows unique,
+  so changing `REDACTION_HMAC_KEY` or rotating the audit key doesn't end idempotency. If the
+  matching event is under a registered key id this gateway doesn't hold, the request is refused
+  (409) rather than run twice.
 
 ## 6. Policy engine
 

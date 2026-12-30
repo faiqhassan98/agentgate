@@ -91,7 +91,11 @@ curl -s http://127.0.0.1:3000/ready   # {"ok":true}
 
 `npm run migrate` uses `DATABASE_ADMIN_URL`. Outside production (`NODE_ENV` not
 `production`) it also sets the `agentgate_app` login password to the one in `DATABASE_URL`,
-so no separate `ALTER ROLE` is needed. `npm start` uses only `DATABASE_URL`.
+so no separate `ALTER ROLE` is needed. It also registers the audit key ids in
+`AUDIT_HMAC_KEYS` (ids only, never the keys) in `audit_key_registry`; the gateway refuses to
+start if its active id isn't registered or a registered id is missing from its ring. To change
+the registry later, use `npm run register-audit-keys` (see "Rotating the audit key" in
+`docs/operations.md`). `npm start` uses only `DATABASE_URL`.
 
 ### 4. Choose a tool catalog
 

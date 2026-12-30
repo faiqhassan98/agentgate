@@ -13,14 +13,14 @@ import { applyEventTx } from '../state-machine/repository';
 import type { ToolCatalog } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
 import { TERMINAL_STATES, type State } from '../state-machine/machine';
-import { loadRunView, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type ViewRow } from '../audit/proof';
+import { ChainProof, loadRunView, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
+import { chainedEventFromRow } from '../audit/chain';
 import type { PolicyFn } from '../policy/types';
 import type { Clock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
 import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } from '../policy/limits';
 import { coalesceNow, intervalSecs } from '../db/time';
 import { postPendingRun } from '../connectors/slack/notify';
-import { SafeMessageError } from '../logging/safeError';
 import { idempotencyTag } from '../audit/tags';
 
 export interface ActionService {
@@ -92,15 +92,24 @@ async function propose(
       await client.query('BEGIN');
 
       const quorumThreshold = toolDef.riskTier === 3 ? config.tier3ApprovalQuorum : 1;
-      // The key is the agent's within (actor, key, idem_tag): the tag is an HMAC the database
-      // login can't compute, so a row it inserts on this key doesn't take it (migration 028).
-      // A run from before 028 ('legacy') still holds its key.
-      const idemTag = idempotencyTag(config.redactionHmacKey, actorId, idempotencyKey);
-      const { rows: legacy } = await client.query(
-        `SELECT 1 FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2 AND idem_tag = 'legacy'`, [actorId, idempotencyKey]);
-      if (legacy.length > 0) {
-        return await handleIdempotentConflict(client, config, actorId, idempotencyKey, idemTag, payload, toolName, clockOverride, clock);
+      // One request per (actor, key) at a time, on every instance: the second one waits and
+      // then finds the first one's run. Without this, instances with different
+      // REDACTION_HMAC_KEYs (different idem_tags) could both insert.
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [IDEM_KEY_LOCK_NS, idemLockKey(actorId, idempotencyKey)]);
+      // The agent's earlier run under this key, from its verified 'proposed' event: this
+      // doesn't depend on any key staying unchanged (the audit key ids are registered,
+      // migration 029). Rows and events the database login added under the key don't count.
+      const earlier = await findProposedRun(client, config, actorId, idempotencyKey);
+      if (earlier === 'key_missing') {
+        await client.query('ROLLBACK');
+        return { kind: 'idempotent_unverified' };
       }
+      if (earlier !== null) {
+        return await handleIdempotentConflict(client, config, earlier, actorId, idempotencyKey, payload, toolName, clockOverride, clock);
+      }
+      // The tag stays for uniqueness (a second insert with the same tag fails in the database):
+      // an HMAC the database login can't compute, so its rows under the key never take it.
+      const idemTag = idempotencyTag(config.redactionHmacKey, actorId, idempotencyKey);
       const { rows: inserted } = await client.query<{
         id: string; correlation_id: string; current_state: string;
         ttl_expires_at: Date; payload_hash: string;
@@ -118,8 +127,12 @@ async function propose(
       );
 
       if (inserted.length === 0) {
-        // Reuse the same client — no second pool acquire while one client is held.
-        return await handleIdempotentConflict(client, config, actorId, idempotencyKey, idemTag, payload, toolName, clockOverride, clock);
+        // A row with this gateway's tag but no verified proposal: not written by a gateway
+        // (it writes both in one transaction, and we hold the key's lock). Refused, never replayed.
+        await client.query('ROLLBACK');
+        logger.error({ step: 'idempotency_tag_taken', security: true, actorId },
+          'a run row with this idempotency key and the gateway\'s tag has no verified proposed event; refused (AUDIT_PROOF_FAILED)');
+        return { kind: 'idempotent_unverified' };
       }
 
       const run = inserted[0]!;
@@ -208,11 +221,64 @@ async function propose(
 // Using a different classid from the policy engine prevents unintended serialisation.
 // Exported so integration tests can take the same lock to verify serialisation.
 export const IDEM_MISMATCH_LOCK_NS = 1229867329; // 0x494D4341 'IMCA'
+/** Advisory lock namespace for one (actor, idempotency key): pg_advisory_xact_lock(NS, hashtext(idemLockKey)). */
+export const IDEM_KEY_LOCK_NS = 1229867339; // 0x494D434B 'IMCK'
+
+/** The lock key text of (actor, key): length-prefixed, so no two pairs give the same text. */
+export function idemLockKey(actorId: string, idempotencyKey: string): string {
+  return `${actorId.length}:${actorId}:${idempotencyKey}`;
+}
+
+/** Proposed events looked at per query (all of them are looked at: no row cap decides the result). */
+const PROPOSED_PAGE = 1000;
 
 /**
- * Called when ON CONFLICT DO NOTHING produced no row — the gateway already
- * recorded a run under this (actor_id, idempotency_key) — or when a run from
- * before migration 028 holds the key.
+ * The run the gateway recorded under (actor, key): the oldest verified
+ * 'proposed' event by this actor under this key (index audit_events_proposed_idem)
+ * whose run row still exists. A run deleted by retention frees its key, as
+ * before. Junk events under the key are skipped and reported (capped per read).
+ *
+ * 'key_missing': an event under the key is signed with an audit key id that is
+ * registered (migration 029) but not in this instance's ring (an instance
+ * started before a rotation registered it). It can't be checked here, so the
+ * request is refused rather than risk a second run. A key id that was never
+ * registered is junk.
+ */
+export async function findProposedRun(
+  client: PoolClient, config: GatewayConfig, actorId: string, idempotencyKey: string,
+): Promise<ViewRow | null | 'key_missing'> {
+  const chain = new ChainProof(client, config.auditHmacKeys, { step: 'idempotent_replay' });
+  for (let after = 0; ;) {
+    const { rows } = await client.query<EventRow>(
+      `SELECT * FROM audit_events
+        WHERE event_type = 'proposed' AND actor_id = $1 AND metadata->>'idempotency_key' = $2 AND seq_no > $3
+        ORDER BY seq_no LIMIT ${PROPOSED_PAGE}`,
+      [actorId, idempotencyKey, after]);
+    if (rows.length === 0) return null;
+    after = Number(rows[rows.length - 1]!.seq_no);
+    const notInRing = [...new Set(rows.map(r => r.hmac_key_id).filter(id => typeof id === 'string' && !config.auditHmacKeys.keys.has(id)))];
+    if (notInRing.length > 0) {
+      const { rows: reg } = await client.query<{ key_id: string }>(
+        'SELECT key_id FROM audit_key_registry WHERE key_id = ANY($1::text[])', [notInRing]);
+      if (reg.length > 0) {
+        logger.error({ step: 'audit_key_missing', keyIds: reg.map(r => r.key_id) },
+          'an audit key id registered in the database is not in this instance\'s AUDIT_HMAC_KEYS; idempotent request refused. Restart the instance with the full ring');
+        return 'key_missing';
+      }
+    }
+    for (const e of chain.keepValid(rows.map(chainedEventFromRow))) {
+      const meta = (typeof e.metadata === 'object' && e.metadata !== null ? e.metadata : {}) as Record<string, unknown>;
+      if (e.actorId !== actorId || meta['idempotency_key'] !== idempotencyKey || e.actionRunId === null) continue;
+      const { rows: run } = await client.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = $1`, [e.actionRunId]);
+      if (run[0]) return run[0];
+    }
+    if (rows.length < PROPOSED_PAGE) return null;
+  }
+}
+
+/**
+ * Called when the agent already has a run under (actor_id, idempotency_key):
+ * `row` is the run its verified proposed event names (findProposedRun).
  *
  * Uses the SAME `client` throughout: after ROLLBACK the connection returns to
  * autocommit mode and we start a fresh BEGIN for the audit write.  This means
@@ -222,41 +288,27 @@ export const IDEM_MISMATCH_LOCK_NS = 1229867329; // 0x494D4341 'IMCA'
 async function handleIdempotentConflict(
   client: PoolClient,
   config: GatewayConfig,
+  row: ViewRow,
   actorId: string,
   idempotencyKey: string,
-  idemTag: string,
   payload: Record<string, unknown>,
   toolName: string,
   clockOverride: Date | null,
   clock: Clock | undefined,
 ): Promise<ProposeResult> {
-  // The gateway's run under this key: tagged by this gateway, or from before migration 028.
-  // Rows the database login inserted under the key (no tag, or another one) are not looked at.
-  const { rows } = await client.query<ViewRow>(
-    `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs
-      WHERE actor_id = $1 AND idempotency_key = $2 AND idem_tag IN ($3, 'legacy')
-      ORDER BY idem_tag = 'legacy' DESC LIMIT 1`,
-    [actorId, idempotencyKey, idemTag],
-  );
-
-  if (!rows[0]) {
-    await client.query('ROLLBACK');
-    throw new SafeMessageError('idempotency conflict but no existing row found');
-  }
-
   // The run under this key must be one the gateway recorded: its proposal (by this
   // agent, under this key) proven from verified audit events. A run the database
   // login inserted to squat the key is refused (AUDIT_PROOF_FAILED), never replayed.
   // A genuine run commits its row and its proposed event together, so it is proven here.
-  const proof = await loadRunView(client, config.auditHmacKeys, rows[0], 'idempotent_replay');
+  const proof = await loadRunView(client, config.auditHmacKeys, row, 'idempotent_replay');
   if (!proof.ok || proof.value.proposal.actorId !== actorId || proof.value.proposal.idempotencyKey !== idempotencyKey) {
     await client.query('ROLLBACK');
-    if (proof.ok) reportUnproven('idempotent_replay', rows[0], 'proposed_event', 'the proposed event names another agent or key');
-    else reportUnproven('idempotent_replay', rows[0], proof.check, proof.detail);
+    if (proof.ok) reportUnproven('idempotent_replay', row, 'proposed_event', 'the proposed event names another agent or key');
+    else reportUnproven('idempotent_replay', row, proof.check, proof.detail);
     return { kind: 'idempotent_unverified' };
   }
   const view = proof.value;
-  reportRowMismatch('idempotent_replay', rows[0], view.mismatches);
+  reportRowMismatch('idempotent_replay', row, view.mismatches);
   const ex = {
     id: view.proposal.runId, correlation_id: view.proposal.correlationId, current_state: view.state,
     ttl_expires_at: view.proposal.ttlExpiresAt, payload_hash: view.proposal.payloadHash,
