@@ -48,3 +48,28 @@ export function bindingHash(toolName: string, catalogVersion: string | null, pay
 export function hmacHex(key: string, data: string): string {
   return createHmac('sha256', key).update(data).digest('hex');
 }
+
+/**
+ * The hash recorded in a run's HMAC'd 'executed' event for the redacted
+ * execution result stored on the row (result_hash). Evidence export includes
+ * the row's execution_result only when it still has this hash. Null if the
+ * value can't be canonicalized.
+ */
+export function resultHash(value: unknown): string | null {
+  try {
+    return createHash('sha256').update(canonicalize(value)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A connector failure message's MAC, for the HMAC'd failure event. The message
+ * itself stays out of the audit log (it is connector text, kept with the run
+ * and purged with it); the MAC proves the row's copy wasn't rewritten, and
+ * unlike a plain hash it can't be used to confirm a guessed message without
+ * the audit key. `key`: the audit key the event is written with.
+ */
+export function failureMessageMac(key: string, message: string): string {
+  return createHmac('sha256', key).update('pactra:failure_message:v1\0').update(message, 'utf8').digest('hex');
+}

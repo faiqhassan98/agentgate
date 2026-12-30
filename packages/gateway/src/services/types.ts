@@ -19,6 +19,8 @@ export type ProposeResult =
   | { kind: 'idempotent'; status: State; correlationId: string; ttlExpiresAt?: Date }
   | { kind: 'idempotent_mismatch' }
   | { kind: 'idempotent_mismatch_capped' }
+  /** The run already stored under this key can't be proven from its audit events (AUDIT_PROOF_FAILED). */
+  | { kind: 'idempotent_unverified' }
   | { kind: 'conflict'; reason: ReasonCode }
   | { kind: 'tool_not_found' }
   | { kind: 'payload_invalid' }
@@ -34,7 +36,9 @@ export interface GetStatusInput {
 
 export type GetStatusResult =
   | { kind: 'found'; status: string; correlationId: string; ttlExpiresAt: Date | null; approved: boolean; quorumThreshold?: number; votesSoFar?: number }
-  | { kind: 'not_found' };
+  | { kind: 'not_found' }
+  /** The run can't be proven from its HMAC-verified audit events (AUDIT_PROOF_FAILED). */
+  | { kind: 'unverified' };
 
 export interface GetDetailInput {
   correlationId: string;
@@ -46,7 +50,9 @@ export type GetDetailResult =
   | { kind: 'not_found' }
   | { kind: 'integrity_failed' }
   | { kind: 'decrypt_error' }
-  | { kind: 'audit_error' };
+  | { kind: 'audit_error' }
+  /** The run can't be proven, or its row disagrees with its audit events (AUDIT_PROOF_FAILED). */
+  | { kind: 'unverified' };
 
 export interface ApproveInput {
   approverId: string;
@@ -66,7 +72,9 @@ export type ApproveResult =
   | { kind: 'not_found' }
   | { kind: 'integrity_failed' }
   | { kind: 'catalog_changed' }
-  | { kind: 'outcome_unknown' };
+  | { kind: 'outcome_unknown' }
+  /** The run can't be proven, or its row disagrees with its audit events (AUDIT_PROOF_FAILED): nothing decided. */
+  | { kind: 'unverified' };
 
 export interface RejectInput {
   approverId: string;
@@ -78,7 +86,9 @@ export interface RejectInput {
 export type RejectResult =
   | { kind: 'rejected' }
   | { kind: 'conflict'; reason: ReasonCode }
-  | { kind: 'not_found' };
+  | { kind: 'not_found' }
+  /** The run can't be proven, or its row disagrees with its audit events (AUDIT_PROOF_FAILED): nothing decided. */
+  | { kind: 'unverified' };
 
 // ---- Agent run result ---------------------------------------------------------
 
@@ -89,9 +99,13 @@ export type GetRunResultResult =
       reasonCode?: string;
       rejectionNote?: string;
       receipt?: StoredReceipt;
+      /** Stored receipts exist for the decision, but none has a valid signature (RECEIPT_INVALID). */
+      receiptInvalid?: true;
       /** Raw tool output; only for executed runs, only to the owning agent, only until it expires. */
       output?: unknown;
       outputUnavailable?: 'expired' | 'too_large' | 'not_stored';
       failure?: { statusCode?: number; message: string };
     }
-  | { kind: 'not_found' };
+  | { kind: 'not_found' }
+  /** The run can't be proven from its HMAC-verified audit events (AUDIT_PROOF_FAILED). */
+  | { kind: 'unverified' };

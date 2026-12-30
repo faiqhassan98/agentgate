@@ -42,7 +42,10 @@ const BLOCK_TEXT: Record<string, string> = {
  *  QUORUM_NOT_MET              failed        executor: votes re-counted below quorum at execution time
  *  IDEMPOTENCY_KEY_PAYLOAD_MISMATCH idempotency_mismatch  ActionService: key reused with another payload
  *  IDEMPOTENCY_MISMATCH_CAP    idempotency_mismatch_capped ActionService: 10 mismatches / actor / 5 min
+ *  AUDIT_PROOF_FAILED          failed        executor: the audit log doesn't prove the run was authorised (also an API answer)
+ *  EXECUTION_WINDOW_EXPIRED    failed        executor: the approval or auto-allow was too old to act on
  *  PAYLOAD_INTEGRITY_FAILED    (API response and log only today; never in audit metadata)
+ *  RECEIPT_INVALID             (API answer only: a stored receipt's signature doesn't verify)
  * PAYLOAD_HASH_MISMATCH and the executor's BLOCKED_* failures depend on the
  * event, so they're handled in reasonText.
  */
@@ -61,6 +64,11 @@ const OTHER_TEXT: Record<string, string> = {
   IDEMPOTENCY_MISMATCH_CAP:
     'The agent sent 10 or more mismatched idempotency-key requests in 5 minutes, so it’s being refused for now.',
   PAYLOAD_INTEGRITY_FAILED: 'The stored payload failed its integrity check, so it can’t be shown or approved.',
+  AUDIT_PROOF_FAILED:
+    'Right before running, the gateway couldn’t prove from its audit log that this exact run was authorised, so it didn’t run.',
+  EXECUTION_WINDOW_EXPIRED:
+    'Its approval (or automatic allow) was too old by the time it was about to run, so it didn’t run. Propose it again if it’s still needed.',
+  RECEIPT_INVALID: 'A stored receipt for this decision doesn’t carry a valid signature from the gateway, so it isn’t shown.',
 };
 
 /** Same code, different event: the executor re-checks right before running. */

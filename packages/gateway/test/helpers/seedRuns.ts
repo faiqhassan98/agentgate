@@ -16,7 +16,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { KeyRing } from '@gateway/config';
 import type { Clock } from '@gateway/clock';
 import { appendAuditEvent } from '@gateway/audit/writer';
-import { bindingHash } from '@gateway/audit/canonical';
+import { bindingHash, resultHash } from '@gateway/audit/canonical';
 import { encryptPayload, makeAad } from '@gateway/crypto/payload';
 import { applyEventTx } from '@gateway/state-machine/repository';
 import { ReasonCode } from '@gateway/errors/codes';
@@ -144,6 +144,39 @@ export async function seedRun(pool: Pool, config: SeedConfig, opts: SeedRunOpts)
     const r = await seedRunTx(c, config, opts);
     await c.query('COMMIT');
     return r;
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    c.release();
+  }
+}
+
+/**
+ * Takes an approved (or executing) run through execution as the executor records it
+ * (start_execution if approved, then execution_succeeded carrying the stored result's
+ * hash, then the result itself), in one transaction. Since Stage 2 the read
+ * paths take a run's state from its audit events, so a state set with a bare
+ * UPDATE is not one the gateway reports.
+ */
+export async function executeRun(pool: Pool, config: SeedConfig, correlationId: string, result: unknown = {}): Promise<void> {
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    const { rows } = await c.query<{ id: string; payload_hash: string; current_state: string }>(
+      'SELECT id, payload_hash, current_state FROM action_runs WHERE correlation_id = $1', [correlationId]);
+    if (!rows[0]) throw new Error('executeRun: no such run');
+    const { id: runId, payload_hash: payloadHash } = rows[0];
+    if (rows[0].current_state === 'approved') {
+      const start = await applyEventTx(c, runId, { type: 'start_execution', payloadHash }, config);
+      if (!start.ok) throw new Error(`executeRun: start_execution failed (${start.reason})`);
+    }
+    const hash = resultHash(result);
+    const done = await applyEventTx(c, runId, { type: 'execution_succeeded' }, config,
+      { source: 'executor', ...(hash !== null ? { result_hash: hash } : {}) });
+    if (!done.ok) throw new Error(`executeRun: execution_succeeded failed (${done.reason})`);
+    await c.query('UPDATE action_runs SET execution_result = $1 WHERE id = $2', [JSON.stringify(result), runId]);
+    await c.query('COMMIT');
   } catch (err) {
     await c.query('ROLLBACK').catch(() => undefined);
     throw err;

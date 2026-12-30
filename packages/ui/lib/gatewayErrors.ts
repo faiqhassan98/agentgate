@@ -22,6 +22,22 @@ export function meansNoLongerPending(code: string | null): boolean {
   return code !== null && NO_LONGER_PENDING.has(code);
 }
 
+/**
+ * AUDIT_PROOF_FAILED: the gateway can't prove the run from its HMAC-verified
+ * audit log (a row written outside the gateway, or one that disagrees with
+ * the log). Nothing is decided on it, and it is never shown as genuine.
+ */
+export const AUDIT_PROOF_TEXT =
+  'This run can’t be verified against the audit log, so nothing was decided. Don’t act on it; tell your administrator.';
+
+export function isAuditProofFailed(error: unknown): boolean {
+  return error instanceof FetchError && error.code === 'AUDIT_PROOF_FAILED';
+}
+
+/** RECEIPT_INVALID: stored receipts exist, but none carries a valid signature from the gateway. */
+export const RECEIPT_INVALID_TEXT =
+  'The stored receipt for this decision doesn’t carry a valid signature from the gateway, so it isn’t shown. Tell your administrator.';
+
 /** The gateway refused the UI's own credentials (its 401, passed on by the proxy as 502 GATEWAY_AUTH_FAILED). */
 export const GATEWAY_AUTH_TEXT = 'The gateway didn’t accept the UI’s credentials, so nothing was decided. Check APPROVER_TOKEN in the UI’s settings.';
 
@@ -33,6 +49,7 @@ const ACTION_ERROR_TEXT: Record<string, string> = {
   SELF_APPROVAL_FORBIDDEN: "You can’t approve a request made under your own identity.",
   DUPLICATE_VOTE: "You’ve already voted on this run.",
   OUTCOME_UNKNOWN: "This run’s outcome is unknown and needs an operator to resolve it.",
+  AUDIT_PROOF_FAILED: AUDIT_PROOF_TEXT,
   NOT_FOUND: 'This run is no longer pending.',
   STATE_CONFLICT: 'This run is no longer pending.',
   INVALID_TRANSITION: 'This run is no longer pending.',

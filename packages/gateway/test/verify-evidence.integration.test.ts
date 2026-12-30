@@ -27,7 +27,7 @@ import { runVerifyEvidence } from '../src/cli/verify-evidence';
 import { signBundle } from '../src/services/EvidenceService';
 import type { EvidenceBundle } from '../src/services/EvidenceService';
 import { testDatabaseUrl } from './helpers/testDb';
-import { seedRun } from './helpers/seedRuns';
+import { executeRun, seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 const DIST_CLI = join(__dirname, '../dist/cli/verify-evidence.js');
@@ -257,14 +257,7 @@ async function createApprovedRun(): Promise<{ correlationId: string }> {
   await new Promise(r => setTimeout(r, 150));
 
   // approved is not terminal; walk through legal transitions: approved -> executing -> executed
-  await pool!.query(
-    `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
-    [correlationId],
-  );
-  await pool!.query(
-    `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
-    [correlationId],
-  );
+  await executeRun(pool!, config, correlationId); // with its audit events: the chain is what reports the state
 
   return { correlationId };
 }
@@ -633,16 +626,9 @@ describe('runVerifyEvidence — concurrent interleaved runs', () => {
       .send({ binding_hash: hash });
     expect(approveRes.status).toBe(200);
 
-    // Walk run A to executed (SQL update — no audit events written here)
+    // Walk run A to executed (start_execution and execution_succeeded events)
     await new Promise(r => setTimeout(r, 150));
-    await pool!.query(
-      `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
-      [corrA],
-    );
-    await pool!.query(
-      `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
-      [corrA],
-    );
+    await executeRun(pool!, config, corrA); // with its audit events: the chain is what reports the state
 
     // Export run A's evidence — it's now terminal
     const evidRes = await request(makeApp())
@@ -655,8 +641,8 @@ describe('runVerifyEvidence — concurrent interleaved runs', () => {
 
     // Window should contain run B's interleaved events (more events than run A's own)
     expect(runA.audit_events.length).toBeGreaterThan(runA.run_seq_nos.length);
-    // run A owns 3 events (proposed, escalated, approved) with gaps in between
-    expect(runA.run_seq_nos.length).toBe(3);
+    // run A owns 5 events (proposed, escalated, approved, executing, executed) with gaps in between
+    expect(runA.run_seq_nos.length).toBe(5);
 
     // Verify should pass — no false CHAIN_GAP from B's interleaved events
     const result = runVerifyEvidence({ bundleFile: writeBundleFile(bundle), keyFile, trustEmbedded: false });
@@ -689,14 +675,7 @@ describe('runVerifyEvidence — concurrent interleaved runs', () => {
     expect(approveRes.status).toBe(200);
 
     await new Promise(r => setTimeout(r, 150));
-    await pool!.query(
-      `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
-      [corrA2],
-    );
-    await pool!.query(
-      `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
-      [corrA2],
-    );
+    await executeRun(pool!, config, corrA2); // with its audit events: the chain is what reports the state
 
     const evidRes = await request(makeApp())
       .get(`/actions/${corrA2}/evidence`)

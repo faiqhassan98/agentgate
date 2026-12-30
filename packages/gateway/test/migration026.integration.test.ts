@@ -288,20 +288,20 @@ describe('approval_receipts', () => {
       [run.correlationId, JSON.stringify(json)])).rejects.toThrow(/row and its receipt_json disagree/);
   });
 
-  it('one receipt per decision event, even with every trigger off (unique index)', async () => {
+  // Migration 026 made this one receipt per decision (unique index). Migration 027
+  // drops that on purpose: the login could fill the one slot with junk before the
+  // genuine receipt was written. Now any number of rows may name a decision and
+  // the one whose signature verifies counts; each row is still tied to the
+  // decision event by the insert trigger (tests above and test/migration027).
+  it('since migration 027: a second row for one decision is accepted, and still only for that decision', async () => {
     const a = await seed('approved');
     const b = await seed('approved');
     const d = await decisionOf(a.id);
     await insertReceipt(app, a.correlationId, d.seq, d.hash);
-    const c = await admin.connect();
-    try {
-      await c.query('BEGIN');
-      await c.query('SET LOCAL session_replication_role = replica');
-      await expect(insertReceipt(c as unknown as Pool, b.correlationId, d.seq, d.hash)).rejects.toMatchObject({ code: '23505' });
-    } finally {
-      await c.query('ROLLBACK');
-      c.release();
-    }
+    await insertReceipt(app, a.correlationId, d.seq, d.hash);
+    const { rows } = await admin.query<{ n: string }>('SELECT count(*) AS n FROM approval_receipts WHERE decision_seq_no = $1', [d.seq]);
+    expect(Number(rows[0]!.n)).toBe(2);
+    await expect(insertReceipt(app, b.correlationId, d.seq, d.hash)).rejects.toThrow(/for another correlation_id/);
   });
 });
 

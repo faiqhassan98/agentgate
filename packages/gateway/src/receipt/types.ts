@@ -26,13 +26,16 @@ export interface ApprovalReceipt {
    * Set only on a repaired receipt for a decision whose audit event carries no
    * receipt marker (an operator backfill): the receipt fields that no
    * HMAC-chained audit event records, so they were copied from the run's row
-   * and are not proven. Always ['quorum_threshold', 'ttl_expires_at'] today.
+   * and are not proven: ['quorum_threshold', 'ttl_expires_at']. A backfill of
+   * a decision from before correlation binding (migration 026; repair-receipts
+   * --include-legacy) also lists 'correlation_id': its audit events don't name
+   * the run's correlation_id, so that was taken from the run's row.
    */
   unverified?: UnverifiedReceiptField[];
 }
 
 /** Receipt fields a backfilled receipt may carry without proof. */
-export type UnverifiedReceiptField = 'quorum_threshold' | 'ttl_expires_at';
+export type UnverifiedReceiptField = 'correlation_id' | 'quorum_threshold' | 'ttl_expires_at';
 
 /**
  * Written into the metadata of every approved/rejected audit event made while

@@ -19,8 +19,10 @@
  * and a junk row can't make a genuine event say something else. verify-chain
  * still reports the junk row.
  *
- * Used by the executor (immediately before any connector call), receipt repair
- * and (later) the approval and read paths: one implementation.
+ * Used by the executor (immediately before any connector call), receipt repair,
+ * the approval paths (approve, reject, votes, Slack) and the read paths (agent
+ * status, run result, approval screens, receipts, evidence export): one
+ * implementation.
  */
 import type { Pool, PoolClient } from 'pg';
 import type { KeyRing } from '../config';
@@ -310,23 +312,33 @@ export interface ProvenProposal {
 /**
  * Proves a run's proposal from its verified events (call keepValid first).
  * Everything the row says must match the one verified 'proposed' event.
+ *
+ * With `mismatches` (read paths and receipt repair: the chain wins), a row
+ * field that differs from the event is recorded there instead of refused, and
+ * the event's value is returned. The run's identity is always strict: the
+ * event must be this run's (id), and name the row's correlation_id when bound
+ * (otherwise the events belong to another run than the one asked for).
  */
-export function proveProposal(row: RunRow, verified: readonly ChainedEvent[], cutoff: number): ProvenProposal {
+export function proveProposal(row: RunRow, verified: readonly ChainedEvent[], cutoff: number, mismatches?: string[]): ProvenProposal {
   const proposals = verified.filter(e => e.eventType === 'proposed');
   if (proposals.length !== 1) refuse('proposed_event', `the run has ${proposals.length} verified proposed events`);
   const p = proposals[0]!;
   if (p.actionRunId !== row.id) refuse('proposed_event', 'the proposed event belongs to another run');
   const pm = metaOf(p);
-  if (row.actor_id !== p.actorId) refuse('proposed_event', 'the run row proposer differs from the proposed event');
-  if (row.idempotency_key !== pm['idempotency_key']) refuse('proposed_event', 'the run row idempotency key differs from the proposed event');
-  if (row.tool_name !== p.toolName) refuse('tool_name', 'the run row tool differs from the proposed event');
-  if (row.payload_hash !== p.payloadHash) refuse('payload_hash', 'the run row payload hash differs from the proposed event');
-  if (pm['action_class'] !== undefined && pm['action_class'] !== row.action_class) refuse('proposed_event', 'the run row action class differs from the proposed event');
-  if (pm['risk_tier'] !== undefined && pm['risk_tier'] !== Number(row.risk_tier)) refuse('proposed_event', 'the run row risk tier differs from the proposed event');
+  const differ = (check: ProofCheck, field: string, detail: string): void => {
+    if (mismatches) mismatches.push(field);
+    else refuse(check, detail);
+  };
+  if (row.actor_id !== p.actorId) differ('proposed_event', 'actor_id', 'the run row proposer differs from the proposed event');
+  if (row.idempotency_key !== pm['idempotency_key']) differ('proposed_event', 'idempotency_key', 'the run row idempotency key differs from the proposed event');
+  if (row.tool_name !== p.toolName) differ('tool_name', 'tool_name', 'the run row tool differs from the proposed event');
+  if (row.payload_hash !== p.payloadHash) differ('payload_hash', 'payload_hash', 'the run row payload hash differs from the proposed event');
+  if (pm['action_class'] !== undefined && pm['action_class'] !== row.action_class) differ('proposed_event', 'action_class', 'the run row action class differs from the proposed event');
+  if (pm['risk_tier'] !== undefined && pm['risk_tier'] !== Number(row.risk_tier)) differ('proposed_event', 'risk_tier', 'the run row risk tier differs from the proposed event');
   const pcv = pm['catalog_version'];
   if (pcv !== undefined && typeof pcv !== 'string') refuse('catalog_version', 'the proposed event has an invalid catalog_version');
   const catalogVersion = pcv ?? null;
-  if (row.catalog_version !== catalogVersion) refuse('catalog_version', 'the run row catalog version differs from the proposed event');
+  if (row.catalog_version !== catalogVersion) differ('catalog_version', 'catalog_version', 'the run row catalog version differs from the proposed event');
 
   const bound = p.seqNo > cutoff;
   const cid = pm['correlation_id'];
@@ -340,15 +352,19 @@ export function proveProposal(row: RunRow, verified: readonly ChainedEvent[], cu
     const q = pm['quorum_threshold'];
     if (typeof ttl !== 'string' || Number.isNaN(Date.parse(ttl))) refuse('ttl', 'the proposed event has no TTL');
     if (typeof q !== 'number' || !Number.isInteger(q) || q < 1) refuse('quorum_threshold', 'the proposed event has no quorum threshold');
-    if (iso(row.ttl_expires_at) !== new Date(ttl).toISOString()) refuse('ttl', 'the run row TTL differs from the proposed event');
-    if (quorumThreshold !== q) refuse('quorum_threshold', 'the run row quorum threshold differs from the proposed event');
+    if (iso(row.ttl_expires_at) !== new Date(ttl).toISOString()) differ('ttl', 'ttl_expires_at', 'the run row TTL differs from the proposed event');
+    if (quorumThreshold !== q) differ('quorum_threshold', 'quorum_threshold', 'the run row quorum threshold differs from the proposed event');
     ttlExpiresAt = new Date(ttl);
     quorumThreshold = q;
   }
+  const ac = pm['action_class'];
+  const rt = pm['risk_tier'];
   return {
     event: p, runId: row.id, correlationId: row.correlation_id, actorId: p.actorId,
-    idempotencyKey: String(pm['idempotency_key']), toolName: p.toolName, actionClass: row.action_class,
-    riskTier: Number(row.risk_tier), catalogVersion, payloadHash: p.payloadHash,
+    idempotencyKey: String(pm['idempotency_key']), toolName: p.toolName,
+    actionClass: typeof ac === 'string' ? ac : row.action_class,
+    riskTier: typeof rt === 'number' ? rt : Number(row.risk_tier),
+    catalogVersion, payloadHash: p.payloadHash,
     ttlExpiresAt, quorumThreshold, legacy: !bound,
   };
 }
@@ -361,6 +377,107 @@ export function requireCorrelation(verified: readonly ChainedEvent[], correlatio
       refuse('correlation_id', `audit event #${e.seqNo} names another correlation_id than the run row`);
     }
   }
+}
+
+// ── What a run is, by its chain (read paths) ─────────────────────────────────
+
+/** A run row as read paths load it. */
+export interface ViewRow extends RunRow { current_state: string; approved_by: string | null }
+
+export const VIEW_ROW_COLUMNS = `${RUN_ROW_COLUMNS}, current_state, approved_by`;
+
+/** A run as its verified events describe it. Every field here is proven; the row is only the index. */
+export interface RunView {
+  proposal: ProvenProposal;
+  verified: ChainedEvent[];
+  /** The state the verified lifecycle ends in. */
+  state: State;
+  /** The verified transition events, in order (first: proposed). */
+  steps: ChainedEvent[];
+  /** The last transition: its metadata.reason is the run's reason code. */
+  last: ChainedEvent;
+  /** The approval step, if the run was approved. */
+  approved: ChainedEvent | null;
+  /** The rejection step, if any (by an approver, or the third binding-hash mismatch). */
+  rejected: ChainedEvent | null;
+  /** The human decision: the approval, or a rejection by an approver (REJECTED_BY_APPROVER). */
+  decision: ChainedEvent | null;
+  /**
+   * Verified quorum votes cast while the run was pending (before the decision,
+   * if any): one per approver (the first), for the proposed payload, never the proposer.
+   */
+  votes: ChainedEvent[];
+  /** Verified binding-hash mismatch strikes while the run was pending. */
+  strikes: ChainedEvent[];
+  /** Row fields that differ from the chain. The chain wins; report with reportRowMismatch. */
+  mismatches: string[];
+}
+
+/**
+ * The run as its verified events describe it (call with every event of the
+ * run, e.g. loadRunEvents). Refuses when the run can't be proven at all: no
+ * single verified proposal of this run, an event for another correlation_id,
+ * or verified events that don't form a legal lifecycle. Pure apart from
+ * alerts about unverified events (the chain's own neighbours aren't checked
+ * here: read paths only report).
+ */
+export function viewRun(chain: ChainProof, row: ViewRow, all: readonly ChainedEvent[], cutoff: number): RunView {
+  const verified = chain.keepValid([...all]);
+  const mismatches: string[] = [];
+  const proposal = proveProposal(row, verified, cutoff, mismatches);
+  requireCorrelation(verified, row.correlation_id, cutoff);
+  const life = lifecycleOf(verified);
+  if (!life.ok) refuse('lifecycle', life.why);
+  if (row.current_state !== life.state) mismatches.push('current_state');
+
+  const approved = life.steps.find(e => e.eventType === 'approved') ?? null;
+  const rejected = life.steps.find(e => e.eventType === 'rejected') ?? null;
+  const decision = approved
+    ?? (rejected && metaOf(rejected)['reason'] === ReasonCode.REJECTED_BY_APPROVER ? rejected : null);
+  if ((row.approved_by ?? null) !== (approved?.actorId ?? null)) mismatches.push('approved_by');
+
+  const escalated = life.steps.find(e => e.eventType === 'escalated');
+  const end = (approved ?? rejected ?? life.steps.find(e => e.eventType === 'expired' || e.eventType === 'failed'))?.seqNo ?? Infinity;
+  const pending = (e: ChainedEvent) => escalated !== undefined && e.seqNo > escalated.seqNo && e.seqNo < end;
+  const votes: ChainedEvent[] = [];
+  for (const v of verified) {
+    if (v.eventType !== 'quorum_vote' || !pending(v)) continue;
+    if (metaOf(v)['approver_id'] !== v.actorId || v.payloadHash !== proposal.payloadHash || v.actorId === proposal.actorId) continue;
+    if (votes.some(x => x.actorId === v.actorId)) continue;
+    votes.push(v);
+  }
+  // The approval that completed a quorum is the last vote's approver's: it counts as a vote too
+  // only through its quorum_vote event, which comes before it.
+  const strikes = verified.filter(e => e.eventType === 'approval_hash_mismatch' && pending(e));
+
+  return {
+    proposal, verified, state: life.state, steps: life.steps, last: life.steps[life.steps.length - 1]!,
+    approved, rejected, decision, votes, strikes, mismatches,
+  };
+}
+
+/** Loads a run's events and the cutoff, and views it. Refusals become { ok: false }. */
+export async function loadRunView(db: Queryable, keys: KeyRing<string>, row: ViewRow, site: string): Promise<Proof<RunView>> {
+  const chain = new ChainProof(db, keys, { step: site, runId: row.id });
+  const [cutoff, all] = await Promise.all([loadBindingCutoff(db), loadRunEvents(db, row.id)]);
+  return attempt(async () => viewRun(chain, row, all, cutoff));
+}
+
+/**
+ * Security alerts for read paths: the run row disagrees with its chain (the
+ * chain's values are used), or the run can't be proven (nothing is served for it).
+ */
+export function reportRowMismatch(site: string, row: { id: string; correlation_id: string }, fields: readonly string[]): void {
+  if (fields.length === 0) return;
+  alertOnce(`m:${row.id}:${fields.join(',')}`, {
+    step: 'run_row_mismatch', site, runId: row.id, correlationId: row.correlation_id, fields: [...fields],
+  }, 'the run row differs from its HMAC-verified audit events; the audit events are used (the row was changed outside the gateway)');
+}
+
+export function reportUnproven(site: string, row: { id: string; correlation_id: string }, check: ProofCheck, detail: string): void {
+  alertOnce(`p:${row.id}:${check}`, {
+    step: 'run_unproven', site, runId: row.id, correlationId: row.correlation_id, check, detail,
+  }, 'a run could not be proven from its HMAC-verified audit events; it is not served or acted on (AUDIT_PROOF_FAILED)');
 }
 
 // ── Approvals ────────────────────────────────────────────────────────────────

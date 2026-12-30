@@ -9,7 +9,7 @@ import { assertOk, FetchError, fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
 import { cn } from '@/lib/cn';
 import { focusEl, focusIsLost } from '@/lib/focus';
-import { isGatewayUnreachable } from '@/lib/gatewayErrors';
+import { AUDIT_PROOF_TEXT, RECEIPT_INVALID_TEXT, isGatewayUnreachable } from '@/lib/gatewayErrors';
 import { keyFingerprint } from '@/lib/keyFingerprint';
 import { UNVERIFIED_FIELD_LABEL, isStoredReceipt, receiptOrigin, verifyReceipt, type CheckStatus, type Overall, type RunFacts, type StoredReceipt, type VerifyResult } from '@/lib/receiptVerify';
 import type { RunAuditEvent } from '@/lib/runAudit';
@@ -66,6 +66,8 @@ function errorText(err: unknown): string {
   if (err instanceof FetchError && err.code === 'GATEWAY_AUTH_FAILED') return 'The gateway didn’t accept the UI’s credentials, so the receipt can’t be loaded. Check APPROVER_TOKEN in the UI’s settings.';
   if (err instanceof FetchError && err.status === 429) return 'The gateway is busy, so the receipt wasn’t loaded. Try again in a moment.';
   if (isGatewayUnreachable(err)) return 'Can’t reach the gateway, so the receipt can’t be loaded.';
+  if (err instanceof FetchError && err.code === 'RECEIPT_INVALID') return RECEIPT_INVALID_TEXT;
+  if (err instanceof FetchError && err.code === 'AUDIT_PROOF_FAILED') return AUDIT_PROOF_TEXT;
   if (err instanceof FetchError) return `Couldn’t load the receipt (${err.code ?? `HTTP ${err.status}`}).`;
   return 'Couldn’t load the receipt.';
 }

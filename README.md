@@ -337,16 +337,18 @@ GET /actions/:correlationId/result     (agent token)
 
 Returns the outcome of a run to the agent that proposed it. Only the proposing agent can read it:
 any other agent token gets `404 NOT_FOUND` (same as an unknown id), and a non-agent token gets `403`.
+Everything returned is read from the run's HMAC-verified audit events, not the row alone; a run the
+audit log can't prove answers `409 AUDIT_PROOF_FAILED`.
 
 | Field | Present when |
 |---|---|
 | `state` | Always. The run's current state; may be non-terminal (e.g. `pending_approval`), so poll until terminal. |
 | `reason_code` | The run's latest state transition carries a reason code (e.g. `BLOCKED_*`, `REJECTED_BY_APPROVER`, `PAYLOAD_HASH_MISMATCH`). |
 | `rejection_note` | The run was rejected and the approver left a note. |
-| `receipt` | A signed receipt exists (`{ receipt, signature }`, see below). Requires receipt signing to be enabled; written just after approve/reject, so it can briefly lag the state. |
+| `receipt` | A signed receipt exists (`{ receipt, signature }`, see below). Requires receipt signing to be enabled; written in the approve/reject transaction. If rows name the decision but none has a valid signature, `receipt_invalid: true` instead. |
 | `output` | `state` is `executed` and the tool output is still stored. The connector's response, unredacted. |
 | `output_unavailable` | `state` is `executed` but there is no `output`: `expired` (past the retention window), `too_large` (over 256 KB canonical JSON, never stored), or `not_stored` (any other reason, e.g. the output could not be encrypted, or the run predates output storage). |
-| `failure` | The connector call failed: `{ status_code?, message }`. `status_code` is GitHub's HTTP status (absent for timeouts and network errors); `message` is GitHub's error message with control characters removed, cut to 300 characters. |
+| `failure` | The connector call failed: `{ status_code?, message }`. `status_code` is GitHub's HTTP status (absent for timeouts and network errors); `message` is GitHub's error message with control characters removed, cut to 300 characters. The message is kept with the run, not in the audit log; the audit event holds an HMAC of it, and a stored message that no longer matches is replaced by a notice. |
 
 The response is sent with `Cache-Control: no-store`.
 
@@ -397,7 +399,7 @@ Write actions get Approve and Reject buttons. Destructive actions get no Approve
 
 ## Verifiable approval receipts
 
-When receipt signing is configured, each approval or rejection (API, UI or Slack) produces a signed receipt stored in `approval_receipts`, written just after the decision. A run rejected for a third wrong binding hash gets none (see [Known limits](#known-limits)), and expired, blocked or auto-allowed runs have no decision to sign. Receipts use Ed25519 asymmetric signatures so they can be verified by any third party holding only the public key — no DB access or shared secret is required.
+When receipt signing is configured, each approval or rejection (API, UI or Slack) produces a signed receipt stored in `approval_receipts`, written in the decision's own transaction. A run rejected for a third wrong binding hash gets none (see [Known limits](#known-limits)), and expired, blocked or auto-allowed runs have no decision to sign. Receipts use Ed25519 asymmetric signatures so they can be verified by any third party holding only the public key — no DB access or shared secret is required.
 
 ### Enabling receipt signing
 
@@ -449,7 +451,7 @@ Never delete old entries from `RECEIPT_SIGNING_KEYS`. To rotate, generate a new 
 
 ### Receipt write failures
 
-If the DB insert or signing step fails after a successful approve/reject, the approval is **not** rolled back. The failure is logged and recorded as a `receipt_write_failed` audit event in the tamper-evident chain. The gateway creates missing receipts by itself, at startup and on every sweeper cycle. It covers decisions from the last 7 days that are at least 2 minutes old, and signs only what it can prove from the HMAC-chained audit log: the decision, the proposal, the votes, the approver's identity, and the TTL and quorum threshold recorded in the decision event. Anything it can't prove is refused and logged as a security error (`receipt_repair_refused`). A repaired receipt carries `repaired_at` inside its signed content, and `verify-receipt`, `verify-evidence`, the API and the UI all show it.
+If the DB insert or signing step fails, the approval is **not** rolled back: the receipt insert is undone on its own (a savepoint), and the failure is logged and recorded as a `receipt_write_failed` audit event in the same transaction. A stored receipt counts only if its signature verifies with the gateway's keys; rows that don't (the database login can insert them) are ignored and logged as `receipt_invalid`. The gateway creates missing receipts by itself, at startup and on every sweeper cycle. It covers decisions from the last 7 days that are at least 2 minutes old, and signs only what it can prove from the HMAC-chained audit log: the decision, the proposal, the votes, the approver's identity, and the TTL and quorum threshold recorded in the decision event. Anything it can't prove is refused and logged as a security error (`receipt_repair_refused`). A repaired receipt carries `repaired_at` inside its signed content, and `verify-receipt`, `verify-evidence`, the API and the UI all show it.
 
 Decisions made while signing was off are never repaired automatically. An operator can backfill them with `npm run repair-receipts -- --dry-run --since <time> --include-unmarked`, then the same command with `--confirm` instead of `--dry-run`. Such receipts list the fields the audit log can't prove in a signed `unverified` field. See "Missing approval receipts" in `docs/operations.md`, including what repair can't detect.
 

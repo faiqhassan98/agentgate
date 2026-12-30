@@ -16,7 +16,7 @@ import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
 import { randomUUID } from 'node:crypto';
 import { testDatabaseUrl } from './helpers/testDb';
-import { seedRun } from './helpers/seedRuns';
+import { executeRun, seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -204,14 +204,7 @@ describe('GET /actions/:correlation_id/evidence', () => {
     await new Promise(r => setTimeout(r, 100));
 
     // approved is not terminal; walk through legal transitions: approved -> executing -> executed
-    await pool.query(
-      `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
-      [correlationId],
-    );
-    await pool.query(
-      `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
-      [correlationId],
-    );
+    await executeRun(pool, config, correlationId); // with its audit events: the chain is what reports the state
 
     const res = await request(makeApp())
       .get(`/actions/${correlationId}/evidence`)

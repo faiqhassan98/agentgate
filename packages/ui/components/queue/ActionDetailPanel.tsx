@@ -19,7 +19,7 @@ import { TTLRing } from './TTLRing';
 import { ttlWindowMs, type QueueRun } from './RunRow';
 import { FetchError, fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
-import { actionErrorText, decisionUnconfirmed, meansNoLongerPending } from '@/lib/gatewayErrors';
+import { AUDIT_PROOF_TEXT, actionErrorText, decisionUnconfirmed, isAuditProofFailed, meansNoLongerPending } from '@/lib/gatewayErrors';
 import { isSessionEndAnswer, markSessionEnded, requestSignIn, setUnsentNote } from '@/lib/sessionEnd';
 import { useSessionEnd } from '@/lib/useSessionEnd';
 import { escalationText, readEscalation, readOutcome, type RunOutcome } from '@/lib/escalation';
@@ -263,7 +263,7 @@ export function sessionEndedRequestText(verb: 'Approve' | 'Reject'): string {
   return `Your session ended before this was sent. Nothing was ${verb === 'Approve' ? 'approved' : 'rejected'}.`;
 }
 
-const STOPPING_CODES = new Set(['APPROVAL_EXPIRED', 'PAYLOAD_HASH_MISMATCH', 'CATALOG_CHANGED', 'PAYLOAD_INTEGRITY_FAILED', 'OUTCOME_UNKNOWN']);
+const STOPPING_CODES = new Set(['APPROVAL_EXPIRED', 'PAYLOAD_HASH_MISMATCH', 'CATALOG_CHANGED', 'PAYLOAD_INTEGRITY_FAILED', 'OUTCOME_UNKNOWN', 'AUDIT_PROOF_FAILED']);
 
 export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOpen, onClose, returnFocus, onQueueChanged, refreshFailed = false }: Props) {
   const toast = useToast();
@@ -272,6 +272,8 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<unknown>(null);
+  /** The gateway can't prove this run from its audit log (AUDIT_PROOF_FAILED): never shown as genuine, never decided. */
+  const [unverified, setUnverified] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
 
   const [actionError, setActionError] = useState<{ text: string; code: string | null } | null>(null);
@@ -322,6 +324,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
   useEffect(() => {
     setLoading(true);
     setLoadError(null);
+    setUnverified(false);
     Promise.all([
       fetchJson<DetailResponse>(`/api/approval/${encodeURIComponent(run.correlation_id)}/detail`),
       fetchJson<CatalogResponse>('/api/catalog'),
@@ -331,6 +334,7 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
     }).catch((err: unknown) => {
       // Detail answers 404 for any run that isn't pending any more.
       if (err instanceof FetchError && err.status === 404) { setGoneByServer(true); onQueueChangedRef.current?.(); }
+      else if (isAuditProofFailed(err)) setUnverified(true);
       else setLoadError(err);
     }).finally(() => setLoading(false));
   }, [run.correlation_id, reloadKey]);
@@ -657,6 +661,12 @@ export function ActionDetailPanel({ run, timing = null, stillQueued = true, isOp
           </div>
         )}
         </div>
+
+        {!loading && !done && unverified && (
+          <div data-unverified-detail role="alert" className="rounded-lg border border-danger/25 bg-danger/10 p-4 text-sm font-medium text-fg">
+            {AUDIT_PROOF_TEXT}
+          </div>
+        )}
 
         {!loading && !done && loadError !== null && (
           <LoadError

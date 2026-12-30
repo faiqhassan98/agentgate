@@ -2,15 +2,22 @@ import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig } from '../config';
 import { logger } from '../logger';
 import { decryptPayload, makeAad, makeResultAad, rehashStoredPayload } from '../crypto/payload';
-import { bindingHash } from '../audit/canonical';
+import { timingSafeEqual } from 'node:crypto';
+import { bindingHash, failureMessageMac } from '../audit/canonical';
 import { appendAuditEvent } from '../audit/writer';
-import { applyEvent, applyEventTx } from '../state-machine/repository';
+import { applyEventTx } from '../state-machine/repository';
 import { ReasonCode } from '../errors/codes';
 import { withClient } from '../db/pool';
 import type { Clock } from '../clock';
 import { signReceipt } from '../receipt/signer';
-import type { ApprovalReceipt, DecisionReceiptMarker, StoredReceipt } from '../receipt/types';
-import { buildReceipt, fetchApproverIds, insertReceipt } from '../receipt/repair';
+import type { DecisionReceiptMarker, StoredReceipt } from '../receipt/types';
+import { buildReceipt, findReceipt, insertReceiptRow } from '../receipt/repair';
+import { TxAudit } from '../audit/TxAudit';
+import type { ChainedEvent } from '../audit/chain';
+import {
+  loadRunView, metaOf, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type RunView, type ViewRow,
+} from '../audit/proof';
+import { isUnavailableError } from '../db/pool';
 import type {
   ApproveInput, ApproveResult,
   GetDetailInput, GetDetailResult,
@@ -21,7 +28,11 @@ import type {
 
 export type GetReceiptResult =
   | { kind: 'found'; stored: StoredReceipt }
-  | { kind: 'not_found' };
+  | { kind: 'not_found' }
+  /** The run can't be proven from its audit events (AUDIT_PROOF_FAILED). */
+  | { kind: 'unverified' }
+  /** Stored rows name the decision, but none verifies with the gateway's receipt keys (RECEIPT_INVALID). */
+  | { kind: 'invalid' };
 
 export interface ApprovalService {
   getStatus(input: GetStatusInput): Promise<GetStatusResult>;
@@ -38,114 +49,119 @@ export function createApprovalService(
   clock?: Clock,
 ): ApprovalService {
   return {
-    getStatus: (input) => getStatus(pool, input),
+    getStatus: (input) => getStatus(pool, config, input),
     getDetail: (input) => getDetail(pool, config, input),
     approve:   (input) => approve(pool, config, clock, input),
     reject:    (input) => reject(pool, config, clock, input),
-    getReceipt: (correlationId) => getReceipt(pool, correlationId),
+    getReceipt: (correlationId) => getReceipt(pool, config, correlationId),
     getRunResult: (correlationId, actorId) => getRunResult(pool, config, correlationId, actorId),
   };
 }
 
-async function getStatus(pool: Pool, input: GetStatusInput): Promise<GetStatusResult> {
-  const { rows } = await pool.query<{
-    id: string; correlation_id: string; current_state: string;
-    ttl_expires_at: Date | null; approved_by: string | null;
-    quorum_threshold: number;
-  }>(
-    `SELECT id, correlation_id, current_state, ttl_expires_at, approved_by, quorum_threshold
-     FROM action_runs WHERE correlation_id = $1 AND actor_id = $2`,
+/*
+ * Every path here proves the run from its HMAC-verified audit events
+ * (src/audit/proof.ts, viewRun) before it shows or decides anything. The run
+ * row, quorum_votes and approval_receipts are written by a role an attacker
+ * may hold (the gateway's own database login), so they are only an index:
+ *  - a run with no verified proposal (or events that don't form a legal
+ *    lifecycle) is AUDIT_PROOF_FAILED: never shown as real, never decided;
+ *  - read paths use the chain's values where the row differs, and report it
+ *    (run_row_mismatch); decisions refuse (AUDIT_PROOF_FAILED);
+ *  - votes and binding-hash strikes are counted from verified events only;
+ *  - a stored receipt counts only if its signature verifies (findReceipt).
+ */
+
+/** The text for a failure recorded before the failure event carried the message's MAC. */
+export const LEGACY_FAILURE_MESSAGE = 'Connector call failed (details were not recorded in the audit log)';
+/** The text when the stored message no longer matches the MAC in its failure event. */
+export const ALTERED_FAILURE_MESSAGE = 'Connector call failed (the stored details do not match the audit log)';
+
+type Proven = { kind: 'proven'; view: RunView } | { kind: 'unverified' } | { kind: 'integrity_failed' };
+
+/**
+ * Row fields bound into the payload (binding hash and ciphertext AAD). A row
+ * that differs from its proposal here is answered PAYLOAD_INTEGRITY_FAILED, as
+ * before Stage 2; any other difference is AUDIT_PROOF_FAILED.
+ */
+const PAYLOAD_BOUND = new Set(['tool_name', 'payload_hash', 'catalog_version', 'actor_id', 'idempotency_key']);
+
+/** Proves a run; reports what doesn't hold. `strict`: a row that differs from its chain is refused too. */
+async function prove(db: Pool | PoolClient, config: GatewayConfig, row: ViewRow, site: string, strict: boolean): Promise<Proven> {
+  const v = await loadRunView(db, config.auditHmacKeys, row, site);
+  if (!v.ok) {
+    reportUnproven(site, row, v.check, v.detail);
+    return { kind: 'unverified' };
+  }
+  reportRowMismatch(site, row, v.value.mismatches);
+  if (strict && v.value.mismatches.length > 0) {
+    return v.value.mismatches.some(f => PAYLOAD_BOUND.has(f)) ? { kind: 'integrity_failed' } : { kind: 'unverified' };
+  }
+  return { kind: 'proven', view: v.value };
+}
+
+/** Read paths (not strict): only 'unverified' can come back. */
+const unverified = { kind: 'unverified' } as const;
+
+/** Two hex MACs, compared in constant time. */
+function macEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a, 'utf8');
+  const y = Buffer.from(b, 'utf8');
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+const voterIds = (view: RunView): string[] => view.votes.map(v => v.actorId);
+
+async function getStatus(pool: Pool, config: GatewayConfig, input: GetStatusInput): Promise<GetStatusResult> {
+  const { rows } = await pool.query<ViewRow>(
+    `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE correlation_id = $1 AND actor_id = $2`,
     [input.correlationId, input.actorId],
   );
   if (!rows[0]) return { kind: 'not_found' };
-  const r = rows[0];
-
-  let votesSoFar: number | undefined;
-  if (r.quorum_threshold > 1) {
-    const { rows: voteRows } = await pool.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
-      [r.id],
-    );
-    votesSoFar = Number(voteRows[0]!.cnt);
-  }
-
+  const p = await prove(pool, config, rows[0], 'agent_status', false);
+  if (p.kind !== 'proven') return unverified;
+  const { view } = p;
+  if (view.proposal.actorId !== input.actorId) return { kind: 'not_found' };
+  const q = view.proposal.quorumThreshold;
   return {
     kind: 'found',
-    status: r.current_state,
-    correlationId: r.correlation_id,
-    ttlExpiresAt: r.ttl_expires_at,
-    approved: r.approved_by !== null,
-    ...(r.quorum_threshold > 1 ? { quorumThreshold: r.quorum_threshold, votesSoFar } : {}),
+    status: view.state,
+    correlationId: view.proposal.correlationId,
+    ttlExpiresAt: view.proposal.ttlExpiresAt,
+    approved: view.approved !== null,
+    ...(q > 1 ? { quorumThreshold: q, votesSoFar: view.votes.length } : {}),
   };
 }
 
-async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<GetDetailResult> {
-  const txResult = await getDetailTx(pool, config, input);
-  if (txResult.kind !== 'found') return txResult;
-
-  // Phase 2: quorum vote read — plain pool query, fully outside the transaction.
-  // getDetailTx has already released its client before returning here.
-  // Destructure _runId out before returning — it's an internal carrier, not part of GetDetailResult.
-  const { _runId: runId, ...baseFound } = txResult;
-
-  if (txResult.quorumThreshold !== undefined && txResult.quorumThreshold > 1) {
-    const { rows: voteRows } = await pool.query<{ approver_id: string }>(
-      `SELECT approver_id FROM quorum_votes WHERE action_run_id = $1 ORDER BY voted_at ASC`,
-      [runId],
-    );
-    const votedApproverIds = voteRows.map(v => v.approver_id);
-    return {
-      ...baseFound,
-      votesSoFar: votedApproverIds.length,
-      votedApproverIds,
-      hasVoted: votedApproverIds.includes(input.approverId),
-    };
-  }
-
-  return baseFound;
+interface DetailRow extends ViewRow {
+  payload_encrypted: Buffer | null;
+  payload_key_id: string | null;
 }
 
-// getDetailTx returns `_runId` (the internal DB row id) so the outer function can
-// query quorum_votes without re-fetching the run.  It is stripped before the
-// result leaves getDetail().
-type DetailTxResult =
-  | (Extract<GetDetailResult, { kind: 'found' }> & { _runId: string })
-  | Exclude<GetDetailResult, { kind: 'found' }>;
-
-async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<DetailTxResult> {
+async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInput): Promise<GetDetailResult> {
   return withClient(pool, async (client: PoolClient) => {
     try {
       await client.query('BEGIN');
 
       // Lock the run row for the duration of the flood check + audit write.
-      const { rows } = await client.query<{
-        id: string; actor_id: string; idempotency_key: string;
-        payload_encrypted: Buffer | null;
-        payload_hash: string; payload_key_id: string | null;
-        tool_name: string; action_class: string; catalog_version: string | null;
-        ttl_expires_at: Date | null; current_state: string;
-        quorum_threshold: number;
-      }>(
-        `SELECT id, actor_id, idempotency_key, payload_encrypted, payload_hash, payload_key_id,
-                tool_name, action_class, catalog_version, ttl_expires_at, current_state,
-                quorum_threshold
+      const { rows } = await client.query<DetailRow>(
+        `SELECT ${VIEW_ROW_COLUMNS}, payload_encrypted, payload_key_id
          FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
         [input.correlationId],
       );
-      if (!rows[0]) {
-        await client.query('ROLLBACK');
-        return { kind: 'not_found' };
-      }
       const r = rows[0];
+      if (!r || r.current_state !== 'pending_approval' || !r.payload_encrypted) {
+        await client.query('ROLLBACK');
+        return { kind: 'not_found' };
+      }
 
-      if (r.current_state !== 'pending_approval') {
+      // Only a run the chain proves pending is shown for a decision.
+      const p = await prove(client, config, r, 'approval_detail', true);
+      if (p.kind !== 'proven') {
         await client.query('ROLLBACK');
-        return { kind: 'not_found' };
+        return p;
       }
-      if (!r.payload_encrypted) {
-        await client.query('ROLLBACK');
-        return { kind: 'not_found' };
-      }
+      const { view } = p;
+      const prop = view.proposal;
 
       // Known scaling boundary: the FOR UPDATE lock on the action_runs row is held across
       // the appendAuditEvent call, which acquires the audit_chain_head lock.  Under heavy
@@ -155,10 +171,10 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
       try {
         await appendAuditEvent(client, {
           actionRunId: r.id,
-          correlationId: input.correlationId,
+          correlationId: prop.correlationId,
           eventType: 'detail_viewed',
           actorId: input.approverId,
-          toolName: r.tool_name,
+          toolName: prop.toolName,
           // No payload is exposed by this event; use all-zeros as a neutral sentinel
           // that satisfies the '^[0-9a-f]{64}$' DB constraint.
           payloadHash: '0'.repeat(64),
@@ -170,10 +186,9 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
         return { kind: 'audit_error' };
       }
 
-      const catalogVersion = r.catalog_version ?? null;
       let plaintext: string;
       try {
-        const aad = makeAad(r.actor_id, r.idempotency_key, r.tool_name, catalogVersion);
+        const aad = makeAad(prop.actorId, prop.idempotencyKey, prop.toolName, prop.catalogVersion);
         const keyId = r.payload_key_id ?? config.payloadKeys.activeKeyId;
         plaintext = decryptPayload(config.payloadKeys, keyId, r.payload_encrypted, aad);
       } catch (err) {
@@ -191,24 +206,29 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
         return { kind: 'decrypt_error' };
       }
 
-      if (bindingHash(r.tool_name, catalogVersion, payload) !== r.payload_hash) {
+      if (bindingHash(prop.toolName, prop.catalogVersion, payload) !== prop.payloadHash) {
         logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED');
         try { await client.query('ROLLBACK'); } catch { /* ignore */ }
         return { kind: 'integrity_failed' };
       }
 
       await client.query('COMMIT');
+      const voted = voterIds(view);
       return {
         kind: 'found',
-        _runId: r.id,
         payload,
-        bindingHash: r.payload_hash,
-        catalogVersion,
-        toolName: r.tool_name,
-        actionClass: r.action_class,
-        actorId: r.actor_id,
-        ttlExpiresAt: r.ttl_expires_at,
-        ...(r.quorum_threshold > 1 ? { quorumThreshold: r.quorum_threshold } : {}),
+        bindingHash: prop.payloadHash,
+        catalogVersion: prop.catalogVersion,
+        toolName: prop.toolName,
+        actionClass: prop.actionClass,
+        actorId: prop.actorId,
+        ttlExpiresAt: prop.ttlExpiresAt,
+        ...(prop.quorumThreshold > 1 ? {
+          quorumThreshold: prop.quorumThreshold,
+          votesSoFar: voted.length,
+          votedApproverIds: voted,
+          hasVoted: voted.includes(input.approverId),
+        } : {}),
       };
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch { /* ignore */ }
@@ -217,198 +237,216 @@ async function getDetailTx(pool: Pool, config: GatewayConfig, input: GetDetailIn
   });
 }
 
-async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: ApproveInput): Promise<ApproveResult> {
-  const run = await findRun(pool, input.correlationId);
-  if (!run) return { kind: 'not_found' };
-
-  // Cannot approve a run whose outcome is unknown — requires operator resolution.
-  if (run.current_state === 'outcome_unknown') return { kind: 'outcome_unknown' };
-
-  if (run.current_state === 'pending_approval') {
-    // Integrity check: re-derive binding hash from stored ciphertext.
-    if (!run.payload_encrypted) {
-      logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED: missing ciphertext on approve');
-      return { kind: 'integrity_failed' };
-    }
-    const keyId = run.payload_key_id ?? config.payloadKeys.activeKeyId;
-    let recomputed: string;
-    try {
-      const aad = makeAad(run.actor_id, run.idempotency_key, run.tool_name, run.catalog_version);
-      recomputed = rehashStoredPayload(
-        config.payloadKeys, keyId, run.payload_encrypted, aad,
-        run.tool_name, run.catalog_version,
-      );
-      if (recomputed !== run.payload_hash) {
-        logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED on approve');
-        return { kind: 'integrity_failed' };
-      }
-    } catch (err) {
-      logger.error({ correlationId: input.correlationId, err: err }, 'integrity check failed on approve');
-      return { kind: 'integrity_failed' };
-    }
-
-    // TTL check FIRST (using DB time captured in findRun) — an expired run with a
-    // wrong hash must expire, not count a mismatch strike.
-    if (run.ttl_expires_at !== null && run.db_now > run.ttl_expires_at) {
-      const expireResult = await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
-      if (!expireResult.ok) return { kind: 'conflict', reason: expireResult.reason };
-      return { kind: 'approval_expired' };
-    }
-
-    // CATALOG_CHANGED: fail closed if catalog version has changed since proposal.
-    const runCatalogVersion = run.catalog_version ?? null;
-    const activeCatalogVersion = config.catalogVersion ?? null;
-    if (runCatalogVersion !== activeCatalogVersion) {
-      const catResult = await applyEvent(pool, run.id, { type: 'catalog_mismatch' }, config, clock);
-      if (!catResult.ok) return { kind: 'conflict', reason: catResult.reason };
-      return { kind: 'catalog_changed' };
-    }
-
-    // Hash check: wrong hash → record a strike; 3 strikes → reject.
-    if (input.bindingHash !== recomputed) {
-      return handleHashMismatch(pool, config, clock, run, input);
-    }
-  }
-
-  // For quorum runs (threshold > 1), record a vote instead of immediately approving.
-  if (run.quorum_threshold > 1) {
-    return castQuorumVote(pool, config, clock, run, input);
-  }
-
-  // Hash matched (or run is not pending_approval) — apply the approve event.
-  const result = await applyEvent(pool, run.id, {
-    type: 'approve',
-    approverId: input.approverId,
-    payloadHash: input.bindingHash,
-  }, config, clock, { ...(input.via ? { via: input.via } : {}), ...receiptMarker(config, run) });
-
-  if (!result.ok) {
-    if (result.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return { kind: 'self_approval_forbidden' };
-    return { kind: 'conflict', reason: result.reason };
-  }
-
-  if (result.state === 'approved') {
-    // Non-blocking: write receipt after the approval is committed.
-    writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
-      logger.error({ correlationId: input.correlationId, err: err }, 'writeReceipt: unexpected error');
-    });
-    return { kind: 'approved' };
-  }
-  switch (result.state) {
-    case 'expired':  return { kind: 'approval_expired' };
-    // Defence in depth: machine-level hash check still runs.
-    case 'rejected': return { kind: 'payload_hash_mismatch' };
-    default:         return { kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION };
-  }
+interface DecideRow extends ViewRow {
+  payload_encrypted: Buffer | null;
+  payload_key_id: string | null;
+  db_now: Date;
 }
 
-/**
- * Records an approval_hash_mismatch audit event and, on the third strike,
- * rejects the run — all inside one transaction holding FOR UPDATE on the run row
- * so concurrent strikes are serial.
- */
-async function handleHashMismatch(
-  pool: Pool,
-  config: GatewayConfig,
-  clock: Clock | undefined,
-  run: RunRow,
-  input: ApproveInput,
-): Promise<ApproveResult> {
-  return withClient(pool, async (client: PoolClient) => {
+/** Locks the run row (FOR UPDATE) inside the caller's transaction. */
+async function lockRun(c: PoolClient, correlationId: string): Promise<DecideRow | null> {
+  const { rows } = await c.query<DecideRow>(
+    `SELECT ${VIEW_ROW_COLUMNS}, payload_encrypted, payload_key_id, clock_timestamp() AS db_now
+       FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
+    [correlationId],
+  );
+  return rows[0] ?? null;
+}
+
+/** Runs `fn` in one transaction; it returns the result and whether to commit. */
+async function inTx<T>(pool: Pool, fn: (c: PoolClient) => Promise<{ commit: boolean; result: T }>): Promise<T> {
+  return withClient(pool, async (c: PoolClient) => {
+    await c.query('BEGIN');
     try {
-      await client.query('BEGIN');
-
-      // Re-lock the row; re-verify state and TTL under the lock.
-      const { rows: lockRows } = await client.query<{
-        current_state: string; ttl_expires_at: Date | null; db_now: Date;
-      }>(
-        `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
-         FROM action_runs WHERE id = $1 FOR UPDATE`,
-        [run.id],
-      );
-      if (!lockRows[0]) {
-        await client.query('ROLLBACK');
-        return { kind: 'not_found' };
-      }
-      const locked = lockRows[0];
-
-      if (locked.current_state !== 'pending_approval') {
-        await client.query('ROLLBACK');
-        if (locked.current_state === 'expired') return { kind: 'approval_expired' };
-        return { kind: 'payload_hash_mismatch' };
-      }
-      if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
-        await client.query('ROLLBACK');
-        await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
-        return { kind: 'approval_expired' };
-      }
-
-      // Append the mismatch event inside this transaction.
-      await appendAuditEvent(client, {
-        actionRunId: run.id,
-        correlationId: run.correlation_id,
-        eventType: 'approval_hash_mismatch',
-        actorId: input.approverId,
-        toolName: run.tool_name,
-        payloadHash: run.payload_hash,
-        metadata: { approver_id: input.approverId },
-      }, config.auditHmacKeys, clock);
-
-      // Count strikes, including the one just written.
-      const { rows: countRows } = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*) AS cnt FROM audit_events
-         WHERE action_run_id = $1 AND event_type = 'approval_hash_mismatch'`,
-        [run.id],
-      );
-      const strikes = Number(countRows[0]!.cnt);
-
-      if (strikes >= 3) {
-        // Third strike: apply reject with PAYLOAD_HASH_MISMATCH reason in the same tx.
-        // applyEventTx does its own SELECT FOR UPDATE; re-locking the same row in the
-        // same transaction is safe in PostgreSQL (idempotent row lock).
-        // A failed reject self-heals on the next attempt — the strike count persists
-        // and the fourth attempt will re-reject. A correct hash can still approve.
-        await applyEventTx(
-          client, run.id,
-          { type: 'reject', approverId: input.approverId },
-          config,
-          { strikes },
-          undefined,
-          clock,
-          ReasonCode.PAYLOAD_HASH_MISMATCH,
-        );
-      }
-
-      await client.query('COMMIT');
-      return { kind: 'payload_hash_mismatch' };
+      const { commit, result } = await fn(c);
+      await c.query(commit ? 'COMMIT' : 'ROLLBACK');
+      return result;
     } catch (err) {
-      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+      try { await c.query('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
   });
 }
 
-async function reject(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: RejectInput): Promise<RejectResult> {
-  const run = await findRun(pool, input.correlationId);
-  if (!run) return { kind: 'not_found' };
+const keep = <T>(result: T) => ({ commit: true, result });
+const drop = <T>(result: T) => ({ commit: false, result });
 
-  const extraMeta: Record<string, unknown> = { ...receiptMarker(config, run) };
-  if (input.via) extraMeta['via'] = input.via;
-  if (input.rejectionNote) extraMeta['rejection_note'] = input.rejectionNote;
+/**
+ * Approve (or vote, on a quorum run), in one transaction with the run row
+ * locked: the run must be proven pending from its verified events, and the
+ * row must agree with them (AUDIT_PROOF_FAILED otherwise; nothing is written).
+ * Strikes and votes are counted from verified events only. The receipt is
+ * signed and stored in the same transaction.
+ */
+async function approve(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: ApproveInput): Promise<ApproveResult> {
+  return inTx<ApproveResult>(pool, async c => {
+    const row = await lockRun(c, input.correlationId);
+    if (!row) return drop({ kind: 'not_found' });
 
-  const result = await applyEvent(pool, run.id, {
-    type: 'reject',
-    approverId: input.approverId,
-  }, config, clock, Object.keys(extraMeta).length > 0 ? extraMeta : undefined);
+    // Cannot approve a run whose outcome is unknown — requires operator resolution.
+    if (row.current_state === 'outcome_unknown') return drop({ kind: 'outcome_unknown' });
 
-  if (!result.ok) return { kind: 'conflict', reason: result.reason };
+    const p = await prove(c, config, row, 'approve', true);
+    if (p.kind !== 'proven') return drop(p);
+    const { view } = p;
+    const prop = view.proposal;
 
-  if (result.state === 'rejected') {
-    writeReceipt(pool, config, run, 'rejected', 'rejected', input.approverId).catch((err: unknown) => {
-      logger.error({ correlationId: input.correlationId, err: err }, 'writeReceipt: unexpected error');
-    });
+    if (view.state === 'pending_approval') {
+      // Integrity check: re-derive binding hash from stored ciphertext.
+      if (!row.payload_encrypted) {
+        logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED: missing ciphertext on approve');
+        return drop({ kind: 'integrity_failed' });
+      }
+      const keyId = row.payload_key_id ?? config.payloadKeys.activeKeyId;
+      let recomputed: string;
+      try {
+        const aad = makeAad(prop.actorId, prop.idempotencyKey, prop.toolName, prop.catalogVersion);
+        recomputed = rehashStoredPayload(config.payloadKeys, keyId, row.payload_encrypted, aad, prop.toolName, prop.catalogVersion);
+      } catch (err) {
+        logger.error({ correlationId: input.correlationId, err: err }, 'integrity check failed on approve');
+        return drop({ kind: 'integrity_failed' });
+      }
+      if (recomputed !== prop.payloadHash) {
+        logger.error({ correlationId: input.correlationId }, 'PAYLOAD_INTEGRITY_FAILED on approve');
+        return drop({ kind: 'integrity_failed' });
+      }
+
+      // TTL check FIRST (DB time) — an expired run with a wrong hash must expire, not count a mismatch strike.
+      if (prop.ttlExpiresAt !== null && row.db_now > prop.ttlExpiresAt) {
+        const res = await applyEventTx(c, row.id, { type: 'expire' }, config, undefined, undefined, clock);
+        return res.ok ? keep({ kind: 'approval_expired' }) : drop({ kind: 'conflict', reason: res.reason });
+      }
+
+      // CATALOG_CHANGED: fail closed if catalog version has changed since proposal.
+      if (prop.catalogVersion !== (config.catalogVersion ?? null)) {
+        const res = await applyEventTx(c, row.id, { type: 'catalog_mismatch' }, config, undefined, undefined, clock);
+        return res.ok ? keep({ kind: 'catalog_changed' }) : drop({ kind: 'conflict', reason: res.reason });
+      }
+
+      // Hash check: wrong hash → record a strike; 3 verified strikes → reject.
+      if (input.bindingHash !== recomputed) {
+        await appendAuditEvent(c, {
+          actionRunId: row.id,
+          correlationId: prop.correlationId,
+          eventType: 'approval_hash_mismatch',
+          actorId: input.approverId,
+          toolName: prop.toolName,
+          payloadHash: prop.payloadHash,
+          metadata: { approver_id: input.approverId },
+        }, config.auditHmacKeys, clock);
+        const strikes = view.strikes.length + 1;
+        if (strikes >= 3) {
+          // A failed reject self-heals on the next attempt — the strike count persists
+          // and the fourth attempt will re-reject. A correct hash can still approve.
+          await applyEventTx(c, row.id, { type: 'reject', approverId: input.approverId }, config,
+            { strikes }, undefined, clock, ReasonCode.PAYLOAD_HASH_MISMATCH);
+        }
+        return keep({ kind: 'payload_hash_mismatch' });
+      }
+    }
+
+    if (prop.quorumThreshold > 1) return castQuorumVote(c, config, clock, row, view, input);
+
+    // Hash matched (or the run is not pending_approval: the transition is refused below).
+    const tx = new TxAudit(clock);
+    const result = await applyEventTx(c, row.id, {
+      type: 'approve',
+      approverId: input.approverId,
+      payloadHash: input.bindingHash,
+    }, config, { ...(input.via ? { via: input.via } : {}), ...receiptMarker(config, view) }, tx, clock);
+
+    if (!result.ok) {
+      if (result.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return drop({ kind: 'self_approval_forbidden' });
+      return drop({ kind: 'conflict', reason: result.reason });
+    }
+    const written = await tx.flush(c, config.auditHmacKeys);
+    switch (result.state) {
+      case 'approved':
+        await storeReceiptTx(c, config, view, written, 'approved');
+        return keep({ kind: 'approved' });
+      case 'expired':  return keep({ kind: 'approval_expired' });
+      // Defence in depth: machine-level hash check still runs.
+      case 'rejected': return keep({ kind: 'payload_hash_mismatch' });
+      default:         return drop({ kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION });
+    }
+  });
+}
+
+/**
+ * One approver's vote on a quorum run (inside approve's transaction, row
+ * locked). "Already voted" and the count come from verified quorum_vote
+ * events: a quorum_votes row proves nothing, and a junk one doesn't block a vote.
+ */
+async function castQuorumVote(
+  c: PoolClient, config: GatewayConfig, clock: Clock | undefined, row: DecideRow, view: RunView, input: ApproveInput,
+): Promise<{ commit: boolean; result: ApproveResult }> {
+  const prop = view.proposal;
+  if (view.state !== 'pending_approval') {
+    if (view.state === 'expired') return drop({ kind: 'approval_expired' });
+    return drop({ kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION });
   }
-  return { kind: 'rejected' };
+  // Self-approval check (service-layer fast-fail before any write).
+  if (prop.actorId === input.approverId) return drop({ kind: 'self_approval_forbidden' });
+  if (view.votes.some(v => v.actorId === input.approverId)) return drop({ kind: 'duplicate_vote' });
+
+  // The quorum_votes row is kept as an index; it decides nothing (a junk row there is ignored).
+  await c.query(
+    `INSERT INTO quorum_votes (action_run_id, approver_id, via, payload_hash)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (action_run_id, approver_id) DO NOTHING`,
+    [row.id, input.approverId, input.via ?? null, input.bindingHash],
+  );
+  await appendAuditEvent(c, {
+    actionRunId: row.id,
+    correlationId: prop.correlationId,
+    eventType: 'quorum_vote',
+    actorId: input.approverId,
+    toolName: prop.toolName,
+    payloadHash: prop.payloadHash,
+    metadata: { approver_id: input.approverId, ...(input.via ? { via: input.via } : {}) },
+  }, config.auditHmacKeys, clock);
+
+  const voters = [...voterIds(view), input.approverId];
+  if (voters.length < prop.quorumThreshold) {
+    return keep({ kind: 'vote_recorded', votesSoFar: voters.length, quorumThreshold: prop.quorumThreshold });
+  }
+
+  // Threshold met: apply the approve event in the same transaction.
+  const tx = new TxAudit(clock);
+  const applied = await applyEventTx(
+    c, row.id,
+    { type: 'approve', approverId: input.approverId, payloadHash: input.bindingHash },
+    config, { ...receiptMarker(config, view) }, tx, clock,
+  );
+  if (!applied.ok) {
+    if (applied.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) return drop({ kind: 'self_approval_forbidden' });
+    return drop({ kind: 'conflict', reason: applied.reason });
+  }
+  const written = await tx.flush(c, config.auditHmacKeys);
+  await storeReceiptTx(c, config, view, written, 'approved', voters);
+  return keep({ kind: 'approved' });
+}
+
+async function reject(pool: Pool, config: GatewayConfig, clock: Clock | undefined, input: RejectInput): Promise<RejectResult> {
+  return inTx<RejectResult>(pool, async c => {
+    const row = await lockRun(c, input.correlationId);
+    if (!row) return drop({ kind: 'not_found' });
+    const p = await prove(c, config, row, 'reject', true);
+    if (p.kind !== 'proven') return drop(unverified);
+    const { view } = p;
+
+    const extraMeta: Record<string, unknown> = { ...receiptMarker(config, view) };
+    if (input.via) extraMeta['via'] = input.via;
+    if (input.rejectionNote) extraMeta['rejection_note'] = input.rejectionNote;
+
+    const tx = new TxAudit(clock);
+    const result = await applyEventTx(c, row.id, { type: 'reject', approverId: input.approverId }, config,
+      Object.keys(extraMeta).length > 0 ? extraMeta : undefined, tx, clock);
+    if (!result.ok) return drop({ kind: 'conflict', reason: result.reason });
+    const written = await tx.flush(c, config.auditHmacKeys);
+    if (result.state === 'rejected') await storeReceiptTx(c, config, view, written, 'rejected');
+    return keep({ kind: 'rejected' });
+  });
 }
 
 /**
@@ -417,223 +455,102 @@ async function reject(pool: Pool, config: GatewayConfig, clock: Clock | undefine
  * receipt repair signs automatically only decisions that carry it, and takes
  * the two receipt fields no other chained event records from it.
  */
-function receiptMarker(config: GatewayConfig, run: RunRow): { receipt?: DecisionReceiptMarker } {
+function receiptMarker(config: GatewayConfig, view: RunView): { receipt?: DecisionReceiptMarker } {
   if (!config.receiptSigningKeys) return {};
   return {
     receipt: {
       key_id: config.receiptSigningKeys.activeKeyId,
-      ttl_expires_at: run.ttl_expires_at ? run.ttl_expires_at.toISOString() : null,
-      quorum_threshold: run.quorum_threshold,
+      ttl_expires_at: view.proposal.ttlExpiresAt ? view.proposal.ttlExpiresAt.toISOString() : null,
+      quorum_threshold: view.proposal.quorumThreshold,
     },
   };
 }
 
-interface RunRow {
-  id: string;
-  correlation_id: string;
-  actor_id: string;
-  idempotency_key: string;
-  tool_name: string;
-  catalog_version: string | null;
-  payload_hash: string;
-  payload_encrypted: Buffer | null;
-  payload_key_id: string | null;
-  current_state: string;
-  ttl_expires_at: Date | null;
-  db_now: Date;
-  quorum_threshold: number;
-}
-
-async function findRun(pool: Pool, correlationId: string): Promise<RunRow | null> {
-  const { rows } = await pool.query<RunRow>(
-    `SELECT id, correlation_id, actor_id, idempotency_key, tool_name, catalog_version,
-            payload_hash, payload_encrypted, payload_key_id, current_state,
-            ttl_expires_at, quorum_threshold, clock_timestamp() AS db_now
-     FROM action_runs WHERE correlation_id = $1`,
-    [correlationId],
-  );
-  return rows[0] ?? null;
-}
-
-async function getReceipt(pool: Pool, correlationId: string): Promise<GetReceiptResult> {
-  const { rows } = await pool.query<{
-    receipt_json: unknown; signature: string;
-  }>(
-    'SELECT receipt_json, signature FROM approval_receipts WHERE correlation_id = $1',
-    [correlationId],
-  );
-  if (!rows[0]) return { kind: 'not_found' };
-  return {
-    kind: 'found',
-    stored: {
-      receipt: rows[0].receipt_json as ApprovalReceipt,
-      signature: rows[0].signature,
-    },
-  };
-}
-
-async function writeReceipt(
-  pool: Pool,
-  config: GatewayConfig,
-  run: RunRow,
-  decision: 'approved' | 'rejected',
-  eventType: 'approved' | 'rejected',
-  approverId: string,
+/**
+ * Signs and stores the decision's receipt inside the decision's transaction,
+ * from the proven proposal and the decision event just written. No other
+ * receipt can exist for that event yet, so a junk row can't take its place.
+ * If signing or storing fails, the decision still commits, with a
+ * receipt_write_failed event; receipt repair signs it later.
+ */
+async function storeReceiptTx(
+  c: PoolClient, config: GatewayConfig, view: RunView, written: ChainedEvent[],
+  decision: 'approved' | 'rejected', approverIds?: string[],
 ): Promise<void> {
-  if (!config.receiptSigningKeys) return;
-
-  // Fetch the resulting audit event to get seqNo + eventHash.
-  const { rows: evRows } = await pool.query<{
-    seq_no: string; event_hash: string; created_at: Date;
-  }>(
-    `SELECT seq_no, event_hash, created_at FROM audit_events
-     WHERE action_run_id = $1 AND event_type = $2
-     ORDER BY seq_no DESC LIMIT 1`,
-    [run.id, eventType],
-  );
-  if (!evRows[0]) {
-    logger.error({ runId: run.id, eventType }, 'writeReceipt: could not find audit event after apply');
+  const keys = config.receiptSigningKeys;
+  if (!keys) return;
+  const prop = view.proposal;
+  const ev = written.find(e => e.eventType === decision && e.actionRunId === prop.runId);
+  if (!ev) {
+    logger.error({ correlationId: prop.correlationId, decision }, 'receipt: the decision event was not written');
     return;
   }
-  const ev = evRows[0];
-
-  const approverIds = run.quorum_threshold > 1 ? await fetchApproverIds(pool, run.id) : undefined;
-
   let stored: StoredReceipt;
   try {
-    const receipt = buildReceipt({
-      correlationId: run.correlation_id,
-      toolName: run.tool_name,
-      catalogVersion: run.catalog_version,
-      payloadHash: run.payload_hash,
-      ttlExpiresAt: run.ttl_expires_at,
-      quorumThreshold: run.quorum_threshold,
+    stored = signReceipt(buildReceipt({
+      correlationId: prop.correlationId,
+      toolName: prop.toolName,
+      catalogVersion: prop.catalogVersion,
+      payloadHash: prop.payloadHash,
+      ttlExpiresAt: prop.ttlExpiresAt,
+      quorumThreshold: prop.quorumThreshold,
       decision,
-      approverId,
-      event: { seqNo: Number(ev.seq_no), eventHash: ev.event_hash, createdAt: ev.created_at },
-      ...(approverIds ? { approverIds } : {}),
-    }, config.receiptSigningKeys.activeKeyId);
-    stored = signReceipt(receipt, config.receiptSigningKeys);
+      approverId: ev.actorId,
+      event: { seqNo: ev.seqNo, eventHash: ev.eventHash, createdAt: new Date(ev.createdAt) },
+      ...(prop.quorumThreshold > 1 ? { approverIds: approverIds ?? [] } : {}),
+    }, keys.activeKeyId), keys);
   } catch (err) {
-    logger.error({ runId: run.id, err: err }, 'writeReceipt: sign failed');
-    await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
+    logger.error({ correlationId: prop.correlationId, err }, 'receipt: sign failed');
+    await appendReceiptFailedEvent(c, config, view, ev.actorId, (err as Error).message);
     return;
   }
-
+  await c.query('SAVEPOINT receipt');
   try {
-    await insertReceipt(pool, stored);
+    await insertReceiptRow(c, stored);
+    await c.query('RELEASE SAVEPOINT receipt');
   } catch (err) {
-    logger.error({ runId: run.id, err: err }, 'writeReceipt: DB insert failed');
-    await appendReceiptFailedEvent(pool, config, run, approverId, (err as Error).message);
+    if (isUnavailableError(err)) throw err;
+    await c.query('ROLLBACK TO SAVEPOINT receipt');
+    logger.error({ correlationId: prop.correlationId, err }, 'receipt: DB insert failed');
+    await appendReceiptFailedEvent(c, config, view, ev.actorId, (err as Error).message);
   }
 }
 
-async function castQuorumVote(
-  pool: Pool,
-  config: GatewayConfig,
-  clock: Clock | undefined,
-  run: RunRow,
-  input: ApproveInput,
-): Promise<ApproveResult> {
-  return withClient(pool, async (client: PoolClient) => {
-    try {
-      await client.query('BEGIN');
+async function appendReceiptFailedEvent(
+  c: PoolClient, config: GatewayConfig, view: RunView, approverId: string, errorMessage: string,
+): Promise<void> {
+  await appendAuditEvent(c, {
+    actionRunId: view.proposal.runId,
+    correlationId: view.proposal.correlationId,
+    eventType: 'receipt_write_failed',
+    actorId: approverId,
+    toolName: view.proposal.toolName,
+    payloadHash: view.proposal.payloadHash,
+    metadata: { error: errorMessage },
+  }, config.auditHmacKeys);
+}
 
-      // Lock the run row to serialise concurrent votes and prevent TOCTOU on state/TTL.
-      const { rows: lockRows } = await client.query<{
-        current_state: string; ttl_expires_at: Date | null; db_now: Date;
-      }>(
-        `SELECT current_state, ttl_expires_at, clock_timestamp() AS db_now
-         FROM action_runs WHERE id = $1 FOR UPDATE`,
-        [run.id],
-      );
-      if (!lockRows[0]) {
-        await client.query('ROLLBACK');
-        return { kind: 'not_found' };
-      }
-      const locked = lockRows[0];
+/** The receipt for a proven run's decision: only one whose signature verifies. */
+async function receiptFor(pool: Pool, config: GatewayConfig, view: RunView, site: string): Promise<GetReceiptResult> {
+  const d = view.decision;
+  if (!d) return { kind: 'not_found' };
+  const found = await findReceipt(pool, config.receiptSigningKeys, {
+    correlationId: view.proposal.correlationId,
+    decision: d.eventType as 'approved' | 'rejected',
+    seqNo: d.seqNo,
+    eventHash: d.eventHash,
+  }, site);
+  if (found.kind === 'valid') return { kind: 'found', stored: found.stored };
+  return found.kind === 'invalid' ? { kind: 'invalid' } : { kind: 'not_found' };
+}
 
-      if (locked.current_state !== 'pending_approval') {
-        await client.query('ROLLBACK');
-        if (locked.current_state === 'expired') return { kind: 'approval_expired' };
-        return { kind: 'conflict', reason: ReasonCode.INVALID_TRANSITION };
-      }
-      if (locked.ttl_expires_at !== null && locked.db_now > locked.ttl_expires_at) {
-        await client.query('ROLLBACK');
-        await applyEvent(pool, run.id, { type: 'expire' }, config, clock);
-        return { kind: 'approval_expired' };
-      }
-
-      // Self-approval check (service-layer fast-fail before touching quorum_votes).
-      if (run.actor_id === input.approverId) {
-        await client.query('ROLLBACK');
-        return { kind: 'self_approval_forbidden' };
-      }
-
-      // Insert vote; ON CONFLICT DO NOTHING detects duplicate votes.
-      const insertResult = await client.query(
-        `INSERT INTO quorum_votes (action_run_id, approver_id, via, payload_hash)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (action_run_id, approver_id) DO NOTHING`,
-        [run.id, input.approverId, input.via ?? null, input.bindingHash],
-      );
-      if (insertResult.rowCount === 0) {
-        await client.query('ROLLBACK');
-        return { kind: 'duplicate_vote' };
-      }
-
-      // Append quorum_vote audit event inside the same transaction.
-      await appendAuditEvent(client, {
-        actionRunId: run.id,
-        correlationId: run.correlation_id,
-        eventType: 'quorum_vote',
-        actorId: input.approverId,
-        toolName: run.tool_name,
-        payloadHash: run.payload_hash,
-        metadata: { approver_id: input.approverId, ...(input.via ? { via: input.via } : {}) },
-      }, config.auditHmacKeys, clock);
-
-      // Count votes so far (includes the one just inserted).
-      const { rows: countRows } = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*) AS cnt FROM quorum_votes WHERE action_run_id = $1`,
-        [run.id],
-      );
-      const votesSoFar = Number(countRows[0]!.cnt);
-
-      if (votesSoFar >= run.quorum_threshold) {
-        // Threshold met: apply the approve event in the same transaction.
-        // applyEventTx does its own SELECT; re-locking the same row in the same
-        // transaction is safe in PostgreSQL (idempotent row lock).
-        const applyResult = await applyEventTx(
-          client, run.id,
-          { type: 'approve', approverId: input.approverId, payloadHash: input.bindingHash },
-          config,
-          { ...receiptMarker(config, run) },
-          undefined,
-          clock,
-        );
-        if (!applyResult.ok) {
-          if (applyResult.reason === ReasonCode.SELF_APPROVAL_FORBIDDEN) {
-            await client.query('ROLLBACK');
-            return { kind: 'self_approval_forbidden' };
-          }
-          await client.query('ROLLBACK');
-          return { kind: 'conflict', reason: applyResult.reason };
-        }
-        await client.query('COMMIT');
-        writeReceipt(pool, config, run, 'approved', 'approved', input.approverId).catch((err: unknown) => {
-          logger.error({ correlationId: run.correlation_id, err: err }, 'writeReceipt: unexpected error');
-        });
-        return { kind: 'approved' };
-      }
-
-      await client.query('COMMIT');
-      return { kind: 'vote_recorded', votesSoFar, quorumThreshold: run.quorum_threshold };
-    } catch (err) {
-      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-      throw err;
-    }
-  });
+async function getReceipt(pool: Pool, config: GatewayConfig, correlationId: string): Promise<GetReceiptResult> {
+  const { rows } = await pool.query<ViewRow>(
+    `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE correlation_id = $1`, [correlationId]);
+  if (!rows[0]) return { kind: 'not_found' };
+  const p = await prove(pool, config, rows[0], 'receipt_api', false);
+  if (p.kind !== 'proven') return unverified;
+  return receiptFor(pool, config, p.view, 'receipt_api');
 }
 
 async function getRunResult(
@@ -642,58 +559,62 @@ async function getRunResult(
   correlationId: string,
   actorId: string,
 ): Promise<GetRunResultResult> {
-  const { rows } = await pool.query<{
-    id: string; current_state: string; tool_name: string;
-    reason_code: string | null; rejection_note: string | null;
-    result_encrypted: Buffer | null; result_key_id: string | null;
+  const { rows } = await pool.query<ViewRow & {
+    result_encrypted: Buffer | null; result_key_id: string | null; failure_message: string | null;
     result_live: boolean; result_expired: boolean; result_too_large: boolean;
-    failure_status: number | null; failure_message: string | null;
   }>(
-    `SELECT ar.id, ar.current_state, ar.tool_name,
-            ar.result_encrypted, ar.result_key_id, ar.result_too_large,
-            ar.failure_status, ar.failure_message,
+    `SELECT ${VIEW_ROW_COLUMNS},
+            result_encrypted, result_key_id, result_too_large, failure_message,
             -- Expiry is checked here with DB time, so output stops being served even if the
             -- sweeper has not purged it yet.
-            COALESCE(ar.result_expires_at >  clock_timestamp(), false) AS result_live,
-            COALESCE(ar.result_expires_at <= clock_timestamp(), false) AS result_expired,
-            ae.metadata->>'reason' AS reason_code,
-            rej.metadata->>'rejection_note' AS rejection_note
-     FROM action_runs ar
-     -- Only state transitions carry metadata.to; later non-state events must not hide the reason.
-     LEFT JOIN LATERAL (
-       SELECT metadata FROM audit_events
-       WHERE action_run_id = ar.id AND metadata ? 'to'
-       ORDER BY seq_no DESC LIMIT 1
-     ) ae ON true
-     LEFT JOIN LATERAL (
-       SELECT metadata FROM audit_events
-       WHERE action_run_id = ar.id AND event_type = 'rejected'
-       ORDER BY seq_no DESC LIMIT 1
-     ) rej ON true
-     WHERE ar.correlation_id = $1 AND ar.actor_id = $2`,
+            COALESCE(result_expires_at >  clock_timestamp(), false) AS result_live,
+            COALESCE(result_expires_at <= clock_timestamp(), false) AS result_expired
+     FROM action_runs
+     WHERE correlation_id = $1 AND actor_id = $2`,
     [correlationId, actorId],
   );
-  if (!rows[0]) return { kind: 'not_found' };
   const r = rows[0];
+  if (!r) return { kind: 'not_found' };
+  const p = await prove(pool, config, r, 'run_result', false);
+  if (p.kind !== 'proven') return unverified;
+  const { view } = p;
+  if (view.proposal.actorId !== actorId) return { kind: 'not_found' };
 
-  const result: GetRunResultResult & { kind: 'found' } = { kind: 'found', state: r.current_state };
-  if (r.reason_code) result.reasonCode = r.reason_code;
-  if (r.rejection_note) result.rejectionNote = r.rejection_note;
-  if (r.failure_message !== null) {
-    result.failure = {
-      ...(r.failure_status !== null ? { statusCode: r.failure_status } : {}),
-      message: r.failure_message,
-    };
+  // Everything below comes from verified events (the chain wins over the row).
+  const result: GetRunResultResult & { kind: 'found' } = { kind: 'found', state: view.state };
+  const reason = metaOf(view.last)['reason'];
+  if (typeof reason === 'string') result.reasonCode = reason;
+  const note = view.rejected ? metaOf(view.rejected)['rejection_note'] : undefined;
+  if (typeof note === 'string' && note !== '') result.rejectionNote = note;
+  if (view.state === 'failed' || view.state === 'outcome_unknown') {
+    const m = metaOf(view.last);
+    if (m['source'] === 'executor') {
+      const status = m['status_code'];
+      // The row's message, only while it matches the MAC in the verified event.
+      const mac = m['failure_message_mac'];
+      const key = config.auditHmacKeys.keys.get(view.last.hmacKeyId);
+      let message = LEGACY_FAILURE_MESSAGE;
+      if (typeof mac === 'string' && key !== undefined) {
+        if (typeof r.failure_message === 'string' && macEqual(failureMessageMac(key, r.failure_message), mac)) {
+          message = r.failure_message;
+        } else {
+          message = ALTERED_FAILURE_MESSAGE;
+          reportRowMismatch('run_result', r, ['failure_message']);
+        }
+      }
+      result.failure = { ...(typeof status === 'number' ? { statusCode: status } : {}), message };
+    }
   }
 
-  if (r.current_state === 'executed') {
+  if (view.state === 'executed') {
+    // The output is bound (AEAD) to this run id, the proven proposer and tool.
     let output: unknown;
     let haveOutput = false;
     if (r.result_live && r.result_encrypted && r.result_key_id) {
       try {
         const plaintext = decryptPayload(
           config.payloadKeys, r.result_key_id, r.result_encrypted,
-          makeResultAad(r.id, actorId, r.tool_name),
+          makeResultAad(r.id, view.proposal.actorId, view.proposal.toolName),
         );
         output = JSON.parse(plaintext);
         haveOutput = true;
@@ -707,36 +628,9 @@ async function getRunResult(
     else result.outputUnavailable = 'not_stored';
   }
 
-  // Fetch the signed receipt for any terminal state — it may exist for approved or rejected.
-  const receiptResult = await getReceipt(pool, correlationId);
-  if (receiptResult.kind === 'found') result.receipt = receiptResult.stored;
+  const receipt = await receiptFor(pool, config, view, 'run_result');
+  if (receipt.kind === 'found') result.receipt = receipt.stored;
+  else if (receipt.kind === 'invalid') result.receiptInvalid = true;
 
   return result;
-}
-
-async function appendReceiptFailedEvent(
-  pool: Pool,
-  config: GatewayConfig,
-  run: RunRow,
-  approverId: string,
-  errorMessage: string,
-): Promise<void> {
-  return withClient(pool, async (client: PoolClient) => {
-    try {
-      await client.query('BEGIN');
-      await appendAuditEvent(client, {
-        actionRunId: run.id,
-        correlationId: run.correlation_id,
-        eventType: 'receipt_write_failed',
-        actorId: approverId,
-        toolName: run.tool_name,
-        payloadHash: run.payload_hash,
-        metadata: { error: errorMessage },
-      }, config.auditHmacKeys);
-      await client.query('COMMIT');
-    } catch (auditErr) {
-      try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-      logger.error({ runId: run.id, err: auditErr }, 'appendReceiptFailedEvent: audit write also failed');
-    }
-  });
 }

@@ -24,7 +24,8 @@ import { join } from 'node:path';
 import { Pool } from 'pg';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
-import { startGateway, waitFor, type GatewayProcess } from './helpers/gatewayProcess';
+import { DIST_DIR, startGateway, waitFor, type GatewayProcess } from './helpers/gatewayProcess';
+import { spawnSync } from 'node:child_process';
 import { loadConfig, makeKeyRing, type GatewayConfig } from '../src/config';
 import { runVerify } from '../src/cli/verify-chain';
 import { createIdentity, insertRawEvent } from './helpers/receiptSeed';
@@ -387,6 +388,9 @@ describe('lasting damage: nothing the app role does to the chain or its own logi
     ['ALTER ROLE agentgate_app SET statement_timeout = 0', 'no-timeout', 'ALTER ROLE agentgate_app SET statement_timeout = 0', null],
     ['ALTER ROLE agentgate_app SET statement_timeout = 1ms', 'tiny-timeout', `ALTER ROLE agentgate_app SET statement_timeout = '1ms'`, null],
     ['ALTER ROLE agentgate_app SET role = gateway_role', 'role', `ALTER ROLE agentgate_app SET role = 'gateway_role'`, null],
+    // These two act before any query runs on a session: the clean-up session must override them.
+    ['ALTER ROLE agentgate_app SET local_preload_libraries = nope', 'preload', `ALTER ROLE agentgate_app SET local_preload_libraries = 'nope'`, null],
+    ['ALTER ROLE agentgate_app SET idle_session_timeout = 1ms', 'idle', `ALTER ROLE agentgate_app SET idle_session_timeout = '1ms'`, null],
   ])('%s, then password rotation: proposals, approvals and execution continue', async (_n, key, sql, refused) => {
     const err = await attempt(sql);
     if (refused) expect(err).toMatch(refused);
@@ -398,5 +402,85 @@ describe('lasting damage: nothing the app role does to the chain or its own logi
     if (sql.startsWith('ALTER ROLE')) {
       expect(logLines().some(l => l['step'] === 'db_role_settings_reset' && l['security'] === true)).toBe(true);
     }
+  });
+});
+
+describe('the owner-run rotation command (rotate-app-login) is the recovery', () => {
+  const ROTATE_JS = join(DIST_DIR, 'cli', 'rotate-app-login.js');
+  const appUrlWith = (pw: string) => { const u = new URL(DB_URL); return `postgres://agentgate_app:${pw}@${u.host}${u.pathname}`; };
+
+  function runRotate(newPw: string): { status: number | null; stdout: string; stderr: string } {
+    const r = spawnSync(process.execPath, [ROTATE_JS], {
+      env: { PATH: process.env['PATH'], DATABASE_ADMIN_URL: DB_URL, DATABASE_URL: appUrlWith(newPw) },
+      encoding: 'utf8', timeout: 60_000,
+    });
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+  }
+
+  async function stored(): Promise<string[]> {
+    const { rows } = await admin.query<{ e: string }>(`
+      SELECT coalesce(d.datname, '*') || ':' || unnest(s.setconfig) AS e
+        FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase
+       WHERE s.setrole = 'agentgate_app'::regrole`);
+    return rows.map(r => r.e).sort();
+  }
+
+  afterEach(async () => {
+    await admin.query('ALTER ROLE agentgate_app RESET ALL');
+    for (const { datname } of (await admin.query<{ datname: string }>(
+      `SELECT d.datname FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE s.setrole = 'agentgate_app'::regrole`)).rows) {
+      await admin.query(`ALTER ROLE agentgate_app IN DATABASE "${datname}" RESET ALL`);
+    }
+    await admin.query(`ALTER ROLE agentgate_app SET statement_timeout = '5s'`);
+    await admin.query(`ALTER ROLE agentgate_app SET lock_timeout = '3s'`);
+  });
+
+  it('settings stored in every database, an attacker session still open: one command clears them, ends the session and rotates the password', async () => {
+    const dbName = new URL(DB_URL).pathname.slice(1);
+    // The attacker keeps one session open and stores defaults here and in another database.
+    const attacker = await app.connect();
+    attacker.on('error', () => undefined);
+    for (const sql of [
+      `ALTER ROLE agentgate_app SET local_preload_libraries = 'nope'`,
+      `ALTER ROLE agentgate_app SET idle_session_timeout = '1ms'`,
+      `ALTER ROLE agentgate_app SET exit_on_error = on`,
+      `ALTER ROLE agentgate_app SET statement_timeout = 0`,
+      `ALTER ROLE agentgate_app IN DATABASE postgres SET search_path = nowhere`,
+      `ALTER ROLE agentgate_app IN DATABASE "${dbName}" SET default_transaction_read_only = on`,
+    ]) await attacker.query(sql);
+    await gw.stop('SIGKILL');
+
+    const oldPw = appPw;
+    appPw = `approle-rotated-${randomUUID()}`;
+    const r = runRotate(appPw);
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' });
+    expect(r.stdout).not.toContain(appPw);
+    const out = JSON.parse(r.stdout) as Record<string, unknown>;
+    expect(out).toMatchObject({ role: 'agentgate_app', password_changed: true, timeouts: { statement_timeout: '5s', lock_timeout: '3s' } });
+    expect(out['sessions_ended']).toEqual(expect.any(Number));
+    expect((out['sessions_ended'] as number)).toBeGreaterThanOrEqual(1);
+    expect((out['settings_removed'] as string[]).sort()).toEqual([
+      `${dbName}:default_transaction_read_only`, '*:exit_on_error', '*:idle_session_timeout',
+      '*:local_preload_libraries', 'postgres:search_path',
+    ].sort());
+
+    // Every database: only migration 007's timeouts are left.
+    expect(await stored()).toEqual(['*:lock_timeout=3s', '*:statement_timeout=5s']);
+    // The attacker's session is gone, and the old password no longer works.
+    await expect(attacker.query('SELECT 1')).rejects.toThrow();
+    attacker.release(true);
+    const old = new Pool({ connectionString: appUrlWith(oldPw), max: 1 });
+    await expect(old.query('SELECT 1')).rejects.toThrow(/password authentication failed/);
+    await old.end();
+    await app.end().catch(() => undefined);
+    app = new Pool({ connectionString: appUrlWith(appPw), max: 4 });
+
+    // The gateway starts with nothing left for its own clean-up to do, and works.
+    gw = await startGateway('A', gatewayEnv());
+    expect(logLines().some(l => l['step'] === 'db_role_settings_reset')).toBe(false);
+    const run = await proposePending('rotate-cmd', 'create_pull_request', undefined, AGENT_B_TOKEN);
+    expect((await approve(run)).status).toBe(200);
+    await waitFor('rotate-cmd to be executed', async () => (await stateOf(run.id)) === 'executed', 15_000);
+    expect(callsFor('rotate-cmd')).toBe(1);
   });
 });

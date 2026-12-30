@@ -20,7 +20,7 @@ import { ReasonCode } from '../src/errors/codes';
 import { adminSeed } from './helpers/adminSeed';
 import { runVerifyEvidence } from '../src/cli/verify-evidence';
 import { testDatabaseUrl } from './helpers/testDb';
-import { seedRun } from './helpers/seedRuns';
+import { executeRun, seedRun } from './helpers/seedRuns';
 
 const FIXTURES_CATALOG = join(__dirname, 'fixtures', 'tools.json');
 
@@ -173,6 +173,33 @@ it('POST /slack/interactive reject → 200, run state = rejected', async () => {
     [correlationId],
   );
   expect(rows[0]?.current_state).toBe('rejected');
+});
+
+// ---------------------------------------------------------------------------
+// Stage 2: Slack decisions are proven from the audit chain like the UI's
+// ---------------------------------------------------------------------------
+it.each(['approve', 'reject'] as const)('POST /slack/interactive %s on a run no proposal made (or one moved by UPDATE) → nothing decided, no receipt', async (action) => {
+  // A row the database login could write: inserted as proposed, moved to pending, no audit events.
+  const junk = await pool.query<{ correlation_id: string }>(
+    `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, current_state, risk_tier, ttl_expires_at)
+     VALUES ($1, gen_random_uuid(), $2, 'write', $3, $4, 'proposed', 2, clock_timestamp() + interval '1 hour') RETURNING correlation_id`,
+    [uniqueKey(), SEED_TOOL, AGENT_ID, 'c'.repeat(64)]);
+  const junkId = junk.rows[0]!.correlation_id;
+  await pool.query(`UPDATE action_runs SET current_state = 'pending_approval' WHERE correlation_id = $1`, [junkId]);
+  // A genuine pending run moved to rejected with UPDATE.
+  const moved = await seedPendingRun();
+  await pool.query(`UPDATE action_runs SET current_state = 'rejected' WHERE correlation_id = $1`, [moved.correlationId]);
+
+  for (const id of [junkId, moved.correlationId]) {
+    const before = await stateOf(id);
+    const body = makeSlackBody(id, action);
+    const res = await request(makeApp()).post('/slack/interactive').set(slackHeaders(body)).send(body);
+    expect(res.status).toBe(200);
+    expect(res.body.text).toContain('could not be verified against the audit log');
+    expect(await stateOf(id)).toBe(before);
+    const { rows } = await pool.query('SELECT 1 FROM approval_receipts WHERE correlation_id = $1', [id]);
+    expect(rows).toEqual([]);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -423,14 +450,7 @@ it('UI-approved and Slack-approved runs produce identical receipt schema; differ
   expect(approveRes.status).toBe(200);
   await new Promise(r => setTimeout(r, 150));
   // Walk to executed (terminal) so the evidence endpoint is accessible.
-  await pool.query(
-    `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
-    [corrA],
-  );
-  await pool.query(
-    `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
-    [corrA],
-  );
+  await executeRun(pool, config, corrA); // with its audit events: the chain is what reports the state
 
   // Run B: approve via Slack.
   const { correlationId: corrB } = await seedPendingRun();
@@ -442,14 +462,7 @@ it('UI-approved and Slack-approved runs produce identical receipt schema; differ
   expect(slackRes.status).toBe(200);
   expect(slackRes.body.text).toContain('approved');
   await new Promise(r => setTimeout(r, 150));
-  await pool.query(
-    `UPDATE action_runs SET current_state = 'executing', execution_claimed_at = now() WHERE correlation_id = $1`,
-    [corrB],
-  );
-  await pool.query(
-    `UPDATE action_runs SET current_state = 'executed', execution_result = '{}' WHERE correlation_id = $1`,
-    [corrB],
-  );
+  await executeRun(pool, config, corrB); // with its audit events: the chain is what reports the state
 
   // Export both bundles.
   const expA = await request(makeApp()).get(`/actions/${corrA}/evidence`).set(approverHeaders());

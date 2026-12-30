@@ -152,6 +152,9 @@ export function slackRouter(
           case 'not_found':
             res.status(200).json({ text: 'Run not found.' });
             return;
+          case 'unverified':
+            res.status(200).json({ text: UNVERIFIED_TEXT });
+            return;
           default:
             res.status(200).json({ text: `Could not approve: ${result.kind}` });
             return;
@@ -168,6 +171,9 @@ export function slackRouter(
             break;
           case 'not_found':
             res.status(200).json({ text: 'Run not found.' });
+            return;
+          case 'unverified':
+            res.status(200).json({ text: UNVERIFIED_TEXT });
             return;
           default:
             res.status(200).json({ text: `Could not reject: ${result.kind}` });
@@ -190,6 +196,9 @@ export function slackRouter(
 
   return router;
 }
+
+/** AUDIT_PROOF_FAILED: the run isn't the one the gateway recorded. Nothing was decided. */
+const UNVERIFIED_TEXT = 'This action could not be verified against the audit log, so nothing was decided. Do not act on it; tell your administrator.';
 
 /**
  * Per-approval identity validation — runs before the machine.ts backstop.

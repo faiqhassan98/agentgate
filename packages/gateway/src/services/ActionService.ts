@@ -12,8 +12,8 @@ import { TxAudit } from '../audit/TxAudit';
 import { applyEventTx } from '../state-machine/repository';
 import type { ToolCatalog } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
-import { TERMINAL_STATES } from '../state-machine/machine';
-import type { State } from '../state-machine/machine';
+import { TERMINAL_STATES, type State } from '../state-machine/machine';
+import { loadRunView, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type ViewRow } from '../audit/proof';
 import type { PolicyFn } from '../policy/types';
 import type { Clock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
@@ -218,13 +218,8 @@ async function handleIdempotentConflict(
   clockOverride: Date | null,
   clock: Clock | undefined,
 ): Promise<ProposeResult> {
-  const { rows } = await client.query<{
-    id: string; correlation_id: string; current_state: string;
-    ttl_expires_at: Date; payload_hash: string; tool_name: string;
-    catalog_version: string | null;
-  }>(
-    `SELECT id, correlation_id, current_state, ttl_expires_at, payload_hash, tool_name, catalog_version
-     FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2`,
+  const { rows } = await client.query<ViewRow>(
+    `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2`,
     [actorId, idempotencyKey],
   );
 
@@ -233,7 +228,24 @@ async function handleIdempotentConflict(
     throw new SafeMessageError('idempotency conflict but no existing row found');
   }
 
-  const ex = rows[0];
+  // The run under this key must be one the gateway recorded: its proposal (by this
+  // agent, under this key) proven from verified audit events. A run the database
+  // login inserted to squat the key is refused (AUDIT_PROOF_FAILED), never replayed.
+  // A genuine run commits its row and its proposed event together, so it is proven here.
+  const proof = await loadRunView(client, config.auditHmacKeys, rows[0], 'idempotent_replay');
+  if (!proof.ok || proof.value.proposal.actorId !== actorId || proof.value.proposal.idempotencyKey !== idempotencyKey) {
+    await client.query('ROLLBACK');
+    if (proof.ok) reportUnproven('idempotent_replay', rows[0], 'proposed_event', 'the proposed event names another agent or key');
+    else reportUnproven('idempotent_replay', rows[0], proof.check, proof.detail);
+    return { kind: 'idempotent_unverified' };
+  }
+  const view = proof.value;
+  reportRowMismatch('idempotent_replay', rows[0], view.mismatches);
+  const ex = {
+    id: view.proposal.runId, correlation_id: view.proposal.correlationId, current_state: view.state,
+    ttl_expires_at: view.proposal.ttlExpiresAt, payload_hash: view.proposal.payloadHash,
+    tool_name: view.proposal.toolName, catalog_version: view.proposal.catalogVersion,
+  };
 
   // Use the INCOMING toolName but the STORED catalog_version:
   //   - different tool_name or payload → mismatch (hashes differ)
@@ -320,8 +332,8 @@ async function handleIdempotentConflict(
 
   await client.query('COMMIT');
 
-  if (TERMINAL_STATES.has(ex.current_state as State)) {
-    return { kind: 'idempotent', status: ex.current_state as State, correlationId: ex.correlation_id };
+  if (TERMINAL_STATES.has(ex.current_state) || ex.ttl_expires_at === null) {
+    return { kind: 'idempotent', status: ex.current_state, correlationId: ex.correlation_id };
   }
-  return { kind: 'idempotent', status: ex.current_state as State, correlationId: ex.correlation_id, ttlExpiresAt: ex.ttl_expires_at };
+  return { kind: 'idempotent', status: ex.current_state, correlationId: ex.correlation_id, ttlExpiresAt: ex.ttl_expires_at };
 }

@@ -1,10 +1,11 @@
 /**
  * Approval receipts: building, storing, and repairing missing ones.
  *
- * A receipt is written right after the approve/reject transaction commits, as
- * a separate step. If the database goes away in between (or the gateway dies),
- * the decision stands but has no receipt. Receipt repair finds such decisions
- * and signs the receipt afterwards.
+ * A receipt is written inside the approve/reject transaction. If signing or
+ * storing it fails there, the decision still commits, with a
+ * receipt_write_failed event, and has no receipt; so do decisions made before
+ * this version during an outage. Receipt repair finds such decisions and
+ * signs the receipt afterwards.
  *
  * Repair holds the receipt signing key, and the database role it runs as can
  * insert rows into action_runs, audit_events and quorum_votes. So it must never
@@ -21,22 +22,25 @@
  * fields that could not be proven (unverified).
  *
  * The automatic repair runs at startup and in every sweeper cycle, on any
- * number of instances at once: the insert is ON CONFLICT DO NOTHING on the
- * correlation_id primary key, so a receipt is stored once. With receipt signing
- * off it does nothing.
+ * number of instances at once: the insert takes a per-decision advisory lock
+ * and stores a receipt only if none that verifies is there yet. Receipt rows
+ * that don't verify (junk the database login inserted: migration 027) are
+ * ignored and reported. With receipt signing off it does nothing.
  */
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { GatewayConfig, KeyRing } from '../config';
 import { CURRENT_HASH_VERSION, type ChainedEvent } from '../audit/chain';
 import {
-  attempt, ChainProof, loadBindingCutoff, loadRunEvents, metaOf, proveDecisionEvent, proveProposal, refuse,
+  attempt, ChainProof, lifecycleOf, loadBindingCutoff, loadRunEvents, metaOf, proveDecisionEvent, proveProposal, refuse,
   requireCorrelation, type ProofCheck, type RunRow,
 } from '../audit/proof';
 import { ReasonCode } from '../errors/codes';
 import { makeAad, rehashStoredPayload } from '../crypto/payload';
 import { isUnavailableError } from '../db/pool';
 import { logger } from '../logger';
-import { signReceipt, type ReceiptKeyPair } from './signer';
+import { signReceipt, verifyReceiptSig, type ReceiptKeyPair } from './signer';
+import { alertOnce } from '../audit/alerts';
+import { withClient } from '../db/pool';
 import type { ApprovalReceipt, DecisionReceiptMarker, StoredReceipt, UnverifiedReceiptField } from './types';
 
 /** Decisions older than this are not looked at automatically (bounds the scan; covers any realistic outage). */
@@ -81,23 +85,106 @@ export function buildReceipt(src: ReceiptSource, activeKeyId: string): ApprovalR
   };
 }
 
-export async function fetchApproverIds(pool: Pool, runId: string): Promise<string[]> {
-  const { rows } = await pool.query<{ approver_id: string }>(
-    `SELECT approver_id FROM quorum_votes WHERE action_run_id = $1 ORDER BY voted_at ASC`,
-    [runId],
-  );
-  return rows.map(r => r.approver_id);
+// ── Stored receipts: only one that verifies counts ──────────────────────────
+
+/** The decision a receipt must be for (from a verified decision event). */
+export interface DecisionRef {
+  correlationId: string;
+  decision: 'approved' | 'rejected';
+  seqNo: number;
+  eventHash: string;
 }
 
-/** Stores a signed receipt once. Returns false if the run already had one. */
-export async function insertReceipt(pool: Pool, stored: StoredReceipt): Promise<boolean> {
-  const { rowCount } = await pool.query(
+/** At most this many stored rows are checked per decision (each is an Ed25519 verification). */
+export const RECEIPT_ROWS_CHECKED = 1000;
+
+/** Why a stored receipt doesn't count for decision `d`, or null if it does. */
+export function receiptProblem(stored: StoredReceipt, keys: KeyRing<ReceiptKeyPair>, d: DecisionRef): string | null {
+  const r = stored.receipt as Partial<ApprovalReceipt> | null;
+  if (typeof r !== 'object' || r === null) return 'not a receipt';
+  if (r.correlation_id !== d.correlationId || r.decision !== d.decision
+      || r.audit_seq_no !== d.seqNo || r.audit_event_hash !== d.eventHash) {
+    return 'it is not for this decision event';
+  }
+  const pair = typeof r.key_id === 'string' ? keys.keys.get(r.key_id) : undefined;
+  if (!pair) return 'its key_id is not one of the gateway\'s receipt keys';
+  if (typeof stored.signature !== 'string' || !verifyReceiptSig(stored.receipt, stored.signature, pair.publicKey)) {
+    return 'its signature does not verify';
+  }
+  return null;
+}
+
+export type ReceiptLookup =
+  | { kind: 'valid'; stored: StoredReceipt }
+  /** Rows name the decision, but none verifies (junk: reported). */
+  | { kind: 'invalid'; rows: number }
+  | { kind: 'none' };
+
+/**
+ * The stored receipt for a verified decision: the first row (in insertion
+ * order) that verifies with the gateway's receipt keys. Any row can be junk
+ * inserted by the database login (migration 027), so a row that doesn't
+ * verify is ignored and reported (receipt_invalid, once). With receipt signing
+ * off nothing can be verified: 'none'.
+ */
+export async function findReceipt(
+  db: Pool | PoolClient, keys: KeyRing<ReceiptKeyPair> | undefined, d: DecisionRef, site = 'receipt_read',
+): Promise<ReceiptLookup> {
+  if (!keys) return { kind: 'none' };
+  const { rows } = await db.query<{ id: string; receipt_json: ApprovalReceipt; signature: string }>(
+    `SELECT id, receipt_json, signature FROM public.approval_receipts
+      WHERE decision_seq_no = $1 ORDER BY id LIMIT $2`,
+    [d.seqNo, RECEIPT_ROWS_CHECKED],
+  );
+  let bad = 0;
+  for (const r of rows) {
+    const stored = { receipt: r.receipt_json, signature: r.signature };
+    const why = receiptProblem(stored, keys, d);
+    if (why === null) return { kind: 'valid', stored };
+    bad++;
+    alertOnce(`r:${r.id}`, { step: 'receipt_invalid', site, correlationId: d.correlationId, decisionSeqNo: d.seqNo, receiptRowId: r.id, detail: why },
+      'a stored approval receipt does not verify with the gateway\'s receipt keys; it is ignored (not written by the gateway)');
+  }
+  return bad > 0 ? { kind: 'invalid', rows: bad } : { kind: 'none' };
+}
+
+/** Advisory-lock namespace for "store a receipt for decision N" ('RCPT'). */
+export const RECEIPT_LOCK_NS = 0x52435054;
+
+/**
+ * Stores a signed receipt unless the decision already has one that verifies.
+ * Serialised per decision (advisory lock), so instances racing to repair the
+ * same decision store one. Junk rows for the decision don't stop it.
+ * Returns false if a valid receipt was already there.
+ */
+export async function insertReceipt(pool: Pool, stored: StoredReceipt, keys: KeyRing<ReceiptKeyPair>): Promise<boolean> {
+  const r = stored.receipt;
+  const d: DecisionRef = { correlationId: r.correlation_id, decision: r.decision, seqNo: r.audit_seq_no, eventHash: r.audit_event_hash };
+  return withClient(pool, async c => {
+    await c.query('BEGIN');
+    try {
+      await c.query('SELECT pg_advisory_xact_lock($1, hashtext($2::text))', [RECEIPT_LOCK_NS, String(d.seqNo)]);
+      if ((await findReceipt(c, keys, d, 'receipt_store')).kind === 'valid') {
+        await c.query('ROLLBACK');
+        return false;
+      }
+      await insertReceiptRow(c, stored);
+      await c.query('COMMIT');
+      return true;
+    } catch (err) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+  });
+}
+
+/** The plain INSERT (inside the decision's own transaction, where no other receipt can exist yet). */
+export async function insertReceiptRow(c: Pool | PoolClient, stored: StoredReceipt): Promise<void> {
+  await c.query(
     `INSERT INTO approval_receipts (correlation_id, decision, receipt_json, signature, key_id)
-     VALUES ($1, $2, $3::jsonb, $4, $5)
-     ON CONFLICT DO NOTHING`,
+     VALUES ($1, $2, $3::jsonb, $4, $5)`,
     [stored.receipt.correlation_id, stored.receipt.decision, JSON.stringify(stored.receipt), stored.signature, stored.receipt.key_id],
   );
-  return rowCount === 1;
 }
 
 // ── Proving a decision ───────────────────────────────────────────────────────
@@ -137,9 +224,22 @@ export type ProofResult =
 export interface Candidate extends RunRow {
   payload_encrypted: Buffer | null;
   payload_key_id: string | null;
+  /** A decision event in the window. Only a starting point: the decision signed is the verified one. */
   decision_seq: string;
   decision_at: Date;
+  /** That event's type and hash (a stored receipt for it that verifies means there is nothing to do). */
+  decision_type: 'approved' | 'rejected';
+  decision_hash: string;
   db_now: Date;
+  /** Receipt rows name this decision (valid or junk: checked by findReceipt). */
+  has_receipt_rows: boolean;
+}
+
+export interface ProveOptions {
+  /** Decisions without a receipt marker (operator backfill only). */
+  allowUnmarked: boolean;
+  /** Decisions from before correlation binding (operator backfill only: --include-legacy). */
+  allowLegacy?: boolean;
 }
 
 function markerOf(e: ChainedEvent): DecisionReceiptMarker | null {
@@ -176,28 +276,54 @@ const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
  *     are then listed as unverified.
  */
 export async function proveDecision(
-  pool: Pool, ctx: RepairContext, cand: Candidate, opts: { allowUnmarked: boolean },
+  pool: Pool, ctx: RepairContext, cand: Candidate, opts: ProveOptions,
 ): Promise<ProofResult> {
   const r = await attempt(() => prove(pool, ctx, cand, opts));
   return r.ok ? { ok: true, receipt: r.value } : r;
 }
 
-async function prove(pool: Pool, ctx: RepairContext, cand: Candidate, opts: { allowUnmarked: boolean }): Promise<ApprovalReceipt> {
+function isDecisionStep(e: ChainedEvent): boolean {
+  const m = metaOf(e);
+  if (e.eventType === 'approved') return m['from'] === 'pending_approval' && m['to'] === 'approved';
+  return e.eventType === 'rejected' && m['from'] === 'pending_approval' && m['to'] === 'rejected'
+    && m['reason'] === ReasonCode.REJECTED_BY_APPROVER;
+}
+
+async function prove(pool: Pool, ctx: RepairContext, cand: Candidate, opts: ProveOptions): Promise<ApprovalReceipt> {
   const chain = new ChainProof(pool, ctx.auditKeys, { step: 'receipt_repair', runId: cand.id });
   const cutoff = await loadBindingCutoff(pool);
   const all = await loadRunEvents(pool, cand.id);
 
-  // 1. The decision event.
-  const decisionSeq = Number(cand.decision_seq);
-  const d = all.find(e => e.seqNo === decisionSeq);
-  if (!d || d.actionRunId !== cand.id) refuse('decision', `no decision event #${decisionSeq} for this run`);
-  chain.require([d]);
-  if (d.seqNo <= cutoff) refuse('legacy', `the decision (audit event #${d.seqNo}) predates correlation binding (migration 026)`);
-
-  // 2. The proposal, and the correlation_id of every bound event.
+  // 1. The proposal, the correlation_id of every bound event, and the lifecycle,
+  //    from the verified events only: an unverified decision event (even a later
+  //    one) is ignored, never signed and never in the way.
   const verified = chain.keepValid(all);
+
+  // The event that made this run a candidate, first: when it doesn't verify and no
+  // other decision does, that is the reason (event_hmac); when it verifies but is
+  // no approval of a pending run or rejection by an approver, so is that (decision).
+  const seq = Number(cand.decision_seq);
+  const found = verified.find(e => e.seqNo === seq);
+  if (!found && !verified.some(e => e.eventType === 'approved' || e.eventType === 'rejected')) {
+    refuse('event_hmac', `audit event #${seq} (the decision) does not verify with the audit keys`);
+  }
+  if (found && !isDecisionStep(found)) {
+    refuse('decision', `audit event #${seq} is not an approval of a pending run or a rejection by an approver`);
+  }
+
   const proposal = proveProposal(cand, verified, cutoff);
   requireCorrelation(verified, cand.correlation_id, cutoff);
+  const life = lifecycleOf(verified);
+  if (!life.ok) refuse('lifecycle', life.why);
+
+  // 2. The decision: the verified approval, or rejection by an approver, in that lifecycle.
+  const d = life.steps.find(e => e.eventType === 'approved')
+    ?? life.steps.find(e => e.eventType === 'rejected' && metaOf(e)['reason'] === ReasonCode.REJECTED_BY_APPROVER);
+  if (!d) refuse('decision', 'the verified audit events record no decision by an approver');
+  const legacyDecision = d.seqNo <= cutoff;
+  if (legacyDecision && !opts.allowLegacy) {
+    refuse('legacy', `the decision (audit event #${d.seqNo}) predates correlation binding (migration 026)`);
+  }
 
   // 3. The decision, votes and approvers.
   const decided = await proveDecisionEvent(pool, chain, ctx, proposal, verified, d, cutoff);
@@ -217,14 +343,15 @@ async function prove(pool: Pool, ctx: RepairContext, cand: Candidate, opts: { al
 
   // 5. Marker: TTL and quorum threshold.
   const marker = markerOf(d);
-  let unverified: UnverifiedReceiptField[] | undefined;
+  const unverified: UnverifiedReceiptField[] = [];
+  if (legacyDecision) unverified.push('correlation_id');
   if (marker) {
     if (marker.ttl_expires_at !== iso(proposal.ttlExpiresAt)) refuse('ttl', 'the run TTL differs from the one recorded in the decision event');
     if (marker.quorum_threshold !== proposal.quorumThreshold) refuse('quorum_threshold', 'the run quorum threshold differs from the one recorded in the decision event');
   } else {
     if (!opts.allowUnmarked) refuse('marker', 'the decision event has no receipt marker (receipt signing was off, or the decision predates markers)');
     if (proposal.legacy) {
-      unverified = ['quorum_threshold', 'ttl_expires_at'];
+      unverified.push('quorum_threshold', 'ttl_expires_at');
       if (proposal.riskTier !== 3 && proposal.quorumThreshold !== 1) refuse('quorum_threshold', 'only tier-3 runs can have a quorum');
     }
   }
@@ -242,7 +369,7 @@ async function prove(pool: Pool, ctx: RepairContext, cand: Candidate, opts: { al
     // Vote order as recorded in the chain.
     ...(proposal.quorumThreshold > 1 ? { approverIds: decided.approverIds } : {}),
   }, ctx.receiptKeys.activeKeyId);
-  return { ...receipt, repaired_at: cand.db_now.toISOString(), ...(unverified ? { unverified } : {}) };
+  return { ...receipt, repaired_at: cand.db_now.toISOString(), ...(unverified.length > 0 ? { unverified } : {}) };
 }
 
 // ── Finding candidates ───────────────────────────────────────────────────────
@@ -253,49 +380,77 @@ export interface CandidateQuery {
   until: Date | null;
   /** Include decisions without a receipt marker (operator backfill only). */
   includeUnmarked: boolean;
+  /** Include decisions from before correlation binding (operator backfill only). */
+  includeLegacy?: boolean;
   /** Correlation IDs to leave out. */
   skip: string[];
+  /** Correlation IDs to leave out while they still have receipt rows (found to have a valid receipt). */
+  skipWhileReceipted?: string[];
   /** Keyset cursor: only decisions after this one. */
   after: { decidedAt: Date; id: string } | null;
   limit: number;
+  /** Decisions with no receipt rows at all first (automatic repair; no cursor). */
+  unreceiptedFirst?: boolean;
   /** Tests only: default RECEIPT_REPAIR_MIN_AGE_SECONDS. */
   minAgeSeconds?: number;
 }
 
 /**
- * Decisions with no receipt that a receipt could be signed for, oldest first.
- * Never fresher than RECEIPT_REPAIR_MIN_AGE_SECONDS: those are the normal path's.
+ * Runs with a decision event in the window that a receipt could be signed for,
+ * oldest first. Never fresher than RECEIPT_REPAIR_MIN_AGE_SECONDS: those are
+ * the normal path's.
+ *
+ * Nothing here is trusted: the run row's state isn't used (the login can move
+ * it), any matching decision event makes the run a candidate (the decision
+ * signed is the verified one, found by proveDecision), and receipt rows don't
+ * exclude a run (a junk row doesn't count: callers check with findReceipt).
  */
 export async function findCandidates(pool: Pool, q: CandidateQuery): Promise<Candidate[]> {
   const { rows } = await pool.query<Candidate>(
     `SELECT ar.id, ar.correlation_id, ar.actor_id, ar.idempotency_key, ar.tool_name, ar.catalog_version,
             ar.action_class, ar.risk_tier, ar.payload_hash, ar.payload_encrypted, ar.payload_key_id, ar.ttl_expires_at, ar.quorum_threshold,
-            ev.seq_no AS decision_seq, ev.created_at AS decision_at, clock_timestamp() AS db_now
+            ev.seq_no AS decision_seq, ev.created_at AS decision_at, ev.event_type AS decision_type, ev.event_hash AS decision_hash,
+            clock_timestamp() AS db_now,
+            EXISTS (SELECT 1 FROM approval_receipts r WHERE r.correlation_id = ar.correlation_id) AS has_receipt_rows
        FROM action_runs ar
        CROSS JOIN LATERAL (
-         SELECT seq_no, created_at, metadata, event_type
+         SELECT seq_no, created_at, event_type, event_hash
            FROM audit_events
           WHERE action_run_id = ar.id AND event_type IN ('approved', 'rejected')
-          ORDER BY seq_no DESC
+            AND (event_type = 'approved' OR metadata->>'reason' = $5)
+            AND ($6::boolean OR metadata ? 'receipt')
+            -- Decisions from before correlation binding (migration 026): only with --include-legacy.
+            AND ($11::boolean OR seq_no > (SELECT seq_no FROM audit_binding_cutoff WHERE id = 1))
+            AND created_at >= COALESCE($1::timestamptz, clock_timestamp() - make_interval(days => $2))
+            AND created_at <  LEAST(COALESCE($3::timestamptz, 'infinity'::timestamptz),
+                                    clock_timestamp() - make_interval(secs => $4))
+          ORDER BY seq_no
           LIMIT 1
        ) ev
-      WHERE (ar.approved_by IS NOT NULL OR ar.current_state = 'rejected')
-        AND ev.created_at >= COALESCE($1::timestamptz, clock_timestamp() - make_interval(days => $2))
-        AND ev.created_at <  LEAST(COALESCE($3::timestamptz, 'infinity'::timestamptz),
-                                   clock_timestamp() - make_interval(secs => $4))
-        AND NOT EXISTS (SELECT 1 FROM approval_receipts r WHERE r.correlation_id = ar.correlation_id)
-        AND (ev.event_type = 'approved' OR ev.metadata->>'reason' = $5)
-        AND ($6::boolean OR ev.metadata ? 'receipt')
-        AND NOT (ar.correlation_id::text = ANY($7::text[]))
+      WHERE NOT (ar.correlation_id::text = ANY($7::text[]))
+        AND NOT (ar.correlation_id::text = ANY($13::text[])
+                 AND EXISTS (SELECT 1 FROM approval_receipts r WHERE r.correlation_id = ar.correlation_id))
         AND ($8::timestamptz IS NULL OR (ev.created_at, ar.id::text) > ($8::timestamptz, $9::text))
-        -- Decisions from before correlation binding (migration 026) can't be proven: not candidates.
-        AND ev.seq_no > (SELECT seq_no FROM audit_binding_cutoff WHERE id = 1)
-      ORDER BY ev.created_at, ar.id::text
+      ORDER BY CASE WHEN $12::boolean THEN EXISTS (SELECT 1 FROM approval_receipts r WHERE r.correlation_id = ar.correlation_id) END,
+               ev.created_at, ar.id::text
       LIMIT $10`,
     [q.since, RECEIPT_REPAIR_LOOKBACK_DAYS, q.until, q.minAgeSeconds ?? RECEIPT_REPAIR_MIN_AGE_SECONDS, ReasonCode.REJECTED_BY_APPROVER,
-      q.includeUnmarked, q.skip, q.after?.decidedAt ?? null, q.after?.id ?? null, q.limit],
+      q.includeUnmarked, q.skip, q.after?.decidedAt ?? null, q.after?.id ?? null, q.limit, q.includeLegacy ?? false,
+      q.unreceiptedFirst ?? false, q.skipWhileReceipted ?? []],
   );
   return rows.map(r => ({ ...r, quorum_threshold: Number(r.quorum_threshold), risk_tier: Number(r.risk_tier) }));
+}
+
+/** The decision event a candidate was found by (unverified: only for looking up stored receipts). */
+function candidateDecision(c: Candidate): DecisionRef {
+  return { correlationId: c.correlation_id, decision: c.decision_type, seqNo: Number(c.decision_seq), eventHash: c.decision_hash };
+}
+
+/** Does the verified decision of this candidate already have a receipt that verifies? (Cheap when it has no rows.) */
+export async function hasValidReceipt(pool: Pool, ctx: RepairContext, c: Candidate, receipt: ApprovalReceipt): Promise<boolean> {
+  if (!c.has_receipt_rows) return false;
+  const d: DecisionRef = { correlationId: receipt.correlation_id, decision: receipt.decision, seqNo: receipt.audit_seq_no, eventHash: receipt.audit_event_hash };
+  return (await findReceipt(pool, ctx.receiptKeys, d, 'receipt_repair')).kind === 'valid';
 }
 
 // ── Automatic repair (startup and sweeper) ───────────────────────────────────
@@ -303,9 +458,16 @@ export async function findCandidates(pool: Pool, q: CandidateQuery): Promise<Can
 /** Per process: refusals are logged once and not retried; errors are retried after a while. */
 const refused = new Set<string>();
 const retryAt = new Map<string, number>();
+/**
+ * Per process: decisions found to have a valid receipt (correlation_id -> when
+ * to forget it). Skipped only while they still have receipt rows: the login
+ * can't delete receipts, but the owner can, and a decision with none left is a
+ * gap again.
+ */
+const done = new Map<string, number>();
 
 /** Test-only: forget refusals and errors seen by this process. */
-export function resetRepairMemory_TEST_ONLY(): void { refused.clear(); retryAt.clear(); }
+export function resetRepairMemory_TEST_ONLY(): void { refused.clear(); retryAt.clear(); done.clear(); }
 
 /** What one repair call did. */
 export interface RepairStats {
@@ -317,7 +479,8 @@ export interface RepairStats {
 
 /**
  * Signs the missing receipts of recent, marked decisions, up to batchSize per
- * call.
+ * call. "Missing" means no stored receipt verifies: a junk row in the table
+ * doesn't count (migration 027). Decisions with no receipt rows at all come first.
  * A decision that fails a check is refused (security error, logged once) and
  * one that can't be processed is skipped for a while; neither holds up the
  * others. Rethrows only when the database is unavailable.
@@ -332,15 +495,22 @@ export async function repairMissingReceipts(
   if (!ctx) return { examined: 0, stored: 0 };
   const now = performance.now();
   for (const [id, at] of retryAt) if (at <= now) retryAt.delete(id);
+  for (const [id, at] of done) if (at <= now) done.delete(id);
 
   const candidates = await findCandidates(pool, {
     since: null, until: null, includeUnmarked: false,
-    skip: [...refused, ...retryAt.keys()], after: null, limit: batchSize,
+    skip: [...refused, ...retryAt.keys()], skipWhileReceipted: [...done.keys()], after: null, limit: batchSize, unreceiptedFirst: true,
     ...(opts.minAgeSeconds !== undefined ? { minAgeSeconds: opts.minAgeSeconds } : {}),
   });
   let stored = 0;
   for (const c of candidates) {
     try {
+      // Cheap first: a stored receipt for this decision event that verifies with
+      // our keys was signed by a gateway after proving it.
+      if (c.has_receipt_rows && (await findReceipt(pool, ctx.receiptKeys, candidateDecision(c), 'receipt_repair')).kind === 'valid') {
+        done.set(c.correlation_id, now + RECEIPT_REPAIR_LOOKBACK_DAYS * 86_400_000);
+        continue;
+      }
       const proof = await proveDecision(pool, ctx, c, { allowUnmarked: false });
       if (!proof.ok) {
         refused.add(c.correlation_id);
@@ -348,10 +518,15 @@ export async function repairMissingReceipts(
           'receipt repair refused: the decision could not be proven from the audit log; no receipt signed');
         continue;
       }
-      if (await insertReceipt(pool, signReceipt(proof.receipt, ctx.receiptKeys))) {
+      if (await hasValidReceipt(pool, ctx, c, proof.receipt)) {
+        done.set(c.correlation_id, now + RECEIPT_REPAIR_LOOKBACK_DAYS * 86_400_000);
+        continue;
+      }
+      if (await insertReceipt(pool, signReceipt(proof.receipt, ctx.receiptKeys), ctx.receiptKeys)) {
         stored++;
         logger.info({ step: 'receipt_repaired', correlationId: c.correlation_id }, 'missing approval receipt created');
       }
+      done.set(c.correlation_id, now + RECEIPT_REPAIR_LOOKBACK_DAYS * 86_400_000);
     } catch (err) {
       if (isUnavailableError(err)) throw err;
       retryAt.set(c.correlation_id, now + RETRY_AFTER_ERROR_MS);

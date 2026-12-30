@@ -307,21 +307,38 @@ The executor never runs an external action twice, and a result it can't confirm 
 
 ### Missing approval receipts
 
-With receipt signing on, the receipt is written just after the decision commits. If the
-database or the gateway goes away in between, the decision stands but has no receipt. The
-gateway repairs this by itself, at startup and on every sweeper cycle. Repair holds the
+With receipt signing on, the receipt is signed and stored in the decision's own transaction
+(since migration 027): a decision that commits has its receipt. A decision can still lack one:
+- it was made by an older version, which wrote the receipt just after the commit, and the
+  database or the gateway went away in between;
+- storing the receipt failed (the decision then stands, with a `receipt_write_failed` audit
+  event);
+- the only rows that name it are junk (see below).
+
+The gateway repairs these by itself, at startup and on every sweeper cycle. Repair holds the
 receipt signing key. The database role it runs as can insert rows into `action_runs`,
-`audit_events` and `quorum_votes`. So repair never signs what those tables merely say. It
-signs only a decision it can **prove** from the HMAC-chained audit log.
+`audit_events`, `quorum_votes` and `approval_receipts`. So repair never signs what those tables
+merely say. It signs only a decision it can **prove** from the HMAC-chained audit log.
+
+**A receipt counts only if its signature verifies.** Any number of `approval_receipts` rows may
+name a decision (migration 027), because the database login can insert one. The gateway uses
+the first row, in insertion order, that verifies with one of its receipt keys and names that
+exact decision event (sequence number, hash, type, correlation ID). Every other row is ignored
+and logged once as `receipt_invalid` (`error`, `security: true`, with the row's `receiptRowId`).
+A junk row never stops repair: the genuine receipt is stored next to it. If a decision has only
+junk rows, `GET /approval/:id/receipt` answers `409 RECEIPT_INVALID` and the evidence export
+sets `receipt_invalid: true` on the run. At most 1000 rows per decision are checked.
 
 **What repair checks** before signing. It uses the chain's own verification code
 (`src/audit/chain.ts`) and the audit HMAC keys.
 
-1. **The decision event.** The latest `approved` or `rejected` event of the run: its HMAC,
-   key ID and hash version, and its links into the chain. The previous event's hash must be
-   in its `prev_event_hash`, and the next event (or the chain head) must link back to it. An
-   approval must be from `pending_approval` to `approved`. A rejection must be
-   `REJECTED_BY_APPROVER`.
+1. **The decision event.** The decision is taken from the run's verified lifecycle: its
+   events whose own HMAC (key ID, hash version) verifies, replayed as legal transitions. It is
+   the approval (`pending_approval` to `approved`), or a rejection with `REJECTED_BY_APPROVER`.
+   An event that doesn't verify (a later fake `approved`, say) is ignored and logged, so it
+   neither gets signed nor blocks the real decision. Damage next to the event in the chain is
+   an alert (`audit_neighbour_invalid`), not a refusal. Decisions made before correlation
+   binding (migration 026) are left to the operator (`--include-legacy`, below).
 2. **The proposal.** Exactly one verified `proposed` event, before the decision. The run row's
    proposer and idempotency key must match it.
 3. **What was decided.** The tool name, payload hash and catalog version must agree between
@@ -331,10 +348,10 @@ signs only a decision it can **prove** from the HMAC-chained audit log.
    records `receipt: {key_id, ttl_expires_at, quorum_threshold}` in its metadata, so the HMAC
    covers them. The run row's TTL and quorum threshold must match the marker. The decision
    must not be later than the TTL (with 60 s slack).
-5. **Quorum votes.** Each `quorum_vote` event is verified and must name its own approver and
-   the proposed payload. There must be no duplicates. The set of votes must equal the
-   `quorum_votes` table. There must be enough votes, and the final approval must be by the
-   last voter. A single-approver run must have no votes.
+5. **Quorum votes.** Only verified `quorum_vote` events count; each must name its own approver
+   and the proposed payload. There must be no duplicates and enough votes, and the final
+   approval must be by the last voter. A single-approver run must have no votes. The
+   `quorum_votes` table is not used: a row there proves nothing.
 6. **The approvers.** No approver (or voter) may be the proposer.
    - With `IDENTITY_TABLE_MODE=env`, each approver must be the configured `APPROVER_ID`.
    - With `IDENTITY_TABLE_MODE=db`, each one needs an `identities` row with role `approver`
@@ -358,12 +375,15 @@ skipped for 10 minutes and then retried.
 - **Unmarked decisions.** Decisions with no receipt marker are never repaired automatically.
   That covers decisions made while signing was off, and decisions made by a version from
   before markers existed. Turning signing on doesn't backfill them.
+- **Legacy decisions**, made before correlation binding (migration 026). Only
+  `repair-receipts --include-legacy` signs them.
 - **Other rejections.** A third wrong binding hash, expiry or policy gets no receipt, as
   before.
 
 **Other behaviour:**
 
-- Several instances can repair at once; each receipt is written once.
+- Several instances can repair at once; each decision gets one valid receipt (a lock per
+  decision around "is there a valid one? if not, store it").
 - With signing off, repair does nothing and doesn't query the database.
 - Repairs are logged as `receipt_repaired` (`info`) and counted in each `sweep cycle` line as
   `receiptsRepaired`. At startup the total is logged as `missing approval receipts created`.
@@ -381,26 +401,30 @@ which kind a receipt is:
 
 #### Backfilling with `repair-receipts`
 
-Two kinds of decision are repaired only by an operator, on purpose: decisions older than the
-7-day look-back, and unmarked ones. To do it, run the CLI with the gateway's own environment
+Three kinds of decision are repaired only by an operator, on purpose: decisions older than the
+7-day look-back, unmarked ones, and legacy ones (made before correlation binding). To do it, run the CLI with the gateway's own environment
 (`DATABASE_URL`, `AUDIT_HMAC_KEYS`, `PAYLOAD_KEYS`, `RECEIPT_SIGNING_KEYS`, identity settings).
 
 ```bash
 cd packages/gateway
 # 1. Always first: lists what would be signed and what would be refused, with the failed check. Writes nothing.
-npm run repair-receipts -- --dry-run --since 2026-01-01T00:00:00Z [--until <ISO time>] [--include-unmarked] [--limit N]
+npm run repair-receipts -- --dry-run --since 2026-01-01T00:00:00Z [--until <ISO time>] [--include-unmarked] [--include-legacy] [--limit N]
 # 2. Only after reading the dry run: signs.
-npm run repair-receipts -- --confirm --since 2026-01-01T00:00:00Z [--until <ISO time>] [--include-unmarked] [--limit N]
+npm run repair-receipts -- --confirm --since 2026-01-01T00:00:00Z [--until <ISO time>] [--include-unmarked] [--include-legacy] [--limit N]
 ```
 
 - One of `--dry-run` or `--confirm` is required. Signing needs `--confirm`.
 - `--since` is required. The window applies to the decision time.
 - Without `--include-unmarked`, only marked decisions are included.
+- Without `--include-legacy`, decisions from before correlation binding are not even listed.
+  With it, their receipt lists `correlation_id` in `unverified` (the decision event doesn't
+  name its run's correlation ID, so the receipt's can't be proven).
 - `--limit` (default 1000, at most 10000) caps how many decisions are examined. If `more` is
   `true` in the output, run again with a later `--since`.
 - Every decision goes through the same checks as the automatic repair.
-- Output is JSON: `would_sign` (dry run) or `signed` and `already_had_receipt` (confirm), then
-  `refused` (with `check` and `detail`) and `errors`.
+- Output is JSON: `would_sign` (dry run) or `signed` (confirm), `already_had_receipt` (a
+  receipt that verifies was already stored), `junk_receipt_rows_for` (decisions with rows that
+  don't verify), `refused` (with `check` and `detail`), `errors`, and the flags used.
 - Exit codes: `0` nothing refused; `1` something was refused or couldn't be processed; `2`
   usage or configuration error (nothing written); `3` database unavailable.
 
@@ -424,9 +448,11 @@ Against the app role, these columns are protected only by the table triggers.
   it like the normal path would have.
 - **The env-mode approver check uses the current `APPROVER_ID`.** After you change it, older
   genuine decisions are refused, not signed. Backfill them with the old setting if needed.
-- **Inserted events can only block a repair, never cause a signature.** Someone with the app
-  role can insert fake events next to a real decision. That makes its proof fail, so the
-  receipt is refused and logged. It is never forged.
+- **Inserted rows neither cause a signature nor block one.** Someone with the app role can
+  insert fake events, votes and receipts next to a real decision. Fake events and votes are
+  ignored (and logged); a fake receipt is ignored and the real one is signed next to it. Run
+  columns changed past the triggers (by the owner, not the app role) still make the proof fail:
+  that decision is refused and logged, never forged.
 
 ### After an outage
 
@@ -460,19 +486,67 @@ under [While they are connected](#while-they-are-connected).
 
 ### Cut them off
 
-1. Rotate the password: `ALTER ROLE agentgate_app PASSWORD '<new>'` (as the database owner).
-2. End every session of the login, theirs included:
-   `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'agentgate_app';`
-3. Restart every gateway instance with the new password in `DATABASE_URL`.
+Run `rotate-app-login` as the database owner, then restart every gateway instance with the new
+password. The new password is the one in `DATABASE_URL`, the URL the restarted gateway will use
+(or stdin with `--password-stdin`). It must be 16–1024 printable ASCII characters without
+spaces. It never appears on the command line, in the output, or in the database's own logs: the
+command sends PostgreSQL only a SCRAM-SHA-256 verifier.
 
-At startup the gateway puts right the session defaults stored on its own login (any role can
-run `ALTER ROLE <itself> SET ...`, and the setting outlives the password and every session).
-It removes all of them except `statement_timeout` and `lock_timeout`. It sets those two back
-to migration 007's values (5 s / 3 s) if they are missing or outside 1 s–10 min (statement) or
-100 ms–10 min (lock). Anything it changed is logged once as
-`db_role_settings_reset` (`security: true`, setting names only). Don't keep your own
+```bash
+cd packages/gateway
+npm run build
+# DATABASE_ADMIN_URL: the owner, as for migrations. DATABASE_URL: agentgate_app with the NEW password.
+npm run rotate-app-login
+# or, with the new password in a file only you can read:
+npm run rotate-app-login -- --password-stdin < new-password.txt
+```
+
+One command does all of this, in this order:
+
+1. `ALTER ROLE agentgate_app NOLOGIN`, so no new session can start.
+2. Ends every `agentgate_app` session (theirs and the gateway's), and waits until none is left.
+3. In one transaction: removes every session default stored on the login, for every database
+   (`RESET ALL`, and `IN DATABASE <db> RESET ALL` for each database that has one), sets
+   `statement_timeout` / `lock_timeout` back to migration 007's values (5 s / 3 s), sets the new
+   password and `LOGIN`.
+
+It prints a JSON summary (setting names only, never values): `settings_removed` as
+`<database>:<name>` (`*` = every database), `sessions_ended`, and `prepared_transactions` (see
+below). Exit 0 means done. Exit 1 means it failed, and the output says whether the login was left
+`NOLOGIN`. In that case the gateway can't connect until you run the command again. Exit 2 means
+a usage or configuration error, and nothing was changed. If you had tuned the two timeouts,
+set them again afterwards.
+
+A plain `ALTER ROLE agentgate_app PASSWORD ...` is not enough. Any role can store session
+defaults on itself (`ALTER ROLE <itself> SET ...`), and they outlive a password change and every
+session. Some act before the first query on a new session:
+- `local_preload_libraries = 'nope'` makes every login fail.
+- `idle_session_timeout = '1ms'` ends each session as soon as it is idle.
+
+The login can also change its own password between your `ALTER ROLE` and the end of its
+sessions. The order above closes both.
+
+#### The gateway's own clean-up (best effort)
+
+At startup, before its pool opens, the gateway puts right the defaults stored on its login for its
+own database. It does this on a session whose startup options override the defaults it knows
+can stop the clean-up: the timeouts, read-only, `search_path`, `role`,
+`local_preload_libraries`, `idle_session_timeout` and `exit_on_error`. It removes every default
+except `statement_timeout` and `lock_timeout`. It sets those two back to 5 s / 3 s if they are
+missing or outside 1 s–10 min (statement) or 100 ms–10 min (lock). Anything it changed is logged
+once as `db_role_settings_reset` (`security: true`, setting names only). Don't keep your own
 role-level settings on `agentgate_app`: the gateway removes them. Tune the two timeouts within
 the bounds above.
+
+What it can't cover, and why `rotate-app-login` is the recovery:
+- **A stopping default that isn't on its override list.** The clean-up session never starts, so the
+  gateway exits at startup with `could not verify DB role`. One example is `transaction_timeout`
+  on PostgreSQL 17 and later: the gateway can't name it, because an unknown parameter fails the
+  login on 16. Another is any such parameter a later PostgreSQL adds.
+- **Defaults stored for other databases.** The gateway connects to one database. They don't
+  affect it, but `rotate-app-login` removes them too.
+- **Changes made while the gateway runs.** New connections pick them up until the next restart.
+- **The password.** The login can change its own password. Only the owner can take it back.
 
 ### What they can't leave behind
 
@@ -484,10 +558,12 @@ the bounds above.
   gateway ignores it and logs `audit_event_unverified` or `audit_neighbour_invalid`
   (`security: true`), and later events chain onto it. The rows can't be deleted, so `verify`
   reports the first one (exit 1) from then on. Keep that report with the incident record.
-- **Stored session defaults.** The gateway puts them right at startup (above).
+- **Stored session defaults.** `rotate-app-login` removes them in every database (above). The
+  gateway's own startup clean-up is a second line, not the recovery.
 - **Prepared transactions.** These outlive sessions and keep their locks. PostgreSQL disables
   them by default (`max_prepared_transactions = 0`), and the gateway doesn't use them: keep it
-  0. If it isn't, check `SELECT gid, owner FROM pg_prepared_xacts;` and run
+  0. If it isn't, `rotate-app-login` reports how many the login owns (`prepared_transactions`).
+  List them with `SELECT gid, owner FROM pg_prepared_xacts;` and run
   `ROLLBACK PREPARED '<gid>'` for each one owned by `agentgate_app`.
 
 ### What they can leave behind, and how to clear it
@@ -497,11 +573,13 @@ same writes. None of them can cause an execution or a valid receipt.
 
 | Left behind | Effect | Clear it (as the owner) |
 |---|---|---|
-| A run inserted under an agent's future idempotency key | That key returns the junk run, which never executes (it has no `proposed` event). Proving the run on an idempotent replay comes in Stage 2. | Have the agent use a new key, or delete the run: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM action_runs WHERE id = '<id>'; COMMIT;` (only runs with no audit events). |
-| Genuine runs moved to another state, or `execution_result` / `failure_*` rewritten | The executor proves every run from the chain, so no unproven execution. The status and result an agent reads can be wrong until Stage 2 checks them against the chain. | Re-propose under a new key. The audit chain holds the true lifecycle. |
+| A run inserted under an agent's future idempotency key | That key answers `409 AUDIT_PROOF_FAILED` (logged as `run_unproven`), never the junk run's status. The run never executes. | Have the agent use a new key, or delete the run: `BEGIN; SET LOCAL session_replication_role = replica; DELETE FROM action_runs WHERE id = '<id>'; COMMIT;` (only runs with no audit events). |
+| A run row with no genuine proposal (any state) | Not served: status, result, detail and evidence answer `409 AUDIT_PROOF_FAILED`; agent-range evidence leaves it out; deciding it is refused; the queue and History mark it "Can't be verified". | Delete it as above. |
+| Genuine runs moved to another state, or `execution_result` / `failure_message` rewritten | Nothing executes or is decided on the row's word. Status, results, the runs list and evidence take the state from the chain (logged as `run_row_mismatch`). A rewritten failure message is replaced by a notice; a rewritten `execution_result` is left out of evidence (`execution_result_unverified`). A genuine pending run moved this way can't be decided any more (`409 AUDIT_PROOF_FAILED`) until its TTL ends it. | Re-propose under a new key. The audit chain holds the true lifecycle. |
 | A junk `execution_claimed` event for a genuine run | The real claim hits the one-claim-per-run index. The run fails closed (not executed). | Re-propose. |
-| A junk `quorum_votes` row for an approver | That approver's vote on that run is refused, and the run may expire. Stage 2 counts verified votes only. | Re-propose, or delete the row in replica mode. |
-| A junk receipt for a decision whose receipt was never written | Possible only while a receipt is missing (after an outage). It blocks the real receipt. Stage 2 checks signatures on read and in repair. | Delete it in replica mode, then run `repair-receipts` (see [Missing approval receipts](#missing-approval-receipts)). |
+| Junk `quorum_votes` rows | Ignored: only verified `quorum_vote` events count, and the real vote is recorded. | Nothing to do (disk only). |
+| Junk audit events next to a run (fake decisions, votes, binding-hash strikes) | Ignored and logged (`audit_event_unverified`). `verify` reports the first one. | Keep the report with the incident record. |
+| Junk `approval_receipts` rows | Ignored and logged (`receipt_invalid`). Repair signs the real receipt next to them. A decision with only junk rows answers `409 RECEIPT_INVALID`. | Nothing to do; for an unmarked or legacy decision, run `repair-receipts` (see [Missing approval receipts](#missing-approval-receipts)). |
 | `circuit_breaker` rows (tripped, far-future `reset_at`) | The tool is blocked. Stage 3 derives the breaker from audit events. | `DELETE FROM circuit_breaker;` |
 | `rate_cap` rows (inflated or future windows) | The actor and tool are rate-limited. Stage 3 counts from audit events. | `DELETE FROM rate_cap;` (current-window counts start again). |
 | A `tool_catalogs` row under a version the gateway hasn't recorded yet | The stored copy of that catalog is wrong (the gateway uses its own file). Stage 3 checks the content at startup. | Delete the row in replica mode, then restart the gateway. |
@@ -509,7 +587,7 @@ same writes. None of them can cause an execution or a valid receipt.
 
 ### While they are connected
 
-Each item below ends when their sessions are ended (step 2 above).
+Each item below ends when their sessions are ended (`rotate-app-login` above).
 
 - **Holding the chain head lock.** Calling `audit_lock_head()` in an open transaction makes
   every audit write wait, and then time out (`lock_timeout`). List the sessions involved with
@@ -521,9 +599,39 @@ Each item below ends when their sessions are ended (step 2 above).
   `ALTER ROLE agentgate_app CONNECTION LIMIT <n>;`.
 - **Ending the gateway's own sessions** (`pg_terminate_backend` works within the same role).
   The gateway reconnects (see [Database outages](#database-outages)).
-- **Changing its own session defaults mid-run.** New connections pick them up until the restart
-  in step 3.
+- **Changing its own session defaults mid-run.** New connections pick them up until
+  `rotate-app-login` and the restart.
 - **Filling the disk** with junk rows. Watch the database size, and see the table above.
+
+### Runs the chain can't prove
+
+Every decision (UI and Slack), the agent's status and result, the approval screens, the runs list,
+the evidence export and the receipt API read a run from its HMAC-verified audit events. The run
+row is only an index:
+
+- **A run with no genuine proposal, or whose verified events don't form a legal lifecycle**, is
+  not served or acted on. The API answers `409 AUDIT_PROOF_FAILED`, and the gateway logs
+  `run_unproven` (`error`, `security: true`, with the failed `check`).
+- **A row that differs from its chain** (state, approver, TTL, ...) is read with the chain's
+  values, and logged once as `run_row_mismatch` with the `fields`. Approve and reject refuse it
+  (`409 AUDIT_PROOF_FAILED`, or `PAYLOAD_INTEGRITY_FAILED` for the tool, payload hash, catalog
+  version, proposer or idempotency key).
+- **Failure details.** The failure event records the status code and an HMAC of the connector's
+  message (the message itself stays out of the audit log). The result API serves the stored
+  message only while it matches. Failures recorded before this version show a generic message.
+- **Evidence.** `execution_result` is exported only while its hash matches the one in the
+  verified `executed` event.
+
+`GET /audit` and the History list are an index of what the tables hold, not a proof: use
+`verify` and the evidence export for that.
+
+### Upgrading to migration 027
+
+Migration 027 lets several receipt rows name one decision (see
+[Missing approval receipts](#missing-approval-receipts)). It needs no preparation and keeps
+every stored receipt. A gateway with this change refuses to start until 027 is applied
+(`apply migration 027`). Gateways built before it keep working on the new schema while you
+roll out, but they don't check receipt signatures.
 
 ### Upgrading to migration 026
 

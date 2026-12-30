@@ -130,6 +130,22 @@ export async function main(): Promise<void> {
     process.exit(1);
     return;
   }
+  // Migration 027: receipts are looked up by decision and row id (several rows may name one decision).
+  try {
+    const { rows } = await pool.query<{ ok: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = 'public' AND table_name = 'approval_receipts' AND column_name = 'id') AS ok`,
+    );
+    if (rows[0]?.ok === false) {
+      logger.fatal('database schema is out of date: apply migration 027 (npm run migrate)');
+      process.exit(1);
+      return;
+    }
+  } catch (err) {
+    logger.fatal({ err }, 'could not check the database schema (apply migration 027)');
+    process.exit(1);
+    return;
+  }
 
   // Record this catalog version if it's new. ON CONFLICT DO NOTHING is safe
   // because tool_catalogs is append-only and version is the PK.
@@ -145,8 +161,9 @@ export async function main(): Promise<void> {
     return;
   }
 
-  // Approve/reject decisions whose receipt was never written (the database or the gateway went
-  // away right after the decision committed). Safe on any number of instances at once.
+  // Approve/reject decisions with no receipt that verifies: written in the decision's own
+  // transaction since migration 027, so these are older gaps, decisions whose receipt write
+  // failed, or ones where only junk rows name the decision. Safe on any number of instances at once.
   const receiptRepair = repairContext(config);
   try {
     let repaired = 0;

@@ -8,8 +8,10 @@
  * role = gateway_role (which lacks the receipt grant), statement_timeout = 0
  * (the gateway refuses to start) or 1 ms (every query is cancelled).
  *
- * Rotating the password means restarting the gateway with the new one, so the
- * gateway puts its login's settings right at startup, before its pool opens:
+ * The recovery is the owner-run rotate-app-login command, which resets them
+ * for every database. As a second line, the gateway puts its login's settings
+ * right at startup, before its pool opens (best effort: see
+ * CLEANUP_SESSION_OPTIONS):
  *  - every per-database setting, and every setting other than the two timeouts
  *    migration 007 sets, is removed;
  *  - statement_timeout / lock_timeout outside TIMEOUT_BOUNDS_MS (or missing, or
@@ -23,10 +25,20 @@ import type { ClientBase } from 'pg';
  * Startup options for the connection that runs normaliseRoleSettings. They
  * outrank the login's stored defaults (client options take precedence over
  * ALTER ROLE ... SET), so a stored 1 ms timeout, read-only default, empty
- * search_path or other role can't stop the clean-up itself.
+ * search_path, other role, library to preload (every login fails), idle-session
+ * timeout (the session ends while idle) or exit_on_error can't stop the
+ * clean-up itself.
+ *
+ * Best effort: it covers only the parameters named here. A stored default this
+ * list doesn't override and that stops a session (on PostgreSQL 17+,
+ * transaction_timeout, which can't be named here while 16 is supported: an
+ * unknown parameter fails the login) still stops the gateway at startup. The
+ * recovery that doesn't depend on this list is the owner-run rotate-app-login
+ * command (src/cli/rotate-app-login.ts, docs/operations.md).
  */
 export const CLEANUP_SESSION_OPTIONS =
   '-c statement_timeout=30s -c lock_timeout=10s -c idle_in_transaction_session_timeout=0 ' +
+  '-c idle_session_timeout=0 -c local_preload_libraries= -c exit_on_error=off ' +
   '-c default_transaction_read_only=off -c search_path=pg_catalog -c role=none';
 
 /** Migration 007's values. */

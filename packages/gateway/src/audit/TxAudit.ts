@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import type { KeyRing } from '../config';
 import type { Clock } from '../clock';
-import type { AuditEventInput } from './chain';
+import type { AuditEventInput, ChainedEvent } from './chain';
 import { batchFlush } from './writer';
 
 /**
@@ -37,7 +37,8 @@ export class TxAudit {
     this.pending.push(input);
   }
 
-  async flush(client: PoolClient, keyRing: KeyRing<string>): Promise<void> {
-    await batchFlush(client, this.pending, keyRing, this.clock);
+  /** Appends every collected event; returns them as written (seq order). */
+  async flush(client: PoolClient, keyRing: KeyRing<string>): Promise<ChainedEvent[]> {
+    return batchFlush(client, this.pending, keyRing, this.clock);
   }
 }

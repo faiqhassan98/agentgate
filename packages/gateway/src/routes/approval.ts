@@ -24,6 +24,7 @@ export function approvalRouter(service: ApprovalService): express.Router {
         correlationId: req.params['id'] as string,
       });
       if (result.kind === 'not_found') { res.status(404).json({ error: 'NOT_FOUND' }); return; }
+      if (result.kind === 'unverified') { res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED }); return; }
       res.status(200).json({
         status: result.status,
         correlation_id: result.correlationId,
@@ -49,6 +50,8 @@ export function approvalRouter(service: ApprovalService): express.Router {
           res.status(500).json({ error: 'internal' }); return;
         case 'audit_error':
           res.status(503).set('Retry-After', '1').json({ error: 'internal' }); return;
+        case 'unverified':
+          res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED }); return;
         case 'found':
           res.setHeader('Cache-Control', 'no-store');
           res.status(200).json({
@@ -97,6 +100,7 @@ export function approvalRouter(service: ApprovalService): express.Router {
         case 'outcome_unknown':        res.status(409).json({ error: ReasonCode.OUTCOME_UNKNOWN }); return;
         case 'conflict':               res.status(409).json({ error: result.reason }); return;
         case 'duplicate_vote':         res.status(409).json({ error: ReasonCode.DUPLICATE_VOTE }); return;
+        case 'unverified':             res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED }); return;
         case 'vote_recorded':          res.status(202).json({ status: 'vote_recorded', votes_so_far: result.votesSoFar, quorum_threshold: result.quorumThreshold }); return;
         case 'approved':               res.status(200).json({ status: 'approved' }); return;
       }
@@ -131,6 +135,7 @@ export function approvalRouter(service: ApprovalService): express.Router {
       switch (result.kind) {
         case 'not_found': res.status(404).json({ error: 'NOT_FOUND' }); return;
         case 'conflict':  res.status(409).json({ error: result.reason }); return;
+        case 'unverified': res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED }); return;
         case 'rejected':  res.status(200).json({ status: 'rejected' }); return;
       }
     } catch (err) { next(err); }
@@ -145,6 +150,13 @@ export function approvalRouter(service: ApprovalService): express.Router {
       const result = await service.getReceipt(req.params['id'] as string);
       if (result.kind === 'not_found') {
         res.status(404).json({ error: 'NOT_FOUND' }); return;
+      }
+      if (result.kind === 'unverified') {
+        res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED }); return;
+      }
+      if (result.kind === 'invalid') {
+        // Stored rows name the decision, but none verifies with the gateway's keys (logged as receipt_invalid).
+        res.status(409).json({ error: ReasonCode.RECEIPT_INVALID }); return;
       }
       res.setHeader('Cache-Control', 'no-store');
       res.status(200).json(result.stored);

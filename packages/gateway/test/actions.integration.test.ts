@@ -8,7 +8,7 @@ import { ToolCatalog } from '../src/tools/registry';
 import { loadCatalog } from '../src/tools/catalog';
 import type { PolicyFn } from '../src/routes/actions';
 import { ReasonCode } from '../src/errors/codes';
-import { adminSeed } from './helpers/adminSeed';
+import { executeRun } from './helpers/seedRuns';
 import { IDEM_MISMATCH_LOCK_NS } from '../src/services/ActionService';
 import { PRE_CHECK_CAP, GRIND_CAP } from '../src/policy/limits';
 import { testDatabaseUrl } from './helpers/testDb';
@@ -205,11 +205,8 @@ describe('POST /actions — idempotency', () => {
     const r1 = await request(app).post('/actions').set(agentHeaders()).send(body);
     expect(r1.status).toBe(200);
 
-    // Manually advance to executed via DB (simulating execution completing)
-    await adminSeed(pool,
-      `UPDATE action_runs SET current_state = 'executed' WHERE correlation_id = $1`,
-      [r1.body.correlation_id],
-    );
+    // Advance to executed as the executor records it (simulating execution completing)
+    await executeRun(pool, config, r1.body.correlation_id);
 
     const r2 = await request(app).post('/actions').set(agentHeaders()).send(body);
     expect(r2.status).toBe(200);

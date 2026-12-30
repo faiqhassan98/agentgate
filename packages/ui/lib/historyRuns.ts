@@ -21,6 +21,8 @@ export interface HistoryRun {
   decided_at?: string | null;
   /** The run's binding hash (approver-only); a receipt's binding_hash must equal it. */
   payload_hash?: string;
+  /** false: the gateway can't prove this run from its audit log, or its row says something else. */
+  verified?: boolean;
 }
 
 export interface HistoryResponse {

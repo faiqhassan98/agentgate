@@ -16,7 +16,6 @@ import { Pool } from 'pg';
 import { batchFlush, loadChain } from '../src/audit/writer';
 import { verifyChain } from '../src/audit/chain';
 import { resetAndMigrate } from './helpers/migrate';
-import { adminSeed } from './helpers/adminSeed';
 import { makeKeyRing, type GatewayConfig } from '../src/config';
 import type { Clock } from '../src/clock';
 import { withDbNow_TEST_ONLY } from '../src/state-machine/repository';
@@ -346,9 +345,12 @@ test('approve rejects expired TTL even when JS Date is 10 min in the past', asyn
   });
   expect(a1.kind).toBe('approved');
 
-  // 8b. Propose second run, move its TTL 1 s into the past via SQL, then try to
-  //     approve with JS Date faked -10 min (a JS-clock decision would wrongly allow it).
-  const r2 = await svcActionSvc.propose({
+  // 8b. Propose second run with a 1 s TTL and let it pass (the TTL recorded in its
+  //     proposed event: a TTL changed with SQL no longer matches the audit log and is
+  //     refused as AUDIT_PROOF_FAILED), then try to approve with JS Date faked -10 min
+  //     (a JS-clock decision would wrongly allow it).
+  const shortTtl = createActionService(svcPool, { ...svcConfig, defaultTtlSeconds: 1 }, svcPolicy, svcCatalog);
+  const r2 = await shortTtl.propose({
     actorId: SVC_ACTOR,
     idempotencyKey: randomUUID(),
     toolName: 'dbc_write',
@@ -356,13 +358,7 @@ test('approve rejects expired TTL even when JS Date is 10 min in the past', asyn
   });
   expect(r2.kind).toBe('pending_approval');
   if (r2.kind !== 'pending_approval') return;
-
-  await adminSeed(admin,
-    `UPDATE action_runs
-     SET ttl_expires_at = clock_timestamp() - interval '1 second'
-     WHERE correlation_id = $1`,
-    [r2.correlationId],
-  );
+  await new Promise(r => setTimeout(r, 1_500));
 
   jest.useFakeTimers({ now: Date.now() - 10 * 60_000, doNotFake: [...DO_NOT_FAKE] });
   try {

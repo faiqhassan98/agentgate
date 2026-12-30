@@ -144,3 +144,37 @@ describe('the login can store session defaults that would stop the gateway for g
       .toMatch(/permission denied/);
   });
 });
+
+describe('settings that stop a session before the clean-up runs on it (best effort: see docs/operations.md)', () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+  it('local_preload_libraries = nope: every plain login fails; the clean-up session overrides it and removes it', async () => {
+    await asApp(c => c.query(`ALTER ROLE agentgate_app SET local_preload_libraries = 'nope'`));
+    // Without the override the login can't open a session at all.
+    await expect(asApp(c => c.query('SELECT 1'))).rejects.toThrow(/nope/);
+    const report = await cleanUp();
+    expect(report).toEqual({ removed: ['local_preload_libraries'], restored: [] });
+    expect(await storedSettings()).toEqual(['lock_timeout=3s', 'statement_timeout=5s']);
+    await expectHealthySession();
+  });
+
+  it('idle_session_timeout = 1ms: an idle session is ended; the clean-up session overrides it and removes it', async () => {
+    await asApp(c => c.query(`ALTER ROLE agentgate_app SET idle_session_timeout = '1ms'`));
+    // Without the override the session is ended as soon as it is idle.
+    await expect(asApp(async c => { await sleep(200); return c.query('SELECT 1'); })).rejects.toThrow();
+    const report = await asApp(async c => { await sleep(200); return normaliseRoleSettings(c); }, CLEANUP_SESSION_OPTIONS);
+    expect(report).toEqual({ removed: ['idle_session_timeout'], restored: [] });
+    expect(await storedSettings()).toEqual(['lock_timeout=3s', 'statement_timeout=5s']);
+    await expectHealthySession();
+  });
+
+  it('exit_on_error = on: the clean-up session overrides it and removes it', async () => {
+    await asApp(c => c.query(`ALTER ROLE agentgate_app SET exit_on_error = on`));
+    const report = await asApp(async c => {
+      await c.query('SELECT 1/0').catch(() => undefined); // an error must not end the clean-up session
+      return normaliseRoleSettings(c);
+    }, CLEANUP_SESSION_OPTIONS);
+    expect(report).toEqual({ removed: ['exit_on_error'], restored: [] });
+    await expectHealthySession();
+  });
+});

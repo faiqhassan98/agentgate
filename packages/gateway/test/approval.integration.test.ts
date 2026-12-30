@@ -409,7 +409,9 @@ describe('POST /approval/:id/reject', () => {
 
   it('reject already-rejected run → 409 INVALID_TRANSITION', async () => {
     const { correlationId } = await seedPendingRun({});
-    await seed(`UPDATE action_runs SET current_state = 'rejected' WHERE correlation_id = $1`, [correlationId]);
+    // Rejected for real (its audit event): the chain, not the row, says what state a run is in.
+    const first = await request(makeApp()).post(`/approval/${correlationId}/reject`).set(approverHeaders()).send({});
+    expect(first.status).toBe(200);
 
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/reject`)
@@ -555,7 +557,7 @@ describe('rejection_note', () => {
         ['approval_hash_mismatch', { approver_id: APPROVER_ID }],
       ] as const) {
         await appendAuditEvent(client, {
-          actionRunId: id, correlationId: 'test-correlation', eventType, actorId: APPROVER_ID,
+          actionRunId: id, correlationId, eventType, actorId: APPROVER_ID,
           toolName: SEED_TOOL, payloadHash: hash, metadata,
         }, config.auditHmacKeys);
       }
@@ -618,8 +620,11 @@ describe('approval router — :id UUID validation', () => {
 // ---------------------------------------------------------------------------
 describe('409 for STATE_CONFLICT and INVALID_TRANSITION', () => {
   it('approve on a blocked run → 409 INVALID_TRANSITION', async () => {
-    const { correlationId, hash } = await seedPendingRun({});
-    await seed(`UPDATE action_runs SET current_state = 'blocked' WHERE correlation_id = $1`, [correlationId]);
+    // Blocked by policy for real (its audit event): the chain, not the row, says what state a run is in.
+    const { correlationId, hash } = await seedRun(pool, config, {
+      state: 'blocked', toolName: SEED_TOOL, actionClass: 'write', riskTier: 2,
+      actorId: AGENT_ID, idempotencyKey: uniqueKey(), payload: { ...SEED_PAYLOAD_OBJ }, catalogVersion: null,
+    });
     const res = await request(makeApp())
       .post(`/approval/${correlationId}/approve`)
       .set(approverHeaders())

@@ -410,6 +410,38 @@ describe('repair-receipts CLI', () => {
     await pool.query('UPDATE audit_binding_cutoff SET seq_no = 0 WHERE id = 1');
   });
 
+  it('--include-legacy: a decision from before correlation binding is signed only on request, with correlation_id listed as unverified', async () => {
+    const at = (m: number) => ago(14_800 + m);
+    const run = await seedProposal(pool, unsigned, { at: at(4) });
+    await decide(pool, unsigned, run, 'approve', ['appr-1'], at(3));
+    // Proposal and decision both before the cutoff (as if made before migration 026).
+    await pool.query('UPDATE audit_binding_cutoff SET seq_no = (SELECT seq_no FROM audit_chain_head WHERE id = 1) WHERE id = 1');
+    try {
+      const window = { since: at(5).now(), until: at(1).now() };
+      const base: RepairReceiptsArgs = { mode: 'dry-run', includeUnmarked: true, limit: 1000, ...window };
+
+      // Without the flag it isn't even a candidate: nothing listed, nothing refused.
+      const without = JSON.parse((await runRepairReceipts(pool, ctx, base)).output);
+      expect(without).toMatchObject({ would_sign: [], refused: [], include_legacy: false });
+      expect(parseRepairArgs(['--dry-run', '--since', window.since.toISOString(), '--include-legacy'])).toMatchObject({ includeLegacy: true });
+
+      const dry = JSON.parse((await runRepairReceipts(pool, ctx, { ...base, includeLegacy: true })).output);
+      expect(dry).toMatchObject({ include_legacy: true, refused: [] });
+      expect(dry.would_sign).toEqual([expect.objectContaining({
+        correlation_id: run.correlationId, decision: 'approved', unverified: ['correlation_id', 'quorum_threshold', 'ttl_expires_at'],
+      })]);
+      expect(await receiptOf(pool, run.correlationId)).toBeUndefined();
+
+      const conf = JSON.parse((await runRepairReceipts(pool, ctx, { ...base, mode: 'confirm', includeLegacy: true })).output);
+      expect(conf.signed.map((x: { correlation_id: string }) => x.correlation_id)).toEqual([run.correlationId]);
+      const r = (await receiptOf(pool, run.correlationId))!;
+      expect(r.receipt_json.unverified).toEqual(['correlation_id', 'quorum_threshold', 'ttl_expires_at']);
+      expect(verifyReceiptSig(r.receipt_json, r.signature, PUB)).toBe(true);
+    } finally {
+      await pool.query('UPDATE audit_binding_cutoff SET seq_no = 0 WHERE id = 1');
+    }
+  });
+
   it('backfill of an unmarked decision on a bound proposal proves TTL and quorum (nothing unverified)', async () => {
     const at = (m: number) => ago(14_600 + m);
     const run = await seedProposal(pool, unsigned, { at: at(2) });

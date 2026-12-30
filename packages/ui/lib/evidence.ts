@@ -46,6 +46,7 @@ export async function downloadEvidence(correlationId: string): Promise<EvidenceD
 
 const EVIDENCE_ERROR_TEXT: Record<string, string> = {
   RUN_NOT_TERMINAL: 'This run hasn’t finished yet, so the gateway won’t export it.',
+  AUDIT_PROOF_FAILED: 'This run can’t be verified against the audit log, so the gateway won’t export it. Tell your administrator.',
   NOT_FOUND: 'The gateway has no run with this ID.',
   EVIDENCE_SERVICE_UNAVAILABLE: 'Evidence export isn’t available on this gateway right now.',
   GATEWAY_UNREACHABLE: 'Can’t reach the gateway. Nothing was exported.',

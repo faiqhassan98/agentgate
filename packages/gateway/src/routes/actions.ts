@@ -86,6 +86,9 @@ export function actionsRouter(service: ActionService, evidenceService?: Evidence
           res.status(409).json({ error: ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH, reason: ReasonCode.IDEMPOTENCY_KEY_PAYLOAD_MISMATCH }); return;
         case 'idempotent_mismatch_capped':
           res.status(429).json({ error: ReasonCode.IDEMPOTENCY_MISMATCH_CAP }); return;
+        case 'idempotent_unverified':
+          // A run under this key that the audit log doesn't prove (not written by the gateway): use a new key.
+          res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED, reason: ReasonCode.AUDIT_PROOF_FAILED }); return;
         case 'rate_limited':
           res.status(429).set('Retry-After', '60').json({ error: ReasonCode.RATE_LIMITED }); return;
         case 'conflict':
@@ -109,10 +112,15 @@ export function actionsRouter(service: ActionService, evidenceService?: Evidence
         res.status(404).json({ error: 'NOT_FOUND' });
         return;
       }
+      if (result.kind === 'unverified') {
+        res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED });
+        return;
+      }
       const body: Record<string, unknown> = { state: result.state };
       if (result.reasonCode !== undefined) body['reason_code'] = result.reasonCode;
       if (result.rejectionNote !== undefined) body['rejection_note'] = result.rejectionNote;
       if (result.receipt !== undefined) body['receipt'] = result.receipt;
+      if (result.receiptInvalid) body['receipt_invalid'] = true;
       if ('output' in result) body['output'] = result.output;
       if (result.outputUnavailable !== undefined) body['output_unavailable'] = result.outputUnavailable;
       if (result.failure !== undefined) {
@@ -143,6 +151,10 @@ export function actionsRouter(service: ActionService, evidenceService?: Evidence
       }
       if (result === 'not_terminal') {
         res.status(409).json({ error: 'RUN_NOT_TERMINAL' });
+        return;
+      }
+      if (result === 'unverified') {
+        res.status(409).json({ error: ReasonCode.AUDIT_PROOF_FAILED });
         return;
       }
       res.json(result);

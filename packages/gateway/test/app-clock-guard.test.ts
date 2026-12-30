@@ -31,6 +31,8 @@ const ALLOWLIST: ReadonlyArray<string> = [
   'audit/proof.ts:new Date(ttl)',
   // Parses the decision event's stored created_at (a DB timestamp), not "now".
   'receipt/repair.ts:new Date(d.createdAt)',
+  // The decision event's HMAC'd created_at (a DB-time string), parsed for the receipt written in the decision's transaction.
+  'services/ApprovalService.ts:new Date(ev.createdAt)',
   // Parses an operator's --since/--until argument, not "now".
   'cli/repair-receipts.ts:new Date(v)',
 

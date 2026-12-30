@@ -23,6 +23,11 @@ export interface QueueRun {
   votes_so_far?: number;
   /** owner/repo etc. from the gateway; null when it can't be shown in plain text. */
   target?: string | null;
+  /**
+   * false: the gateway can't prove this run from its audit log (or its row says
+   * something else). It refuses to decide it; the row says so.
+   */
+  verified?: boolean;
 }
 
 interface Props {
@@ -84,13 +89,14 @@ export function RunRow({ run, actionClass = null, serverDate, fetchStart, client
           <button
             type="button"
             data-row-open={run.correlation_id}
-            aria-label={`Open ${safeString(run.tool_name)} requested by ${safeString(run.actor_id)}${departed ? ', no longer pending' : ''}`}
+            aria-label={`Open ${safeString(run.tool_name)} requested by ${safeString(run.actor_id)}${departed ? ', no longer pending' : ''}${run.verified === false ? ', can’t be verified' : ''}`}
             onClick={(e) => { e.stopPropagation(); onClick(); }}
             className={cn(rowOpenButton, 'text-fg [overflow-wrap:anywhere]')}
           >
             <SafeText text={run.tool_name} breakAfter="_" />
           </button>
           {actionClass && <Badge tone={ACTION_CLASS_TONE[actionClass]}>{actionClass}</Badge>}
+          {run.verified === false && <span data-unverified><Badge tone="danger">Can’t be verified</Badge></span>}
         </div>
       </TD>
       <TD label="Agent" className="font-mono text-xs text-fg-muted [overflow-wrap:anywhere]"><SafeText text={run.actor_id} /></TD>

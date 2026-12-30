@@ -263,6 +263,7 @@ export function HistoryTable() {
                   <TD label="Outcome" className="px-3">
                     {/* A plain space (not stateLabel's no-break space) so "outcome unknown" can wrap in the narrow 1024px column. */}
                     <Badge tone={stateTone(run.current_state)} className="md:whitespace-normal">{run.current_state.replace(/_/g, ' ')}</Badge>
+                    {run.verified === false && <span data-unverified className="mt-1 block"><Badge tone="danger" className="md:whitespace-normal">Can’t be verified</Badge></span>}
                   </TD>
                   <TD label="Decided by" className="px-3 text-xs text-fg-muted">
                     <span data-decided-by className="block font-mono md:truncate" title={run.decided_by ? safeString(run.decided_by, { isolate: true }) : undefined}>

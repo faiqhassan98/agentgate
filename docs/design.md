@@ -43,11 +43,17 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 11. Approval UI renders agent-controlled text as plain text only (no markdown, no `dangerouslySetInnerHTML`).
 12. Token comparison: hash both values to fixed length, then `timingSafeEqual`. Refuse to boot without tokens.
 13. The gateway's own database login, without the keys, can't cause an unauthorised execution or
-    a forged record or receipt, and can't leave the gateway halted once its password is rotated,
-    its sessions are ended and the gateway is restarted. At startup the gateway removes the
-    session defaults stored on its login, except the two timeouts, which it bounds
-    (`src/db/roleSettings.ts`). Junk rows it can still leave, and how to clear them:
-    docs/operations.md, "If the gateway's database login is compromised".
+    a forged record or receipt, and can't leave the gateway halted once the owner has run
+    `rotate-app-login` (new password, every session default stored on the login removed in every
+    database, the two timeouts restored, every session ended) and the gateway is restarted. As a
+    best-effort second line, the gateway also removes its login's stored defaults at startup,
+    except the two timeouts, which it bounds (`src/db/roleSettings.ts`). Every decision and every
+    read of a run (status, result, approval screens, runs list, evidence, receipts) takes the run
+    from its HMAC-verified audit events, never from the row alone: a run the chain can't prove
+    is refused (`AUDIT_PROOF_FAILED`), and where the row differs, the chain wins
+    (`src/audit/proof.ts`, `viewRun`). A stored receipt counts only if its signature verifies
+    (`findReceipt`). Junk rows it can still leave, and how to clear them: docs/operations.md,
+    "If the gateway's database login is compromised".
 
 ## 3. Data model (`migrations/`, 001–025)
 
@@ -57,8 +63,11 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 - `circuit_breaker`, `rate_cap` — safety-control state.
 - `tool_catalogs` (008) — append-only copy of every catalog version the gateway has loaded.
 - `identities` (017) — agent and approver identities for `IDENTITY_TABLE_MODE=db` (ADR 009).
-- `approval_receipts` (020) — signed approval/rejection receipts.
-- `quorum_votes` (022) — one row per approver vote on a tier-3 run.
+- `approval_receipts` (020) — signed approval/rejection receipts, stored in the decision's own
+  transaction. Since 027 any number of rows may name a decision (row `id` is the key); only one
+  whose Ed25519 signature verifies for that decision event counts.
+- `quorum_votes` (022) — one row per approver vote on a tier-3 run. An index only: quorum is
+  counted from verified `quorum_vote` audit events.
 - Run results (024) — encrypted tool output and sanitized failure details as columns on `action_runs`.
 
 GDPR: retention job deletes `action_runs` only. `audit_events` is never deleted; if erasure is legally

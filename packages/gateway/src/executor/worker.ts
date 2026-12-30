@@ -6,7 +6,7 @@ import type { ConnectorResult, GitHubConnector } from '@gateway/connectors/types
 import { isUnavailableError, withClient } from '@gateway/db/pool';
 import { SafeMessageError } from '@gateway/logging/safeError';
 import { makeAad, makeResultAad, decryptPayload, encryptPayload, rehashStoredPayload } from '@gateway/crypto/payload';
-import { canonicalize } from '@gateway/audit/canonical';
+import { canonicalize, failureMessageMac, resultHash } from '@gateway/audit/canonical';
 import { RESULT_MAX_BYTES } from '@gateway/policy/limits';
 import { logger } from '@gateway/logger';
 import { sanitizeFailureMessage } from '@gateway/connectors/sanitize';
@@ -247,14 +247,17 @@ async function recordResultTx(
   result: ConnectorResult,
 ): Promise<void> {
   if (result.ok) {
+    const redacted = redactPayload(result.data, catalog.lookup(run.toolName), config.redactionHmacKey);
+    // The hash of the stored (redacted) result goes into the HMAC'd event: the row's
+    // execution_result can be rewritten by the database login, the event can't.
+    const hash = resultHash(redacted);
     const applied = await applyEventTx(
       c, run.id,
       { type: 'execution_succeeded' },
       config,
-      { source: 'executor' },
+      { source: 'executor', ...(hash !== null ? { result_hash: hash } : {}) },
     );
     if (!applied.ok) return;
-    const redacted = redactPayload(result.data, catalog.lookup(run.toolName), config.redactionHmacKey);
     await c.query(
       `UPDATE action_runs SET execution_result = $1 WHERE id = $2`,
       [JSON.stringify(redacted), run.id],
@@ -263,10 +266,16 @@ async function recordResultTx(
     return;
   }
 
+  const failureMessage = sanitizeFailureMessage(result.message) || 'Connector call failed';
+  // The failure details an agent reads are checked against this HMAC'd event: the
+  // status code is in it, the message only as a MAC (the message stays out of the
+  // audit log; the database login can rewrite the row's copy, not the event).
+  const macKey = config.auditHmacKeys.keys.get(config.auditHmacKeys.activeKeyId);
   const auditMeta = {
     source: 'executor',
     transient: result.transient,
     ...(result.statusCode !== undefined ? { status_code: result.statusCode } : {}),
+    ...(macKey !== undefined ? { failure_message_mac: failureMessageMac(macKey, failureMessage) } : {}),
   };
   // A side-effecting call that timed out or got a 5xx may still have taken effect.
   const indeterminate = result.transient && run.actionClass !== 'read';
@@ -282,7 +291,7 @@ async function recordResultTx(
   if (!applied.ok) return;
   await c.query(
     `UPDATE action_runs SET failure_status = $1, failure_message = $2 WHERE id = $3`,
-    [result.statusCode ?? null, sanitizeFailureMessage(result.message) || 'Connector call failed', run.id],
+    [result.statusCode ?? null, failureMessage, run.id],
   );
   // Only record a breaker failure for server-side outages (5xx, network errors).
   // Client errors (4xx) mean the target resource is missing/forbidden, not that

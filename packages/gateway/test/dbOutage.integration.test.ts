@@ -636,7 +636,7 @@ describe('approval receipts', () => {
     return rows;
   }
 
-  it('approval commits but the reply is 503: a retry answers INVALID_TRANSITION, the run is approved; the fresh gap is left alone, then repaired once', async () => {
+  it('approval commits but the reply is 503: a retry answers INVALID_TRANSITION, the run is approved with its receipt; a gap is left alone while fresh, then repaired once', async () => {
     const A = gateways.get('A')!;
     // A normal approval, for comparison.
     const normalId = await proposeApproved(A, 'receipt-normal');
@@ -654,6 +654,22 @@ describe('approval receipts', () => {
     expect(retry.status).toBe(409);
     expect(retry.json).toEqual({ error: 'INVALID_TRANSITION' });
     await waitState(run.id, 'executed');
+
+    // The receipt is written in the decision's own transaction (migration 027
+    // design): the commit that landed carries it, so a lost reply leaves no gap.
+    const inTx = await receipts(run.id);
+    expect(inTx).toHaveLength(1);
+    expect(verifyReceiptSig(inTx[0]!.receipt_json, inTx[0]!.signature, RECEIPT_PUB)).toBe(true);
+    expect(inTx[0]!.receipt_json).not.toHaveProperty('repaired_at');
+
+    // A gap as an older build could leave one (receipt written after commit): removed as superuser.
+    const su = await admin.connect();
+    try {
+      await su.query('BEGIN');
+      await su.query('SET LOCAL session_replication_role = replica');
+      await su.query('DELETE FROM approval_receipts WHERE correlation_id = $1', [run.id]);
+      await su.query('COMMIT');
+    } finally { su.release(); }
 
     // The decision is fresh: both instances' sweepers (1 s interval) leave it to the
     // normal path for RECEIPT_REPAIR_MIN_AGE_SECONDS, so they never race it.

@@ -1,11 +1,17 @@
 import type { Pool, PoolClient } from 'pg';
 import { createPublicKey, createPrivateKey, sign } from 'node:crypto';
 import type { GatewayConfig, KeyRing } from '../config';
-import type { StoredReceipt, ApprovalReceipt } from '../receipt/types';
+import type { StoredReceipt } from '../receipt/types';
+import { findReceipt } from '../receipt/repair';
+import {
+  attempt, ChainProof, loadBindingCutoff, metaOf, reportRowMismatch, reportUnproven, viewRun, VIEW_ROW_COLUMNS,
+  type RunView, type ViewRow,
+} from '../audit/proof';
+import type { ChainedEvent } from '../audit/chain';
 import type { ReceiptKeyPair } from '../receipt/signer';
 import { batchFlush } from '../audit/writer';
 import { TERMINAL_STATES } from '../state-machine/machine';
-import { canonicalize } from '../audit/canonical';
+import { canonicalize, resultHash } from '../audit/canonical';
 import { chainedEventFromRow, eventHashProblem, isoOrNull, UNREADABLE_TIME } from '../audit/chain';
 import { alertUnverified } from '../audit/alerts';
 import { SafeMessageError } from '../logging/safeError';
@@ -53,6 +59,13 @@ export interface EvidenceRun {
   receipt: StoredReceipt | null;
   /** The stored receipt could not be represented in the bundle (receipt is null). */
   receipt_omitted?: true;
+  /** Stored receipts name the decision, but none verifies with the gateway's keys (receipt is null). */
+  receipt_invalid?: true;
+  /**
+   * The row's execution_result doesn't match the hash in the run's HMAC'd 'executed'
+   * event (or the event predates result hashes): it is left out (execution_result is null).
+   */
+  execution_result_unverified?: true;
   /** Full global chain window: all events in [max(1, first_own_seq−1) .. last_own_seq], including
    *  events from other concurrent runs interleaved in the global sequence. */
   audit_events: BundleAuditEvent[];
@@ -110,45 +123,23 @@ export function signBundle(
 // DB row shapes
 // ---------------------------------------------------------------------------
 
-interface RunDbRow {
-  id: string;
-  correlation_id: string;
-  tool_name: string;
-  action_class: string;
-  actor_id: string;
-  catalog_version: string | null;
-  risk_tier: number;
-  current_state: string;
-  payload_hash: string;
-  ttl_expires_at: Date | null;
-  approved_by: string | null;
+interface RunDbRow extends ViewRow {
   execution_result: unknown | null;
-  quorum_threshold: number;
 }
 
-interface QuorumVoteDbRow {
-  action_run_id: string;
-  approver_id: string;
-  via: 'ui' | 'slack' | null;
-  voted_at: Date;
-  seq_no: string | null;
-}
+const RUN_COLUMNS = `${VIEW_ROW_COLUMNS}, execution_result`;
 
 /** SELECT * from audit_events, as node-postgres returns it. */
 type AuditEventDbRow = Parameters<typeof chainedEventFromRow>[0] & { action_run_id: string };
 
-interface ReceiptDbRow {
-  correlation_id: string;
-  receipt_json: ApprovalReceipt;
-  signature: string;
-}
 
 // ---------------------------------------------------------------------------
 // Service interface
 // ---------------------------------------------------------------------------
 
 export interface EvidenceService {
-  getRunEvidence(correlationId: string, exporterId: string): Promise<EvidenceBundle | null | 'not_terminal'>;
+  /** 'unverified': the run can't be proven from its HMAC-verified audit events (AUDIT_PROOF_FAILED). */
+  getRunEvidence(correlationId: string, exporterId: string): Promise<EvidenceBundle | null | 'not_terminal' | 'unverified'>;
   getAgentEvidence(actorId: string, from: Date, to: Date, exporterId: string): Promise<EvidenceBundle | 'no_runs' | 'too_many_runs'>;
 }
 
@@ -212,6 +203,8 @@ export function bundleEventFromRow(r: Parameters<typeof chainedEventFromRow>[0],
 interface RunWindow {
   window: BundleAuditEvent[];
   ownSeqNos: number[];
+  /** The run's own events, for viewRun (nothing trusted yet). */
+  own: ChainedEvent[];
 }
 
 async function fetchAuditEvents(
@@ -224,15 +217,14 @@ async function fetchAuditEvents(
 
   // Step 1: get own events to establish per-run seq_no ranges
   const { rows: ownRows } = await pool.query<AuditEventDbRow>(
-    `SELECT action_run_id, seq_no, event_type, actor_id, tool_name, payload_hash,
-            metadata, prev_event_hash, event_hash, created_at, hash_version
+    `SELECT *
      FROM audit_events
      WHERE action_run_id = ANY(ARRAY[${ph}]::uuid[])
      ORDER BY seq_no ASC`,
     runIds,
   );
 
-  const rangeByRun = new Map<string, { min: number; max: number; ownSeqNos: number[] }>();
+  const rangeByRun = new Map<string, { min: number; max: number; ownSeqNos: number[]; own: ChainedEvent[] }>();
   for (const r of ownRows) {
     const seqNo = Number(r.seq_no);
     const ex = rangeByRun.get(r.action_run_id);
@@ -240,13 +232,14 @@ async function fetchAuditEvents(
       ex.min = Math.min(ex.min, seqNo);
       ex.max = Math.max(ex.max, seqNo);
       ex.ownSeqNos.push(seqNo);
+      ex.own.push(chainedEventFromRow(r));
     } else {
-      rangeByRun.set(r.action_run_id, { min: seqNo, max: seqNo, ownSeqNos: [seqNo] });
+      rangeByRun.set(r.action_run_id, { min: seqNo, max: seqNo, ownSeqNos: [seqNo], own: [chainedEventFromRow(r)] });
     }
   }
 
   if (rangeByRun.size === 0) {
-    return new Map(runIds.map(id => [id, { window: [], ownSeqNos: [] }]));
+    return new Map(runIds.map(id => [id, { window: [], ownSeqNos: [], own: [] }]));
   }
 
   // Step 2: build per-run window ranges [max(1, min−1) .. max] and merge overlapping ones
@@ -297,7 +290,7 @@ async function fetchAuditEvents(
   for (const runId of runIds) {
     const rangeInfo = rangeByRun.get(runId);
     if (!rangeInfo) {
-      result.set(runId, { window: [], ownSeqNos: [] });
+      result.set(runId, { window: [], ownSeqNos: [], own: [] });
       continue;
     }
     const windowMin = Math.max(1, rangeInfo.min - 1);
@@ -305,98 +298,83 @@ async function fetchAuditEvents(
     result.set(runId, {
       window: allWindowEvents.filter(e => e.seq_no >= windowMin && e.seq_no <= windowMax),
       ownSeqNos: rangeInfo.ownSeqNos,
+      own: rangeInfo.own,
     });
   }
   return result;
 }
 
-async function fetchQuorumVotes(
+/**
+ * One run as its verified audit events describe it (src/audit/proof.ts). The
+ * row is only the index: every field in the bundle comes from the chain, the
+ * receipt only if its signature verifies, and the stored execution result only
+ * if it still has the hash recorded in the HMAC'd 'executed' event. The bundle
+ * is signed by the gateway, so nothing the database login can rewrite goes
+ * into it unchecked.
+ */
+async function buildEvidenceRun(
   pool: Pool,
-  runIds: string[],
-): Promise<Map<string, QuorumVoteDbRow[]>> {
-  if (runIds.length === 0) return new Map();
-  const ph = runIds.map((_, i) => `$${i + 1}`).join(',');
-  // LEFT JOIN quorum_votes with the audit_events quorum_vote entry for the seq_no.
-  // We match on (action_run_id, approver_id) and event_type='quorum_vote'.
-  const { rows } = await pool.query<QuorumVoteDbRow>(
-    `SELECT qv.action_run_id, qv.approver_id, qv.via, qv.voted_at,
-            ae.seq_no
-     FROM quorum_votes qv
-     LEFT JOIN audit_events ae ON ae.action_run_id = qv.action_run_id
-                               AND ae.event_type = 'quorum_vote'
-                               AND ae.metadata->>'approver_id' = qv.approver_id
-     WHERE qv.action_run_id = ANY(ARRAY[${ph}]::uuid[])
-     ORDER BY qv.voted_at ASC`,
-    runIds,
-  );
-  const result = new Map<string, QuorumVoteDbRow[]>();
-  for (const r of rows) {
-    const existing = result.get(r.action_run_id);
-    if (existing) {
-      existing.push(r);
-    } else {
-      result.set(r.action_run_id, [r]);
-    }
-  }
-  return result;
-}
-
-async function fetchReceipts(
-  pool: Pool,
-  correlationIds: string[],
-): Promise<Map<string, StoredReceipt>> {
-  if (correlationIds.length === 0) return new Map();
-  const placeholders = correlationIds.map((_, i) => `$${i + 1}`).join(',');
-  const { rows } = await pool.query<ReceiptDbRow>(
-    `SELECT correlation_id, receipt_json, signature
-     FROM approval_receipts
-     WHERE correlation_id = ANY(ARRAY[${placeholders}])`,
-    correlationIds,
-  );
-  const result = new Map<string, StoredReceipt>();
-  for (const r of rows) {
-    result.set(r.correlation_id, { receipt: r.receipt_json, signature: r.signature });
-  }
-  return result;
-}
-
-function buildEvidenceRun(
+  config: GatewayConfig,
   run: RunDbRow,
+  view: RunView,
   auditWindow: BundleAuditEvent[],
   ownSeqNos: number[],
-  receipt: StoredReceipt | null,
-  quorumVoteRows?: QuorumVoteDbRow[],
-): EvidenceRun {
+): Promise<EvidenceRun> {
+  const prop = view.proposal;
   const base: EvidenceRun = {
-    correlation_id: run.correlation_id,
-    tool_name: run.tool_name,
-    action_class: run.action_class,
-    actor_id: run.actor_id,
-    catalog_version: run.catalog_version,
-    risk_tier: run.risk_tier,
-    current_state: run.current_state,
-    payload_hash: run.payload_hash,
-    ttl_expires_at: run.ttl_expires_at === null ? null : (isoOrNull(run.ttl_expires_at) ?? UNREADABLE_TIME),
-    approved_by: run.approved_by,
+    correlation_id: prop.correlationId,
+    tool_name: prop.toolName,
+    action_class: prop.actionClass,
+    actor_id: prop.actorId,
+    catalog_version: prop.catalogVersion,
+    risk_tier: prop.riskTier,
+    current_state: view.state,
+    payload_hash: prop.payloadHash,
+    ttl_expires_at: prop.ttlExpiresAt === null ? null : (isoOrNull(prop.ttlExpiresAt) ?? UNREADABLE_TIME),
+    approved_by: view.approved?.actorId ?? null,
     execution_result: null,
     receipt: null,
     audit_events: auditWindow,
     run_seq_nos: ownSeqNos,
   };
-  // The run row and the receipt are writable by the gateway's role: a value there that
-  // can't be signed is left out (and flagged), never allowed to break the export.
+
+  const executed = view.state === 'executed' ? view.last : null;
   const result = run.execution_result ?? null;
-  if (representable(result, BUNDLE_RUN_FIELD_DEPTH)) base.execution_result = result;
-  else base.execution_result_omitted = true;
-  if (representable(receipt, BUNDLE_RUN_FIELD_DEPTH)) base.receipt = receipt;
-  else base.receipt_omitted = true;
-  if (run.quorum_threshold > 1 && quorumVoteRows && quorumVoteRows.length > 0) {
-    base.quorum_votes = quorumVoteRows.map(v => ({
-      approver_id: v.approver_id,
-      voted_at: isoOrNull(v.voted_at) ?? UNREADABLE_TIME,
-      via: v.via,
-      seq_no: v.seq_no !== null ? Number(v.seq_no) : 0,
-    }));
+  if (executed && result !== null) {
+    const recorded = metaOf(executed)['result_hash'];
+    if (typeof recorded !== 'string' || resultHash(result) !== recorded) {
+      base.execution_result_unverified = true;
+      if (typeof recorded === 'string') reportRowMismatch('evidence_export', run, ['execution_result']);
+    } else if (representable(result, BUNDLE_RUN_FIELD_DEPTH)) {
+      base.execution_result = result;
+    } else {
+      base.execution_result_omitted = true;
+    }
+  }
+
+  const d = view.decision;
+  if (d) {
+    const found = await findReceipt(pool, config.receiptSigningKeys, {
+      correlationId: prop.correlationId, decision: d.eventType as 'approved' | 'rejected', seqNo: d.seqNo, eventHash: d.eventHash,
+    }, 'evidence_export');
+    if (found.kind === 'valid') {
+      if (representable(found.stored, BUNDLE_RUN_FIELD_DEPTH)) base.receipt = found.stored;
+      else base.receipt_omitted = true;
+    } else if (found.kind === 'invalid') {
+      base.receipt_invalid = true;
+    }
+  }
+
+  if (prop.quorumThreshold > 1 && view.votes.length > 0) {
+    base.quorum_votes = view.votes.map(v => {
+      const via = metaOf(v)['via'];
+      return {
+        approver_id: v.actorId,
+        voted_at: v.createdAt,
+        via: via === 'ui' || via === 'slack' ? via : null,
+        seq_no: v.seqNo,
+      };
+    });
   }
   return base;
 }
@@ -409,7 +387,7 @@ function buildEvidenceRun(
 async function appendEvidenceExportedEvents(
   pool: Pool,
   config: GatewayConfig,
-  runs: RunDbRow[],
+  runs: RunView[],
   bundleKind: 'single_run' | 'agent_range',
   exporterId: string,
 ): Promise<void> {
@@ -420,13 +398,13 @@ async function appendEvidenceExportedEvents(
         await client.query('BEGIN');
         await batchFlush(
           client,
-          runs.map(run => ({
-            actionRunId: run.id,
-            correlationId: run.correlation_id,
+          runs.map(({ proposal }) => ({
+            actionRunId: proposal.runId,
+            correlationId: proposal.correlationId,
             eventType: 'evidence_exported',
             actorId: exporterId,
-            toolName: run.tool_name,
-            payloadHash: run.payload_hash,
+            toolName: proposal.toolName,
+            payloadHash: proposal.payloadHash,
             metadata: { bundle_kind: bundleKind, run_count: runs.length },
           })),
           config.auditHmacKeys,
@@ -449,46 +427,57 @@ async function appendEvidenceExportedEvents(
 export function createEvidenceService(pool: Pool, config: GatewayConfig): EvidenceService {
   const embeddedKeys = buildEmbeddedKeys(config);
 
+  /** Views each run from its own events; a run that can't be proven is reported and left out. */
+  async function views(rows: RunDbRow[], windows: Map<string, RunWindow>): Promise<Array<{ run: RunDbRow; view: RunView; w: RunWindow }>> {
+    const cutoff = await loadBindingCutoff(pool);
+    const out: Array<{ run: RunDbRow; view: RunView; w: RunWindow }> = [];
+    for (const run of rows) {
+      const w = windows.get(run.id) ?? { window: [], ownSeqNos: [], own: [] };
+      const chain = new ChainProof(pool, config.auditHmacKeys, { step: 'evidence_export', runId: run.id });
+      const v = await attempt(async () => viewRun(chain, run, w.own, cutoff));
+      if (!v.ok) { reportUnproven('evidence_export', run, v.check, v.detail); continue; }
+      reportRowMismatch('evidence_export', run, v.value.mismatches);
+      out.push({ run, view: v.value, w });
+    }
+    return out;
+  }
+
+  function sign(bundle: EvidenceBundle): void {
+    if (!config.receiptSigningKeys) return;
+    bundle.key_id = config.receiptSigningKeys.activeKeyId;
+    bundle.signature = signBundle(
+      { v: bundle.v, bundle_kind: bundle.bundle_kind, exported_at: bundle.exported_at,
+        key_id: bundle.key_id, runs: bundle.runs, embedded_keys: bundle.embedded_keys },
+      config.receiptSigningKeys,
+    );
+  }
+
   return {
     async getRunEvidence(correlationId, exporterId) {
       const { rows } = await pool.query<RunDbRow>(
-        `SELECT id, correlation_id, tool_name, action_class, actor_id, catalog_version,
-                risk_tier, current_state, payload_hash, ttl_expires_at, approved_by,
-                execution_result, quorum_threshold
-         FROM action_runs
-         WHERE correlation_id = $1`,
+        `SELECT ${RUN_COLUMNS} FROM action_runs WHERE correlation_id = $1`,
         [correlationId],
       );
       const run = rows[0];
       if (!run) return null;
-      if (!(TERMINAL_STATES as ReadonlySet<string>).has(run.current_state)) return 'not_terminal';
 
-      const [auditMap, receiptMap, quorumVotesMap] = await Promise.all([
-        fetchAuditEvents(pool, [run.id], config.auditHmacKeys),
-        fetchReceipts(pool, [run.correlation_id]),
-        run.quorum_threshold > 1 ? fetchQuorumVotes(pool, [run.id]) : Promise.resolve(new Map<string, QuorumVoteDbRow[]>()),
-      ]);
+      const auditMap = await fetchAuditEvents(pool, [run.id], config.auditHmacKeys);
+      const [proven] = await views([run], auditMap);
+      if (!proven) return 'unverified';
+      if (!(TERMINAL_STATES as ReadonlySet<string>).has(proven.view.state)) return 'not_terminal';
 
-      const auditResult = auditMap.get(run.id) ?? { window: [], ownSeqNos: [] };
       const bundle: EvidenceBundle = {
         v: 1,
         bundle_kind: 'single_run',
         exported_at: new Date().toISOString(),
         key_id: null,
-        runs: [buildEvidenceRun(run, auditResult.window, auditResult.ownSeqNos, receiptMap.get(run.correlation_id) ?? null, quorumVotesMap.get(run.id))],
+        runs: [await buildEvidenceRun(pool, config, run, proven.view, proven.w.window, proven.w.ownSeqNos)],
         embedded_keys: embeddedKeys,
         signature: null,
       };
-      if (config.receiptSigningKeys) {
-        bundle.key_id = config.receiptSigningKeys.activeKeyId;
-        bundle.signature = signBundle(
-          { v: bundle.v, bundle_kind: bundle.bundle_kind, exported_at: bundle.exported_at,
-            key_id: bundle.key_id, runs: bundle.runs, embedded_keys: bundle.embedded_keys },
-          config.receiptSigningKeys,
-        );
-      }
+      sign(bundle);
 
-      await appendEvidenceExportedEvents(pool, config, [run], 'single_run', exporterId);
+      await appendEvidenceExportedEvents(pool, config, [proven.view], 'single_run', exporterId);
 
       return bundle;
     },
@@ -496,9 +485,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
     async getAgentEvidence(actorId, from, to, exporterId) {
       const MAX_RUNS = 500;
       const { rows } = await pool.query<RunDbRow>(
-        `SELECT id, correlation_id, tool_name, action_class, actor_id, catalog_version,
-                risk_tier, current_state, payload_hash, ttl_expires_at, approved_by,
-                execution_result, quorum_threshold
+        `SELECT ${RUN_COLUMNS}
          FROM action_runs
          WHERE actor_id = $1
            AND created_at >= $2
@@ -511,35 +498,26 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       if (rows.length === 0) return 'no_runs';
       if (rows.length > MAX_RUNS) return 'too_many_runs';
 
-      const quorumRunIds = rows.filter(r => r.quorum_threshold > 1).map(r => r.id);
-      const [auditMap, receiptMap, quorumVotesMap] = await Promise.all([
-        fetchAuditEvents(pool, rows.map(r => r.id), config.auditHmacKeys),
-        fetchReceipts(pool, rows.map(r => r.correlation_id)),
-        quorumRunIds.length > 0 ? fetchQuorumVotes(pool, quorumRunIds) : Promise.resolve(new Map<string, QuorumVoteDbRow[]>()),
-      ]);
+      const auditMap = await fetchAuditEvents(pool, rows.map(r => r.id), config.auditHmacKeys);
+      // Runs the audit log doesn't prove (rows the database login inserted) are left out and
+      // reported (run_unproven): they would otherwise block the export for good.
+      const proven = (await views(rows, auditMap)).filter(p => p.view.proposal.actorId === actorId);
+      if (proven.length === 0) return 'no_runs';
 
+      const runs: EvidenceRun[] = [];
+      for (const p of proven) runs.push(await buildEvidenceRun(pool, config, p.run, p.view, p.w.window, p.w.ownSeqNos));
       const bundle: EvidenceBundle = {
         v: 1,
         bundle_kind: 'agent_range',
         exported_at: new Date().toISOString(),
         key_id: null,
-        runs: rows.map(run => {
-          const ar = auditMap.get(run.id) ?? { window: [], ownSeqNos: [] };
-          return buildEvidenceRun(run, ar.window, ar.ownSeqNos, receiptMap.get(run.correlation_id) ?? null, quorumVotesMap.get(run.id));
-        }),
+        runs,
         embedded_keys: embeddedKeys,
         signature: null,
       };
-      if (config.receiptSigningKeys) {
-        bundle.key_id = config.receiptSigningKeys.activeKeyId;
-        bundle.signature = signBundle(
-          { v: bundle.v, bundle_kind: bundle.bundle_kind, exported_at: bundle.exported_at,
-            key_id: bundle.key_id, runs: bundle.runs, embedded_keys: bundle.embedded_keys },
-          config.receiptSigningKeys,
-        );
-      }
+      sign(bundle);
 
-      await appendEvidenceExportedEvents(pool, config, rows, 'agent_range', exporterId);
+      await appendEvidenceExportedEvents(pool, config, proven.map(p => p.view), 'agent_range', exporterId);
 
       return bundle;
     },
