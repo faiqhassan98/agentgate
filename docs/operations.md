@@ -780,8 +780,9 @@ Each item below ends when their sessions are ended (`rotate-app-login` above).
 
 `GET /runs` (the queue and History) walks a list's rows in order and keeps only runs with a
 verified proposal. Rows without one are hidden and counted: `unverified_hidden` (with
-`unverified_hidden_exact: false` when it is a lower bound). The UI shows the count in a red
-banner. `?include_unverified=true` lists every row as before, the unverified ones marked
+`unverified_hidden_exact: false` when it is a lower bound). `unverified_unchecked` is how many of
+the counted rows the gateway hasn't told apart yet: neither hidden nor listed. The UI shows the
+hidden count in a red banner and the unchecked one in a note below it. `?include_unverified=true` lists every row as before, the unverified ones marked
 `verified: false`.
 
 Each gateway instance remembers which runs it has checked, so a row is checked once. Per request
@@ -849,8 +850,8 @@ walk, once a row read has seen the move (at most one refresh later).
 - **Build**, at startup: the chain head is read first, then every row in a working state, by
   state and id, in batches; the genuine ones (first `proposed` event verifies) are added. Then
   the follower starts at that head.
-- **Follow**: audit events after the head, by `seq_no`, in bounded steps (20,000 seqs, at most
-  32 MiB of events per query, about 400 ms per round, every 250 ms). Each event's HMAC is
+- **Follow**: audit events after the head, by `seq_no`, in bounded steps (20,000 seqs, loaded
+  within the [byte budget](#memory), about 400 ms per round, every 250 ms). Each event's HMAC is
   checked: a `proposed` event adds its run if genuine; `escalated`, `approved`, `executing`,
   `execution_claimed` and `outcome_unknown` update the state hint; `executed`, `failed`,
   `blocked`, `rejected` and `expired` remove the run (`src/runIndex/classify.ts` lists every
@@ -877,12 +878,28 @@ used together; nothing falls back to the walk.
 **The queue response** adds `incomplete` (the list may be missing runs: the index is still being
 built, or rows changed under the page faster than its re-reads; `next_cursor` is then never
 null) and `run_index: { state, behind }` (`behind`: the follower hasn't reached the chain head).
-`unverified_hidden` is the rows in the state minus the entries hinted to it, never below 0. The
-rows are counted only up to (entries hinted to the state + 10,000), so a request costs the same
+
+**The hidden count** (`src/runIndex/hidden.ts`) describes one moment. The index's entries and the
+last event it followed (the watermark) are captured together; one SQL statement then reads the
+state's rows, the chain head, the stored hash at the watermark, and the runs proposed in the
+10,000 events after it. Each row counted is
+
+- genuine, if it is an entry or its proposal was verified before;
+- hidden, if its proposal check failed; or, when those events account for every proposal up to the
+  chain head, if it is no entry and was not proposed in them (the index would hold it otherwise);
+- unchecked, otherwise. A genuine run the index hasn't reached is never reported as hidden.
+
+If the index is still being built, is more than 10,000 events behind, or its watermark is not in
+the database any more (a restore; the response then says `rebuilding` at once), only a failed
+check makes a row hidden. Unchecked rows are checked, the most recently proposed first, at most
+1,000 runs and 32 MiB of events per count; the rest stay in `unverified_unchecked` until the next
+one. `unverified_hidden_exact` is true when every row in the state was counted and none is
+unchecked. It says nothing about the page: that is `incomplete`.
+
+Rows are counted only up to (entries hinted to the state + 10,000), so a request costs the same
 however many junk rows there are: at that cap the count is a lower bound (`"10000+"` in the UI).
-It is marked exact only below the cap, when the page is complete and the index is built, caught
-up and refreshed. Like History's count it is kept 10 seconds per instance, one count per state
-shared by concurrent requests.
+The finished answer is kept 10 seconds per instance and state, and concurrent requests share one
+computation.
 
 **`/ready`** stays 200 whatever the index does, and adds `run_index` (`building`, `rebuilding`,
 `ready`) and `run_index_problem` (`refresh_failing`, `over_limit`, or `null`). The UI's gateway
@@ -921,7 +938,7 @@ request, each with a cold hidden count (the 10 s cache cleared). With 1M junk th
 | Measure | Target | No limit | 2 CPUs, 2 GB | 2 CPUs, 4 GB |
 | --- | --- | --- | --- | --- |
 | Startup, 10k genuine runs, no junk | ≤ 10 s | 0.74–0.78 s | 0.73 s | |
-| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s | **374 s (missed)** | 76.8 s cold, 84.9 s warm |
+| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s | **374 s (missed)** | 76.8 s cold, 84.9 s warm; **without statistics 399 s cold, 391 s warm (missed)** |
 | Follow 1M junk `proposed` events | ≤ 75 s | 64.4–67.1 s | 62.1 s | |
 | Memory per 100k entries | ≤ 25 MB | 21.5–23.3 MB | 23.2 MB | |
 | Idle executor poll, 10k indexed | p95 ≤ 5 ms | p95 0.08–0.12 ms | p95 0.15 ms | |
@@ -933,10 +950,16 @@ request, each with a cold hidden count (the 10 s cache cleared). With 1M junk th
 | Idle executor poll, 100k indexed | reported | p95 0.82 ms | p95 0.80 ms | |
 | Queue page 1, 100k indexed | reported | p50 78, p95 197 ms | p50 64, p95 145 ms | |
 
-**Database memory under a flood.** With 1M junk rows and events, startup met its 90 s target
-when the database container had 4 GB of memory and took 374 s with 2 GB (same 2 CPUs). Nothing
-in between was measured. Give the database at least 4 GB for a flood of this size; startup reads
-both tables in full, so more junk needs more.
+**Startup depends on the planner's statistics (open).** Startup met its 90 s target only when
+PostgreSQL had statistics for `action_runs`. Without any (never analyzed: the load test turns
+autovacuum off for that table before the flood) it sorts all remaining rows again for every batch
+of the row scan, and the same data at 2 CPUs and 4 GB took 399 s cold and 391 s warm, 328 s of it
+in the row scan. After `ANALYZE action_runs`, and nothing else, it took 77 s (row scan 7.9 s). The
+374 s at 2 GB in the table is probably the same effect, not a lack of memory: that run didn't
+record its row scan. With autovacuum on, statistics normally follow a flood on their own; they are
+missing after a restore, or when the gateway restarts right after a fast flood. Until this is
+fixed, run `ANALYZE action_runs` as the owner if startup is slow. The index answers from what it
+has found, and the paths also walk, until the build is done.
 
 Where startup's time goes, 1M junk, 2 CPUs, 4 GB (`run_index_built` log line, ms):
 
@@ -973,10 +996,107 @@ Where a queue request's time goes (gateway's own time, p50 / p95, ms):
 Before the cap, the count over every pending row took 45–80 ms after VACUUM and 200–1300 ms
 before it, and the queue missed its target (p95 169 ms at 10k).
 
+### Memory
+
+The database login can append audit events of up to 16 MiB each, and events can't be deleted. So
+every path that reads events works in bounded memory however many there are, and none refuses
+because there is too much: it locates the events first (`seq_no` and size), loads them in groups,
+verifies each group and keeps only what it needs (`src/audit/eventReads.ts`).
+
+One **byte budget** covers the whole process (`src/db/byteBudget.ts`): all event loads in flight,
+and loads of stored results, payloads and old receipts for exports and repair, hold at most
+16 MiB of row text together, so concurrent requests can't add up. Loads inside a transaction and
+the executor's go first; the others still get turns. At most three loads from the pool wait with a
+connection in hand. Requests over large junk therefore queue behind each other and get slower;
+they don't run out of memory.
+
+16 MiB of text can take 20 times that once parsed: an array of 4 million empty objects needs
+about 320 MB of heap for the moment it is checked. **Give the gateway and the command-line tools
+at least 384 MB of JavaScript heap** (`node --max-old-space-size=384`; Node's default is usually
+far more, but a container with little memory lowers it).
+
+**Heap test.** Each path runs in a process of its own with a 384 MB heap, over junk that includes
+the worst shapes once parsed (millions of empty objects, small objects and keys) as well as long
+strings. A small version (6 events of 16 MiB) is part of the integration suite, about 4 minutes.
+`npm run test:heap` stores 2 GiB and takes about 25 minutes; it needs its own throwaway,
+disk-backed database in `HEAP_DATABASE_URL`, with the same refusals as the load test.
+
+Measured over 2 GiB (128 events), 4-core laptop, database container capped at 2 CPUs and 2 GB,
+on a disk volume. The peak is the largest heap seen at a garbage collection; V8 collects late, so
+it sits near the limit without the path needing that much.
+
+| Path | Peak heap (limit 384 MB) | Time |
+| --- | --- | --- |
+| Run index: build, follow, one full reconcile | 362 MB | 146 s |
+| Queue and history lists (index start included) | 365 MB | 60 s |
+| `GET /audit`, every page | 349 MB | 70 s |
+| `verify-chain` | 365 MB | 36 s |
+| Every event loaded and verified | 362 MB | 60 s |
+| `register-audit-keys` | 352 MB | 4 s |
+| Idempotent replay | 365 MB | 8 s |
+| Audit append after a 16 MiB event | 60 MB | 0.3 s |
+| Receipt repair | 298 MB | 18 s |
+| Agent evidence export | 364 MB | 81 s |
+| Executor | 299 MB | 4 s |
+| Expiry sweeper | 15 MB | 0.1 s |
+| `recover-runs`, dry run and apply | 361 MB | 31 s |
+| 14 requests at once (lists, audit log, exports, replays, full walks), with the index and the executor | 366 MB | 815 s |
+
+In the last one the approved run was executed after 44 s, but the slowest list answered after
+7 minutes and the slowest export after 13.5: requests over gigabytes of junk wait for each other,
+and a client or proxy with a shorter timeout gives up first. Run large exports one at a time.
+
+**The database needs memory too.** Parsing one 16 MiB value of empty objects costs the PostgreSQL
+backend about 2 GB for a moment (a 3 GB container was killed for it; PostgreSQL restarted and
+recovered). Someone with the gateway's database login can do that at will: it interrupts service
+until the login is rotated and their sessions ended, and loses nothing. Reading such a value back
+is cheap.
+
+`recover-runs` keeps the junk set in a temporary table of its own session, not in memory: the
+database owner's role needs the `TEMP` privilege on the database (an owner has it), and the
+command can't run against a read-only replica, even as a dry run.
+
+### Evidence exports over unverified data
+
+Junk never refuses an export, and nothing is dropped silently:
+
+- **Events naming a run that don't verify** are counted in that run's `unverified_events`:
+  `count`, `unknown_key_id` (under an audit key id this gateway doesn't hold, so they may be
+  genuine events whose key is missing from `AUDIT_HMAC_KEYS`) and the first 20 `seq_nos`. A run's
+  window ends at its last verified event, or at an unverified one naming it up to 20 seqs later;
+  those further on are counted, but not in `audit_events`: one junk event naming an old run
+  would otherwise make its bundle span the whole chain since.
+- **Unverified events inside a window** stay in it, marked `unverified`, so the chain links can be
+  checked offline. Their `meta` is carried up to 1 MiB per bundle; after that it is left out, with
+  `meta_omitted: true` and `meta_omitted_reason: "unverified_budget"`.
+- **Runs left out of an agent export** are counted in the bundle's `excluded_runs`:
+  `unverified_proposal` (no verified first `proposed` event), of those `unknown_key_id`, and
+  `unproven` (the proposal verifies, the rest doesn't prove the run). The first 20 under an
+  unknown key id are named in `unknown_key_correlation_ids`; the others are not (the gateway's
+  log names the first ones by run id: `run_unverified_skipped`, `run_unproven`). If every run was left out,
+  the answer is a 404 that carries the same `excluded_runs`. The 500-run limit counts runs with a
+  verified proposal only.
+
+`verify-evidence` reports both (a warning on stderr, `unverified_events` and `excluded_runs` in
+its output). An unknown key id is worth following up: put the missing key back in the ring and
+export again. `excluded_runs` is covered by the bundle signature and present only when runs were
+left out: a `verify-evidence` from before this change reports `BUNDLE_SIG_INVALID` for such a
+bundle, so verify with the current version.
+
+The bundle itself is still built in memory and holds every event of each run's window and every
+verified result, so its size grows with them (see E2 below).
+
 ### Open before any pilot
 
-These are known, measured, and not fixed yet. Each needs a schema change and is planned as its
-own round; all of them must be closed before any pilot.
+These are known and not fixed yet. All of them must be closed before any pilot, each as its own
+round.
+
+- **Streaming evidence format (v2, "E2").** Format v1 must contain every event between a run's
+  first and last one, because it is verified by following the chain links, and it is one JSON
+  document signed as a whole. An attacker who appends events while a run is open makes that run's
+  bundle larger for good (about 0.5 kB per junk event), and the gateway holds it all while it
+  signs. v2 has to be written and verified as a stream, with a bounded amount in memory. Until
+  then an export of a run with millions of junk events in its window can fail for lack of memory.
 
 - **Junk audit events on a genuine run.** Every read of the run loads and checks every junk event
   of a proof type that names it, and they can't be deleted. Measured above: 300k junk events on

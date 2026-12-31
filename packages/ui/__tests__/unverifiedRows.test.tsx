@@ -16,7 +16,7 @@ vi.mock('next/link', () => ({
 import { RunsTable } from '@/components/queue/RunsTable';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { ToastProvider } from '@/components/ui/Toast';
-import { hiddenCountText } from '@/components/ui/UnverifiedBanner';
+import { hiddenCountText, uncheckedCount } from '@/components/ui/UnverifiedBanner';
 import { PAGE_HEADING_ID } from '@/lib/useDialogFocus';
 
 // Junk rows in the gateway's database (finding B): GET /runs hides the rows it
@@ -98,11 +98,41 @@ describe('Queue with rows the gateway hid', () => {
   });
 });
 
+describe('Queue with rows the gateway has not checked yet', () => {
+  it('says so apart from the hidden rows, and that runs may be missing', async () => {
+    runsRes = () => json(200, { runs: [run(1)], next_cursor: null, unverified_hidden: 3, unverified_hidden_exact: false, unverified_unchecked: 12, scan_stopped_early: false });
+    render(<Page><RunsTable /></Page>);
+    expect(await screen.findByText(/3\+ rows hidden from the queue/)).toBeInTheDocument();
+    const note = document.querySelector('[data-unchecked-note]');
+    expect(note).toHaveTextContent('12 rows not yet checked by the gateway: the queue may be missing runs.');
+    expect(note).toHaveAttribute('role', 'status');
+  });
+
+  it('nothing hidden yet: no warning about the database, only the note', async () => {
+    runsRes = () => json(200, { runs: [run(1)], next_cursor: null, unverified_hidden: 0, unverified_hidden_exact: false, unverified_unchecked: 1, scan_stopped_early: false });
+    render(<Page><RunsTable /></Page>);
+    expect(await screen.findByText(/1 row not yet checked/)).toBeInTheDocument();
+    expect(document.querySelector('[data-unverified-banner]')).toBeNull();
+  });
+
+  it('every row checked, or an older gateway: no note', () => {
+    expect(uncheckedCount({ unverified_unchecked: 0 })).toBe(0);
+    expect(uncheckedCount({ unverified_hidden: 5 })).toBe(0);
+    expect(uncheckedCount(undefined)).toBe(0);
+  });
+});
+
 describe('Sidebar pending count', () => {
   const queueLink = () => within(screen.getByRole('complementary', { name: 'Sidebar' })).getByRole('link', { name: /^Queue/ });
 
   it('"N+" when the gateway stopped checking before page 1 was full, never an exact count', async () => {
     runsRes = () => json(200, { runs: [run(1), run(2)], next_cursor: 'c', unverified_hidden: 20000, unverified_hidden_exact: false, scan_stopped_early: true });
+    render(<Page><Sidebar /></Page>);
+    await waitFor(() => expect(queueLink().querySelector('[data-pending-count]')).toHaveTextContent('2+'));
+  });
+
+  it('"N+" while the gateway has rows it has not checked', async () => {
+    runsRes = () => json(200, { runs: [run(1), run(2)], next_cursor: null, unverified_hidden: 0, unverified_hidden_exact: false, unverified_unchecked: 4, scan_stopped_early: false });
     render(<Page><Sidebar /></Page>);
     await waitFor(() => expect(queueLink().querySelector('[data-pending-count]')).toHaveTextContent('2+'));
   });

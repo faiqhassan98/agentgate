@@ -22,7 +22,9 @@ describe('groupByBudget', () => {
       expect(g.length).toBeGreaterThanOrEqual(1);
       expect(g.reduce((n, l) => n + readCost(l.size), 0)).toBeLessThanOrEqual(EVENT_READ_BUDGET_BYTES);
     }
-    expect(groups.map(g => g.length)).toEqual([2, 2, 1]);
+    // The budget is one event at the limit (it is shared by the whole process), so two of these never fit together.
+    expect(groups.map(g => g.length)).toEqual([1, 1, 1, 1, 1]);
+    expect(groupByBudget([1, 2, 3, 4, 5].map(seq => ({ seq, size: 7 * MB }))).map(g => g.length)).toEqual([2, 2, 1]);
   });
 
   it('an oversized event costs only its fixed columns (they are all that is read)', () => {

@@ -43,7 +43,8 @@ import { pinnedConnection } from '../db/session';
 import { keyCheckValue } from '../audit/keyRegistry';
 import { chainedEventFromRow, eventHashProblem } from '../audit/chain';
 import type { EventRow } from '../audit/proof';
-import { eventColumns, schemaProblem } from '../db/sizeLimits';
+import { forEachEventAt, locateEvents } from '../audit/eventReads';
+import { schemaProblem } from '../db/sizeLimits';
 
 export const USAGE = 'Usage: register-audit-keys [--retire <key id>] [--override-unverified <key id>]...\n' +
   'Needs DATABASE_ADMIN_URL (the database owner) and the gateway\'s AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID.';
@@ -118,12 +119,13 @@ export async function registerAuditKeys(
           }
           continue;
         }
-        const { rows: first } = await c.query<EventRow>(
-          `SELECT ${eventColumns()} FROM audit_events WHERE hmac_key_id = $1 ORDER BY seq_no LIMIT 1`, [r.key_id]);
-        const e = first[0];
-        if (e !== undefined && eventHashProblem(chainedEventFromRow(e), ring) !== null) {
+        let unverifiedSeq: string | null = null;
+        await forEachEventAt<EventRow>(c, await locateEvents(c, 'hmac_key_id = $1', [r.key_id], 1), page => {
+          for (const e of page) if (eventHashProblem(chainedEventFromRow(e), ring) !== null) unverifiedSeq = String(e.seq_no);
+        });
+        if (unverifiedSeq !== null) {
           if (!override.has(r.key_id)) {
-            throw new Error(`the earliest event under ${r.key_id} (seq_no ${String(e.seq_no)}) does not verify with this ring's value ` +
+            throw new Error(`the earliest event under ${r.key_id} (seq_no ${String(unverifiedSeq)}) does not verify with this ring's value ` +
               `for ${r.key_id}. Either the value is wrong (use the key that signed its events), or the database login appended junk ` +
               `under ${r.key_id} before any gateway wrote under it. Only if you are sure no gateway ever wrote under it: ` +
               `register-audit-keys --override-unverified ${r.key_id} (docs/operations.md, "Audit key check values")`);

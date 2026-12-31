@@ -13,6 +13,8 @@ export interface RunsResponse {
   unverified_hidden?: number;
   /** false: at least unverified_hidden (the gateway hasn't checked every row yet). */
   unverified_hidden_exact?: boolean;
+  /** Rows the gateway hasn't told apart yet: neither hidden nor listed, so the list may be missing runs. */
+  unverified_unchecked?: number;
   /** The page stopped before it was full; next_cursor continues it. */
   scan_stopped_early?: boolean;
   /**

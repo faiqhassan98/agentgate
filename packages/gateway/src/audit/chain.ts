@@ -1,4 +1,4 @@
-import { canonicalize, hmacHex } from './canonical';
+import { canonicalize, hmacCanonical, hmacHex } from './canonical';
 import type { KeyRing } from '../config';
 import { SafeMessageError } from '../logging/safeError';
 import { AUDIT_EVENT_MAX_BYTES } from '../db/sizeLimits';
@@ -88,8 +88,8 @@ export interface ChainedEvent extends AuditEventFields {
 }
 
 /** Exactly the fields covered by the HMAC. Same function for writing and verifying. */
-export function hashedContent(e: Omit<ChainedEvent, 'eventHash'>): string {
-  return canonicalize({
+function hashedFields(e: Omit<ChainedEvent, 'eventHash'>): Record<string, unknown> {
+  return {
     v: e.hashVersion,
     seq_no: e.seqNo,
     action_run_id: e.actionRunId,
@@ -102,7 +102,12 @@ export function hashedContent(e: Omit<ChainedEvent, 'eventHash'>): string {
     created_at: e.createdAt,
     prev_event_hash: e.prevEventHash,
     hmac_key_id: e.hmacKeyId,
-  });
+  };
+}
+
+/** The canonical text of those fields. */
+export function hashedContent(e: Omit<ChainedEvent, 'eventHash'>): string {
+  return canonicalize(hashedFields(e));
 }
 
 export function chainEvent(
@@ -163,13 +168,13 @@ export function eventHashProblem(e: ChainedEvent, keyRing: KeyRing<string>): str
   const key = typeof e.hmacKeyId === 'string' ? keyRing.keys.get(e.hmacKeyId) : undefined;
   if (!key) return 'unknown hmac_key_id';
   const { eventHash, unreadable: _u, ...rest } = e;
-  let content: string;
+  let hash: string;
   try {
-    content = hashedContent(rest);
+    hash = hmacCanonical(key, hashedFields(rest));
   } catch {
     return 'the event cannot be canonicalized (non-finite number, too deep, or unsupported value)';
   }
-  if (typeof eventHash !== 'string' || hmacHex(key, content) !== eventHash) return 'event_hash mismatch (row altered)';
+  if (typeof eventHash !== 'string' || hash !== eventHash) return 'event_hash mismatch (row altered)';
   return null;
 }
 
@@ -177,7 +182,7 @@ export function eventHashProblem(e: ChainedEvent, keyRing: KeyRing<string>): str
  * Why e does not follow prev in the chain, or null if it does. prev is the
  * event just before it (null = e is the first event, after the genesis hash).
  */
-export function linkProblem(prev: { seqNo: number; eventHash: string } | null, e: ChainedEvent): string | null {
+export function linkProblem(prev: { seqNo: number; eventHash: string } | null, e: Pick<ChainedEvent, 'seqNo' | 'prevEventHash'>): string | null {
   const prevSeq = prev?.seqNo ?? 0;
   const prevHash = prev?.eventHash ?? GENESIS_HASH;
   if (e.seqNo !== prevSeq + 1) return 'sequence gap (row deleted?)';

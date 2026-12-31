@@ -4,6 +4,7 @@ import type { ToolCatalog } from '@gateway/tools/registry';
 import type { GitHubConnector } from '@gateway/connectors/types';
 import { claimAndRun, eligibleRuns, OutcomeQueue, type Eligible, type ExecutorConfig } from './worker';
 import { isUnavailableError } from '@gateway/db/pool';
+import { withUrgentLoads } from '@gateway/db/byteBudget';
 import { logger } from '@gateway/logger';
 
 export interface Executor {
@@ -98,7 +99,7 @@ export function createExecutor(
     if (stopping) return;
     timer = setTimeout(() => {
       timer = null;
-      inFlight = runOnce()
+      inFlight = withUrgentLoads(runOnce) // its event loads go before ordinary requests' (src/db/byteBudget.ts)
         .catch((err: unknown) => { logger.error({ step: 'executor', err }, 'executor: poll failed'); })
         .finally(() => {
           inFlight = null;

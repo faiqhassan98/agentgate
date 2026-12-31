@@ -31,7 +31,9 @@ import { loadConfig, type GatewayConfig } from '../src/config';
 import { createApp } from '../src/app';
 import { loadCatalog } from '../src/tools/catalog';
 import { checkProposals, ProposalVerdicts } from '../src/audit/proposals';
-import { loadRunEvents } from '../src/audit/proof';
+import { ChainProof, loadRunEvents } from '../src/audit/proof';
+import { logger } from '../src/logger';
+import { resetAuditAlerts_TEST_ONLY } from '../src/audit/alerts';
 import { claimAndRun, type ExecutorConfig } from '../src/executor/worker';
 import type { GitHubConnector } from '../src/connectors/types';
 import {
@@ -220,12 +222,20 @@ describe('reads never load an oversized old row whole', () => {
     expect(stats.maxBytes).toBeLessThan(MB);
   });
 
-  it("a run's proof events: the oversized one comes back unreadable, not loaded", async () => {
+  it("a run's proof events: the oversized one is reported as unreadable, not loaded, and only the verified ones are kept", async () => {
     const { db, stats } = recording(admin);
-    const events = await loadRunEvents(db, genuine.id);
-    const odd = events.filter(e => e.unreadable !== undefined);
+    resetAuditAlerts_TEST_ONLY();
+    const errors = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    let events; let odd;
+    try {
+      events = await loadRunEvents(new ChainProof(db, config.auditHmacKeys, { step: 'test', runId: genuine.id }), genuine.id);
+      odd = errors.mock.calls.map(c => c[0] as unknown as Record<string, unknown>).filter(f => f['step'] === 'audit_event_unverified');
+    } finally { errors.mockRestore(); }
     expect(odd).toHaveLength(1);
-    expect(odd[0]!.unreadable).toMatch(/larger than the audit event size limit/);
+    expect(odd[0]!['detail']).toMatch(/larger than the audit event size limit/);
+    expect(events.map(e => e.eventType)).toEqual(['proposed', 'escalated', 'approved']);
+    expect(events.every(e => e.unreadable === undefined)).toBe(true);
+    expect(stats.queries).toBeGreaterThan(1);
     expect(stats.maxBytes).toBeLessThan(MB);
   });
 

@@ -46,6 +46,14 @@ export function agentsRouter(evidenceService: EvidenceService): express.Router {
         res.status(404).json({ error: 'NOT_FOUND', message: 'no runs found for agent in the specified range' });
         return;
       }
+      if (typeof result === 'object' && !('runs' in result)) {
+        // Runs are recorded for the agent, but the audit log proves none of them: said, not dropped.
+        res.status(404).json({
+          error: 'NOT_FOUND', message: 'no runs for agent in the specified range could be verified from the audit log',
+          excluded_runs: result.excluded_runs,
+        });
+        return;
+      }
       if (result === 'too_many_runs') {
         res.status(400).json({ error: 'RANGE_TOO_MANY_RUNS', message: 'more than 500 runs in range; narrow the time window' });
         return;

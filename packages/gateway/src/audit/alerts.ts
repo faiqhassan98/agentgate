@@ -42,8 +42,9 @@ export class UnverifiedAlerts {
   private seen = 0;
   constructor(private readonly site: string, private readonly runId?: string) {}
 
-  add(e: { seqNo: number; eventType: unknown }, detail: string): void {
-    if (this.seen++ < ALERTS_PER_READ) alertUnverified(this.site, e, detail, this.runId);
+  /** The run named is the reader's, or (a read over several runs) the one the event itself names. */
+  add(e: { seqNo: number; eventType: unknown; actionRunId?: string | null }, detail: string): void {
+    if (this.seen++ < ALERTS_PER_READ) alertUnverified(this.site, e, detail, this.runId ?? e.actionRunId ?? undefined);
   }
 
   finish(): void {

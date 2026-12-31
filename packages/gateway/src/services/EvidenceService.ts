@@ -4,20 +4,23 @@ import type { GatewayConfig, KeyRing } from '../config';
 import type { StoredReceipt } from '../receipt/types';
 import { findReceipt, receiptKeysOf } from '../receipt/repair';
 import {
-  attempt, ChainProof, loadBindingCutoff, metaOf, reportRowMismatch, reportUnproven, viewRun, VIEW_ROW_COLUMNS,
+  attempt, ChainProof, loadBindingCutoff, metaOf, PROOF_EVENT_TYPES, reportRowMismatch, reportUnproven, viewRun, VIEW_ROW_COLUMNS,
   type RunView, type ViewRow,
 } from '../audit/proof';
 import type { ChainedEvent } from '../audit/chain';
 import type { ReceiptKeyPair } from '../receipt/signer';
 import { batchFlush } from '../audit/writer';
 import { TERMINAL_STATES } from '../state-machine/machine';
-import { canonicalize, resultHash } from '../audit/canonical';
+import { canonicalizable, canonicalizeTo, resultHash } from '../audit/canonical';
 import { chainedEventFromRow, eventHashProblem, isoOrNull, UNREADABLE_TIME } from '../audit/chain';
 import { UnverifiedAlerts } from '../audit/alerts';
 import { SafeMessageError } from '../logging/safeError';
 import { ServiceUnavailableError, withClient } from '../db/pool';
-import { loadEvents } from '../audit/eventReads';
-import { boundedExecutionResult } from '../db/sizeLimits';
+import { bundleBytes } from './bundleBytes';
+import { checkProposals } from '../audit/proposals';
+import { forEachEvent, readCost } from '../audit/eventReads';
+import { withinBudget } from '../db/byteBudget';
+import { boundedExecutionResult, eventKeyIdColumn } from '../db/sizeLimits';
 
 // ---------------------------------------------------------------------------
 // Bundle types (exported for CLI and route use)
@@ -40,8 +43,35 @@ export interface BundleAuditEvent {
    * written by the gateway; it stays in the window so the links can be checked.
    */
   unverified?: true;
-  /** The metadata could not be represented in the bundle (meta is null). */
+  /**
+   * The metadata is not in the bundle (meta is null): it could not be represented, or
+   * (meta_omitted_reason 'unverified_budget') the bundle's unverified events already
+   * carry UNVERIFIED_META_BUDGET_BYTES of it.
+   */
   meta_omitted?: true;
+  meta_omitted_reason?: 'unverified_budget';
+}
+
+/** Audit events that name a run but that the gateway could not verify. They prove nothing and are used for nothing. */
+export interface UnverifiedEvents {
+  count: number;
+  /** Of those, signed under a key id this gateway does not hold: they may be genuine events under a missing key. */
+  unknown_key_id: number;
+  /** The first ones' seq_nos (at most UNVERIFIED_LISTED). */
+  seq_nos: number[];
+}
+
+/** Agent exports: runs recorded for the agent in the time range that are NOT in the bundle, because their audit events do not prove them. */
+export interface ExcludedRuns {
+  count: number;
+  /** The first 'proposed' event does not verify, or there is none: not written by the gateway (or see unknown_key_id). */
+  unverified_proposal: number;
+  /** Of those, the event is under a key id this gateway does not hold: the run may be genuine, under a missing key. */
+  unknown_key_id: number;
+  /** The proposal verifies, but the run's events do not prove the run as recorded. */
+  unproven: number;
+  /** Of the unknown_key_id ones, the first (at most UNVERIFIED_LISTED). Rows shown to be no run are counted, not named: their ids are whatever was inserted. */
+  unknown_key_correlation_ids: string[];
 }
 
 export interface EvidenceRun {
@@ -68,12 +98,16 @@ export interface EvidenceRun {
    * event (or the event predates result hashes): it is left out (execution_result is null).
    */
   execution_result_unverified?: true;
-  /** Full global chain window: all events in [max(1, first_own_seq−1) .. last_own_seq], including
-   *  events from other concurrent runs interleaved in the global sequence. */
+  /** Full global chain window: all events in [max(1, first_own_seq−1) .. last_own_seq], including events from
+   *  other concurrent runs interleaved in the global sequence. The run's verified events decide it; events
+   *  naming the run that don't verify extend it only up to UNVERIFIED_REACH past the last verified one. */
   audit_events: BundleAuditEvent[];
-  /** seq_nos in audit_events that belong to THIS run (ordered ascending). Used by the verifier to
-   *  confirm the run's own events appear as a subsequence of the full chain window. */
+  /** seq_nos in audit_events of the events naming THIS run (ordered ascending), including those marked
+   *  unverified there. Used by the verifier to confirm the run's own events appear as a subsequence of
+   *  the full chain window. */
   run_seq_nos: number[];
+  /** Set when audit events naming this run failed verification (inside or outside the window). */
+  unverified_events?: UnverifiedEvents;
   /**
    * Quorum runs only (quorum_threshold > 1): all individual votes cast during quorum accumulation,
    * in vote order. Each entry corresponds to a quorum_vote audit event in audit_events.
@@ -100,9 +134,26 @@ export interface EvidenceBundle {
   key_id: string | null;
   runs: EvidenceRun[];
   embedded_keys: EmbeddedKey[];
-  /** Ed25519 signature over canonicalize({v,bundle_kind,exported_at,key_id,runs,embedded_keys}). */
+  /** Agent exports only, and only when runs were left out. Signed with the rest when present. */
+  excluded_runs?: ExcludedRuns;
+  /** Ed25519 signature over canonicalize({v,bundle_kind,exported_at,key_id,runs,embedded_keys[,excluded_runs]}). */
   signature: string | null;
 }
+
+/** Runs in one agent export (runs with a verified proposal). */
+const MAX_AGENT_RUNS = 500;
+const AGENT_WALK_PAGE = 1000;
+
+/** Metadata of unverified events carried per bundle, in total (counted once per run window it is in). */
+export const UNVERIFIED_META_BUDGET_BYTES = 1024 * 1024;
+/** Seq_nos and correlation ids listed; the rest are counted. */
+export const UNVERIFIED_LISTED = 20;
+/**
+ * A run's window reaches over unverified events naming it up to this many seqs after its last
+ * verified event. Bounded: one junk event naming an old run must not make its bundle span the
+ * whole chain since then. Those further away are counted and listed in unverified_events only.
+ */
+export const UNVERIFIED_REACH = 20;
 
 /**
  * Signs the bundle body (everything except the `signature` field itself) using
@@ -117,19 +168,13 @@ export function signBundle(
   const pair = keyRing.keys.get(keyId);
   if (!pair) throw new SafeMessageError('bundle signer: key ID not in key ring', { keyId });
   const privKey = createPrivateKey({ key: pair.privateKey, format: 'der', type: 'pkcs8' });
-  const sigBuf = sign(null, Buffer.from(canonicalize(body)), privKey);
+  const sigBuf = sign(null, bundleBytes(body), privKey);
   return sigBuf.toString('base64url');
 }
 
 // ---------------------------------------------------------------------------
 // DB row shapes
 // ---------------------------------------------------------------------------
-
-interface RunDbRow extends ViewRow {
-  execution_result: unknown | null;
-}
-
-const RUN_COLUMNS = `${VIEW_ROW_COLUMNS}, ${boundedExecutionResult()}`;
 
 /** SELECT * from audit_events, as node-postgres returns it. */
 type AuditEventDbRow = Parameters<typeof chainedEventFromRow>[0] & { action_run_id: string };
@@ -139,10 +184,13 @@ type AuditEventDbRow = Parameters<typeof chainedEventFromRow>[0] & { action_run_
 // Service interface
 // ---------------------------------------------------------------------------
 
+/** Every run recorded for the agent in the range was left out: there is no bundle, but this says so. */
+export interface NoProvenRuns { excluded_runs: ExcludedRuns }
+
 export interface EvidenceService {
   /** 'unverified': the run can't be proven from its HMAC-verified audit events (AUDIT_PROOF_FAILED). */
   getRunEvidence(correlationId: string, exporterId: string): Promise<EvidenceBundle | null | 'not_terminal' | 'unverified'>;
-  getAgentEvidence(actorId: string, from: Date, to: Date, exporterId: string): Promise<EvidenceBundle | 'no_runs' | 'too_many_runs'>;
+  getAgentEvidence(actorId: string, from: Date, to: Date, exporterId: string): Promise<EvidenceBundle | 'no_runs' | 'too_many_runs' | NoProvenRuns>;
 }
 
 // ---------------------------------------------------------------------------
@@ -163,13 +211,14 @@ const BUNDLE_EVENT_DEPTH = 4;
 /** Depth of a run's fields (execution_result, receipt) inside the bundle body. */
 const BUNDLE_RUN_FIELD_DEPTH = 3;
 
-/** True if `v` can be canonicalized (and so signed) at `depth` inside the bundle. Never throws. */
-function representable(v: unknown, depth: number): boolean {
+/** Length of canonicalize(v) at `depth` in the bundle, or null if it can't be canonicalized (and so signed). Never throws. */
+function canonicalLength(v: unknown, depth: number): number | null {
+  let n = 0;
   try {
-    canonicalize(v, depth);
-    return true;
+    canonicalizeTo(v, piece => { n += piece.length; }, depth);
+    return n;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -179,13 +228,18 @@ const text = (v: unknown): string => (typeof v === 'string' ? v : String(v));
  * One audit_events row as a bundle event. Total: whatever the row holds, this
  * returns an event the bundle can be signed with. An event that doesn't verify
  * with the audit key (or can't be read) is marked unverified; a value that
- * can't be represented is left out (meta null, meta_omitted).
+ * can't be represented is left out (meta null, meta_omitted). `keepUnverifiedMeta`
+ * decides whether an unverified event's metadata of the given size is carried.
  */
-export function bundleEventFromRow(r: Parameters<typeof chainedEventFromRow>[0], auditKeys: KeyRing<string>): BundleAuditEvent {
+export function bundleEventFromRow(
+  r: Parameters<typeof chainedEventFromRow>[0], auditKeys: KeyRing<string>, keepUnverifiedMeta: (size: number) => boolean = () => true,
+): BundleAuditEvent {
   const e = chainedEventFromRow(r);
   const unverified = eventHashProblem(e, auditKeys) !== null;
   const meta = r.metadata ?? null;
-  const metaOk = representable(meta, BUNDLE_EVENT_DEPTH + 1);
+  const size = canonicalLength(meta, BUNDLE_EVENT_DEPTH + 1);
+  const overBudget = size !== null && meta !== null && unverified && !keepUnverifiedMeta(size);
+  const metaOk = size !== null && !overBudget;
   return {
     seq_no: e.seqNo,
     event_type: text(r.event_type),
@@ -199,100 +253,142 @@ export function bundleEventFromRow(r: Parameters<typeof chainedEventFromRow>[0],
     hash_version: Number.isSafeInteger(r.hash_version) ? r.hash_version : 0,
     ...(unverified ? { unverified: true as const } : {}),
     ...(metaOk ? {} : { meta_omitted: true as const }),
+    ...(overBudget ? { meta_omitted_reason: 'unverified_budget' as const } : {}),
   };
 }
 
 interface RunWindow {
+  /** The window's first and last seq_no (null: no verified event). */
+  range: { min: number; max: number } | null;
   window: BundleAuditEvent[];
+  /** Seq_nos of the events in the window that name the run, unverified ones included. */
   ownSeqNos: number[];
-  /** The run's own events, for viewRun (nothing trusted yet). */
+  /** Its verified events of the types a proof reads, without their payloads. */
   own: ChainedEvent[];
+  unverified: UnverifiedEvents | null;
 }
 
+/** First index in `events` (ascending seq_no) at or after `seq`. */
+function firstAt(events: readonly BundleAuditEvent[], seq: number): number {
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (events[mid]!.seq_no < seq) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * Each run's own events and chain window, read page by page (src/audit/eventReads.ts).
+ * Only verified events decide what is said about a run, and its window (up to
+ * UNVERIFIED_REACH past them); events naming a run that don't verify are counted
+ * (UnverifiedEvents) and marked. Every event inside a window
+ * is in the bundle (its links are checked offline), unverified ones with their metadata
+ * up to UNVERIFIED_META_BUDGET_BYTES per bundle.
+ */
 async function fetchAuditEvents(
   pool: Pool,
   runIds: string[],
   auditKeys: KeyRing<string>,
 ): Promise<Map<string, RunWindow>> {
-  if (runIds.length === 0) return new Map();
-  // Step 1: get own events to establish per-run seq_no ranges (bounded reads, migration 032)
-  const ownRows = await loadEvents<AuditEventDbRow>(pool, 'action_run_id = ANY($1::uuid[])', [runIds]);
+  const result = new Map<string, RunWindow>(runIds.map(id => [id, { range: null, window: [], ownSeqNos: [], own: [], unverified: null }]));
+  if (runIds.length === 0) return result;
+  // Reported per export: the first few one by one, the rest as one count.
+  const alerts = new UnverifiedAlerts('evidence_export');
 
-  const rangeByRun = new Map<string, { min: number; max: number; ownSeqNos: number[]; own: ChainedEvent[] }>();
-  for (const r of ownRows) {
-    const seqNo = Number(r.seq_no);
-    const ex = rangeByRun.get(r.action_run_id);
-    if (ex) {
-      ex.min = Math.min(ex.min, seqNo);
-      ex.max = Math.max(ex.max, seqNo);
-      ex.ownSeqNos.push(seqNo);
-      ex.own.push(chainedEventFromRow(r));
-    } else {
-      rangeByRun.set(r.action_run_id, { min: seqNo, max: seqNo, ownSeqNos: [seqNo], own: [chainedEventFromRow(r)] });
+  // Step 1: the runs' own events (ascending), and with them each window [max(1, first−1) .. last].
+  const proofTypes = new Set(PROOF_EVENT_TYPES);
+  const lastVerified = new Map<string, number>();
+  await forEachEvent<AuditEventDbRow>(pool, 'action_run_id = ANY($1::uuid[])', [runIds], page => {
+    for (const r of page) {
+      const w = result.get(r.action_run_id);
+      if (!w) continue;
+      const e = chainedEventFromRow(r);
+      const why = eventHashProblem(e, auditKeys);
+      if (why === null) {
+        (w.range ??= { min: Math.max(1, e.seqNo - 1), max: e.seqNo }).max = e.seqNo;
+        lastVerified.set(r.action_run_id, e.seqNo);
+        if (proofTypes.has(e.eventType)) w.own.push({ ...e, payloadRedacted: undefined });
+        continue;
+      }
+      alerts.add(e, why);
+      const u = (w.unverified ??= { count: 0, unknown_key_id: 0, seq_nos: [] });
+      u.count++;
+      if (typeof e.hmacKeyId === 'string' && !auditKeys.keys.has(e.hmacKeyId)) u.unknown_key_id++;
+      if (u.seq_nos.length < UNVERIFIED_LISTED) u.seq_nos.push(e.seqNo);
+      const last = lastVerified.get(r.action_run_id);
+      if (w.range && last !== undefined && e.seqNo - last <= UNVERIFIED_REACH) w.range.max = e.seqNo;
     }
-  }
+  });
 
-  if (rangeByRun.size === 0) {
-    return new Map(runIds.map(id => [id, { window: [], ownSeqNos: [], own: [] }]));
-  }
-
-  // Step 2: build per-run window ranges [max(1, min−1) .. max] and merge overlapping ones
-  const ranges: Array<{ min: number; max: number }> = [];
-  for (const { min, max } of rangeByRun.values()) {
-    ranges.push({ min: Math.max(1, min - 1), max });
-  }
-  ranges.sort((a, b) => a.min - b.min);
+  // Step 2: overlapping windows merged.
+  const ranges = [...result.values()].flatMap(w => (w.range ? [w.range] : [])).sort((a, b) => a.min - b.min);
   const merged: Array<{ min: number; max: number }> = [];
   for (const r of ranges) {
     const last = merged[merged.length - 1];
-    if (last && r.min <= last.max + 1) {
-      last.max = Math.max(last.max, r.max);
-    } else {
-      merged.push({ ...r });
-    }
+    if (last && r.min <= last.max + 1) last.max = Math.max(last.max, r.max);
+    else merged.push({ ...r });
   }
 
-  // Step 3: fetch all window events in one query using OR-based ranges
-  const params: number[] = [];
-  const conditions: string[] = [];
-  for (const r of merged) {
-    params.push(r.min, r.max);
-    conditions.push(`(seq_no BETWEEN $${params.length - 1} AND $${params.length})`);
-  }
-
-  const windowRows = await loadEvents<AuditEventDbRow>(pool, `(${conditions.join(' OR ')})`, params);
-
-  // Reported per export: the first few one by one, the rest as one count.
-  const alerts = new UnverifiedAlerts('evidence_export');
-  const toEvent = (r: AuditEventDbRow): BundleAuditEvent => {
-    const ev = bundleEventFromRow(r, auditKeys);
-    if (ev.unverified) {
-      const e = chainedEventFromRow(r);
-      alerts.add(e, eventHashProblem(e, auditKeys) ?? 'unverified');
-    }
-    return ev;
-  };
-
-  const allWindowEvents = windowRows.map(toEvent);
-  alerts.finish();
-
-  // Step 4: slice the global window rows into per-run windows
-  const result = new Map<string, RunWindow>();
-  for (const runId of runIds) {
-    const rangeInfo = rangeByRun.get(runId);
-    if (!rangeInfo) {
-      result.set(runId, { window: [], ownSeqNos: [], own: [] });
-      continue;
-    }
-    const windowMin = Math.max(1, rangeInfo.min - 1);
-    const windowMax = rangeInfo.max;
-    result.set(runId, {
-      window: allWindowEvents.filter(e => e.seq_no >= windowMin && e.seq_no <= windowMax),
-      ownSeqNos: rangeInfo.ownSeqNos,
-      own: rangeInfo.own,
+  // Step 3: the window events, once each.
+  let metaLeft = UNVERIFIED_META_BUDGET_BYTES;
+  const events: BundleAuditEvent[] = [];
+  for (const m of merged) {
+    await forEachEvent<AuditEventDbRow>(pool, 'seq_no BETWEEN $1::bigint AND $2::bigint', [m.min, m.max], page => {
+      for (const r of page) {
+        const seq = Number(r.seq_no);
+        const ev = bundleEventFromRow(r, auditKeys, size => {
+          const cost = size * ranges.filter(x => seq >= x.min && seq <= x.max).length;
+          if (cost > metaLeft) return false;
+          metaLeft -= cost;
+          return true;
+        });
+        const own = result.get(r.action_run_id);
+        if (own?.range && seq >= own.range.min && seq <= own.range.max) own.ownSeqNos.push(seq);
+        if (ev.unverified && !own) {
+          const e = chainedEventFromRow(r);
+          alerts.add(e, eventHashProblem(e, auditKeys) ?? 'unverified');
+        }
+        events.push(ev);
+      }
     });
   }
+  alerts.finish();
+
+  // Step 4: each run's slice.
+  for (const w of result.values()) {
+    if (w.range) w.window = events.slice(firstAt(events, w.range.min), firstAt(events, w.range.max + 1));
+  }
   return result;
+}
+
+/**
+ * The run's stored execution result, for the bundle: only if it still has the hash
+ * recorded in the HMAC'd 'executed' event. One run's at a time, within the byte budget
+ * (the database login can write one of the largest size on every row).
+ */
+async function executionResultFields(
+  pool: Pool, run: ViewRow, executed: ChainedEvent,
+): Promise<Pick<EvidenceRun, 'execution_result' | 'execution_result_unverified' | 'execution_result_omitted'>> {
+  const { rows } = await pool.query<{ size: number | null }>(
+    'SELECT octet_length(execution_result::text) AS size FROM action_runs WHERE id = $1', [run.id]);
+  const size = rows[0]?.size ?? null;
+  if (size === null) return { execution_result: null };
+  const recorded = metaOf(executed)['result_hash'];
+  const out = await withinBudget(pool, readCost(size),
+    async c => (await c.query<{ execution_result: unknown }>(
+      `SELECT ${boundedExecutionResult()} FROM action_runs WHERE id = $1`, [run.id])).rows,
+    ([row]) => {
+      const result = row?.execution_result ?? null;
+      if (result === null) return { execution_result: null };
+      if (typeof recorded !== 'string' || resultHash(result) !== recorded) return { execution_result: null, execution_result_unverified: true as const };
+      return canonicalizable(result, BUNDLE_RUN_FIELD_DEPTH)
+        ? { execution_result: result }
+        : { execution_result: null, execution_result_omitted: true as const };
+    });
+  if (out.execution_result_unverified && typeof recorded === 'string') reportRowMismatch('evidence_export', run, ['execution_result']);
+  return out;
 }
 
 /**
@@ -306,10 +402,9 @@ async function fetchAuditEvents(
 async function buildEvidenceRun(
   pool: Pool,
   config: GatewayConfig,
-  run: RunDbRow,
+  run: ViewRow,
   view: RunView,
-  auditWindow: BundleAuditEvent[],
-  ownSeqNos: number[],
+  w: RunWindow,
 ): Promise<EvidenceRun> {
   const prop = view.proposal;
   const base: EvidenceRun = {
@@ -325,23 +420,12 @@ async function buildEvidenceRun(
     approved_by: view.approved?.actorId ?? null,
     execution_result: null,
     receipt: null,
-    audit_events: auditWindow,
-    run_seq_nos: ownSeqNos,
+    audit_events: w.window,
+    run_seq_nos: w.ownSeqNos,
+    ...(w.unverified ? { unverified_events: w.unverified } : {}),
   };
 
-  const executed = view.state === 'executed' ? view.last : null;
-  const result = run.execution_result ?? null;
-  if (executed && result !== null) {
-    const recorded = metaOf(executed)['result_hash'];
-    if (typeof recorded !== 'string' || resultHash(result) !== recorded) {
-      base.execution_result_unverified = true;
-      if (typeof recorded === 'string') reportRowMismatch('evidence_export', run, ['execution_result']);
-    } else if (representable(result, BUNDLE_RUN_FIELD_DEPTH)) {
-      base.execution_result = result;
-    } else {
-      base.execution_result_omitted = true;
-    }
-  }
+  if (view.state === 'executed') Object.assign(base, await executionResultFields(pool, run, view.last));
 
   const d = view.decision;
   if (d) {
@@ -349,7 +433,7 @@ async function buildEvidenceRun(
       correlationId: prop.correlationId, decision: d.eventType as 'approved' | 'rejected', seqNo: d.seqNo, eventHash: d.eventHash, hmacKeyId: d.hmacKeyId,
     }, 'evidence_export');
     if (found.kind === 'valid') {
-      if (representable(found.stored, BUNDLE_RUN_FIELD_DEPTH)) base.receipt = found.stored;
+      if (canonicalizable(found.stored, BUNDLE_RUN_FIELD_DEPTH)) base.receipt = found.stored;
       else base.receipt_omitted = true;
     } else if (found.kind === 'invalid') {
       base.receipt_invalid = true;
@@ -418,42 +502,60 @@ async function appendEvidenceExportedEvents(
 export function createEvidenceService(pool: Pool, config: GatewayConfig): EvidenceService {
   const embeddedKeys = buildEmbeddedKeys(config);
 
-  /** Views each run from its own events; a run that can't be proven is reported and left out. */
-  async function views(rows: RunDbRow[], windows: Map<string, RunWindow>): Promise<Array<{ run: RunDbRow; view: RunView; w: RunWindow }>> {
+  /** The run from events already verified (fetchAuditEvents). */
+  function viewVerified(run: ViewRow, own: ChainedEvent[], cutoff: number): RunView {
+    const chain = new ChainProof(pool, config.auditHmacKeys, { step: 'evidence_export', runId: run.id });
+    chain.markVerified(own);
+    return viewRun(chain, run, own, cutoff);
+  }
+
+  /** Those of these runs whose first 'proposed' event names a key id this gateway doesn't hold. */
+  async function underUnknownKey(runIds: string[]): Promise<Set<string>> {
+    if (runIds.length === 0) return new Set();
+    const { rows } = await pool.query<{ id: string; kid: string }>(
+      `SELECT r.id, left(e.kid, 64) AS kid FROM unnest($1::uuid[]) AS r(id)
+         CROSS JOIN LATERAL (SELECT ${eventKeyIdColumn('', 'kid')} FROM audit_events
+                              WHERE action_run_id = r.id AND event_type = 'proposed' ORDER BY seq_no LIMIT 1) e`, [runIds]);
+    return new Set(rows.filter(r => !config.auditHmacKeys.keys.has(r.kid)).map(r => r.id));
+  }
+
+  type Proven = { run: ViewRow; view: RunView; w: RunWindow };
+
+  /** Views each run from its own verified events; the runs that can't be proven are reported and returned apart. */
+  async function views(rows: ViewRow[], windows: Map<string, RunWindow>): Promise<{ proven: Proven[]; unproven: ViewRow[] }> {
     const cutoff = await loadBindingCutoff(pool);
-    const out: Array<{ run: RunDbRow; view: RunView; w: RunWindow }> = [];
+    const proven: Proven[] = [];
+    const unproven: ViewRow[] = [];
     for (const run of rows) {
-      const w = windows.get(run.id) ?? { window: [], ownSeqNos: [], own: [] };
-      const chain = new ChainProof(pool, config.auditHmacKeys, { step: 'evidence_export', runId: run.id });
-      const v = await attempt(async () => viewRun(chain, run, w.own, cutoff));
-      if (!v.ok) { reportUnproven('evidence_export', run, v.check, v.detail); continue; }
+      const w = windows.get(run.id)!;
+      const v = await attempt(async () => viewVerified(run, w.own, cutoff));
+      if (!v.ok) { reportUnproven('evidence_export', run, v.check, v.detail); unproven.push(run); continue; }
       reportRowMismatch('evidence_export', run, v.value.mismatches);
-      out.push({ run, view: v.value, w });
+      proven.push({ run, view: v.value, w });
     }
-    return out;
+    return { proven, unproven };
   }
 
   function sign(bundle: EvidenceBundle): void {
     if (!config.receiptSigningKeys) return;
     bundle.key_id = config.receiptSigningKeys.activeKeyId;
     bundle.signature = signBundle(
-      { v: bundle.v, bundle_kind: bundle.bundle_kind, exported_at: bundle.exported_at,
-        key_id: bundle.key_id, runs: bundle.runs, embedded_keys: bundle.embedded_keys },
+      bundle,
       config.receiptSigningKeys,
     );
   }
 
   return {
     async getRunEvidence(correlationId, exporterId) {
-      const { rows } = await pool.query<RunDbRow>(
-        `SELECT ${RUN_COLUMNS} FROM action_runs WHERE correlation_id = $1`,
+      const { rows } = await pool.query<ViewRow>(
+        `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE correlation_id = $1`,
         [correlationId],
       );
       const run = rows[0];
       if (!run) return null;
 
       const auditMap = await fetchAuditEvents(pool, [run.id], config.auditHmacKeys);
-      const [proven] = await views([run], auditMap);
+      const { proven: [proven] } = await views([run], auditMap);
       if (!proven) return 'unverified';
       if (!(TERMINAL_STATES as ReadonlySet<string>).has(proven.view.state)) return 'not_terminal';
 
@@ -462,7 +564,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         bundle_kind: 'single_run',
         exported_at: new Date().toISOString(),
         key_id: null,
-        runs: [await buildEvidenceRun(pool, config, run, proven.view, proven.w.window, proven.w.ownSeqNos)],
+        runs: [await buildEvidenceRun(pool, config, run, proven.view, proven.w)],
         embedded_keys: embeddedKeys,
         signature: null,
       };
@@ -474,29 +576,46 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
     },
 
     async getAgentEvidence(actorId, from, to, exporterId) {
-      const MAX_RUNS = 500;
-      const { rows } = await pool.query<RunDbRow>(
-        `SELECT ${RUN_COLUMNS}
-         FROM action_runs
-         WHERE actor_id = $1
-           AND created_at >= $2
-           AND created_at < $3
-         ORDER BY created_at ASC, id ASC
-         LIMIT $4`,
-        [actorId, from, to, MAX_RUNS + 1],
-      );
+      // The runs recorded for the agent, oldest first, keeping those with a verified proposal
+      // (src/audit/proposals.ts). Rows without one are counted, never against the limit: the
+      // database login can insert any number of them.
+      const excluded: ExcludedRuns = { count: 0, unverified_proposal: 0, unknown_key_id: 0, unproven: 0, unknown_key_correlation_ids: [] };
+      const ids: string[] = [];
+      let after: { at: string; id: string } | undefined;
+      for (;;) {
+        const { rows: page }: { rows: Array<{ id: string; correlation_id: string; at: string }> } = await pool.query(
+          `SELECT id, correlation_id, created_at::text AS at FROM action_runs
+            WHERE actor_id = $1 AND created_at >= $2 AND created_at < $3
+              AND ($4::timestamptz IS NULL OR (created_at, id) > ($4::timestamptz, $5::uuid))
+            ORDER BY created_at ASC, id ASC LIMIT ${AGENT_WALK_PAGE}`,
+          [actorId, from, to, after?.at ?? null, after?.id ?? null]);
+        const { verdict } = await checkProposals(pool, config.auditHmacKeys, page, { site: 'evidence_export' });
+        const without = page.filter(r => verdict.get(r.id) !== true);
+        for (const r of page) if (verdict.get(r.id) === true) ids.push(r.id);
+        excluded.count += without.length;
+        excluded.unverified_proposal += without.length;
+        const unknown = await underUnknownKey(without.map(r => r.id));
+        excluded.unknown_key_id += unknown.size;
+        for (const r of without) {
+          if (unknown.has(r.id) && excluded.unknown_key_correlation_ids.length < UNVERIFIED_LISTED) excluded.unknown_key_correlation_ids.push(r.correlation_id);
+        }
+        if (ids.length > MAX_AGENT_RUNS) return 'too_many_runs';
+        if (page.length < AGENT_WALK_PAGE) break;
+        after = page[page.length - 1]!;
+      }
 
-      if (rows.length === 0) return 'no_runs';
-      if (rows.length > MAX_RUNS) return 'too_many_runs';
-
-      const auditMap = await fetchAuditEvents(pool, rows.map(r => r.id), config.auditHmacKeys);
-      // Runs the audit log doesn't prove (rows the database login inserted) are left out and
-      // reported (run_unproven): they would otherwise block the export for good.
-      const proven = (await views(rows, auditMap)).filter(p => p.view.proposal.actorId === actorId);
-      if (proven.length === 0) return 'no_runs';
+      const { rows } = ids.length === 0 ? { rows: [] as ViewRow[] } : await pool.query<ViewRow>(
+        `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = ANY($1::uuid[]) ORDER BY created_at ASC, id ASC`, [ids]);
+      const viewed = await views(rows, await fetchAuditEvents(pool, rows.map(r => r.id), config.auditHmacKeys));
+      // Runs the audit log doesn't prove (or proves to be another agent's) are left out,
+      // reported (run_unproven) and counted in the bundle: they would otherwise block the export for good.
+      const proven = viewed.proven.filter(p => p.view.proposal.actorId === actorId);
+      excluded.unproven = rows.length - proven.length;
+      excluded.count += excluded.unproven;
+      if (proven.length === 0) return excluded.count > 0 ? { excluded_runs: excluded } : 'no_runs';
 
       const runs: EvidenceRun[] = [];
-      for (const p of proven) runs.push(await buildEvidenceRun(pool, config, p.run, p.view, p.w.window, p.w.ownSeqNos));
+      for (const p of proven) runs.push(await buildEvidenceRun(pool, config, p.run, p.view, p.w));
       const bundle: EvidenceBundle = {
         v: 1,
         bundle_kind: 'agent_range',
@@ -504,6 +623,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
         key_id: null,
         runs,
         embedded_keys: embeddedKeys,
+        ...(excluded.count > 0 ? { excluded_runs: excluded } : {}),
         signature: null,
       };
       sign(bundle);

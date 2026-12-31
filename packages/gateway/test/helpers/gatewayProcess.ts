@@ -57,11 +57,11 @@ export interface GatewayProcess {
  * Skipped before migration 029, and when env.PACTRA_TEST_NO_REGISTER is set
  * (tests of those refusals).
  */
-export async function registerAuditKeyIds(env: NodeJS.ProcessEnv): Promise<void> {
+export async function registerAuditKeyIds(env: NodeJS.ProcessEnv, url = testDatabaseUrl()): Promise<void> {
   const entries = (env['AUDIT_HMAC_KEYS'] ?? '').split(',').map(e => ({ id: e.slice(0, Math.max(e.indexOf(':'), 0)), key: e.slice(e.indexOf(':') + 1) }))
     .filter(e => e.id.length > 0);
   if (entries.length === 0) return;
-  const c = new Client({ connectionString: testDatabaseUrl() });
+  const c = new Client({ connectionString: url });
   await c.connect();
   try {
     const { rows } = await c.query<{ ok: boolean; v031: boolean }>(

@@ -17,12 +17,12 @@ import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
 import { pinnedConnection } from '../db/session';
 import { ringProblem } from '../audit/keyRegistry';
 import { chainedEventFromRow, createChainVerifier, GENESIS_HASH } from '../audit/chain';
-import type { ChainedEvent } from '../audit/chain';
-import { reconcileRunsWithChain } from '../audit/reconcile';
+import type { VerifyResult } from '../audit/chain';
+import { reconcileSummary } from '../audit/reconcile';
 import type { ChainHeadExport } from '../audit/export';
 import { canonicalize, hmacHex } from '../audit/canonical';
 import type { KeyRing } from '../config';
-import { loadEvents } from '../audit/eventReads';
+import { forEachEventAt, locateEvents } from '../audit/eventReads';
 import type { EventRow } from '../audit/proof';
 
 // ---------------------------------------------------------------------------
@@ -185,22 +185,29 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
         let pageNo = 0;
 
         while (true) {
-          // Located, then loaded in bounded queries: an oversized event (migration 032)
-          // is reported as unreadable, never loaded whole.
-          const rows = await loadEvents<EventRow>(client, 'seq_no > $1::bigint', [lastSeqText], { limit: batch });
-          if (rows.length === 0) break;
+          // Located, then loaded and verified in bounded groups (src/audit/eventReads.ts), so
+          // any chain is walked in bounded memory: an oversized event (migration 032) is
+          // reported as unreadable, never loaded whole.
+          const locs = await locateEvents(client, 'seq_no > $1::bigint', [lastSeqText], batch);
+          if (locs.length === 0) break;
 
-          const page: ChainedEvent[] = rows.map(chainedEventFromRow);
-
-          const feedResult = verifier.feed(page);
-          if (feedResult && !feedResult.valid) {
+          let feedResult: VerifyResult | null = null;
+          let fed = 0;
+          await forEachEventAt<EventRow>(client, locs, page => {
+            fed += page.length;
+            feedResult ??= verifier.feed(page.map(chainedEventFromRow));
+          });
+          const failed = feedResult as VerifyResult | null;
+          if (failed && !failed.valid) {
             await client.query('ROLLBACK');
-            return { exitCode: 1, output: JSON.stringify({ ok: false, brokenAtSeq: feedResult.brokenAtSeq, reason: feedResult.why }) };
+            return { exitCode: 1, output: JSON.stringify({ ok: false, brokenAtSeq: failed.brokenAtSeq, reason: failed.why }) };
           }
+          if (fed !== locs.length) throw new Error('an audit event disappeared while it was being read');
 
-          lastSeqText = String(rows[rows.length - 1]!.seq_no);
-          lastSeq = page[page.length - 1]!.seqNo;
-          totalCount += page.length;
+          const last = locs[locs.length - 1]!;
+          lastSeqText = last.seqText;
+          lastSeq = last.seq;
+          totalCount += locs.length;
           pageNo += 1;
           if (onPageFetched) await onPageFetched(pageNo);
         }
@@ -253,11 +260,13 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
         }
 
         // Reconcile runs with chain.
-        const mismatches = await reconcileRunsWithChain(client);
+        const { listed: mismatches, total } = await reconcileSummary(client);
         await client.query('ROLLBACK'); // read-only, rollback to release the transaction
 
         if (mismatches.length > 0) {
-          return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'run/state mismatch detected', mismatches }) };
+          return { exitCode: 1, output: JSON.stringify({ ok: false, reason: 'run/state mismatch detected', mismatches,
+            // Only the first ones are listed when there are more.
+            ...(total > mismatches.length ? { mismatch_count: total } : {}) }) };
         }
 
         return { exitCode: 0, output: JSON.stringify({ ok: true, count: totalCount }) };

@@ -31,7 +31,7 @@ import { ReasonCode } from '../errors/codes';
 import { alertOnce, resetAuditAlerts_TEST_ONLY, UnverifiedAlerts } from './alerts';
 import { SafeMessageError } from '../logging/safeError';
 import type { State } from '../state-machine/machine';
-import { loadEvents, loadEventsAt, toLoc } from './eventReads';
+import { forEachEvent, forEachEventAt, toLoc } from './eventReads';
 import { boundedText, SIZE_LIMITS } from '../db/sizeLimits';
 
 export type Queryable = Pool | PoolClient;
@@ -107,11 +107,18 @@ export interface ProofSite { step: string; runId?: string }
  */
 export class ChainProof {
   private readonly checked = new Set<number>();
+  /** Events this instance already found valid (verifiedEvents): keepValid doesn't hash them again. */
+  private readonly proven = new WeakSet<ChainedEvent>();
   constructor(
     private readonly db: Queryable,
     private readonly keys: KeyRing<string>,
     private readonly site: ProofSite,
   ) {}
+
+  /** For a caller that verified these events itself and kept reduced copies (without payloads): keepValid takes them as valid. */
+  markVerified(events: readonly ChainedEvent[]): void {
+    for (const e of events) this.proven.add(e);
+  }
 
   /** True if the event's own HMAC (key ID, hash version) is valid. */
   valid(e: ChainedEvent): boolean {
@@ -135,10 +142,33 @@ export class ChainProof {
     const out: ChainedEvent[] = [];
     const alerts = new UnverifiedAlerts(this.site.step, this.site.runId);
     for (const e of events) {
-      const why = eventHashProblem(e, this.keys);
+      const why = this.proven.has(e) ? null : eventHashProblem(e, this.keys);
       if (why === null) { out.push(e); continue; }
       alerts.add(e, why);
     }
+    alerts.finish();
+    return out;
+  }
+
+  /**
+   * The events matching `where` (see forEachEvent) whose own HMAC is valid, in seq
+   * order, reporting the others as keepValid does. Verified page by page: however
+   * many unverified events match, and however large they are, only the verified ones
+   * are kept. `keep` can reduce a verified event to what the caller needs.
+   */
+  async verifiedEvents(where: string, params: unknown[], keep: (e: ChainedEvent) => ChainedEvent = e => e): Promise<ChainedEvent[]> {
+    const out: ChainedEvent[] = [];
+    const alerts = new UnverifiedAlerts(this.site.step, this.site.runId);
+    await forEachEvent<EventRow>(this.db, where, params, rows => {
+      for (const r of rows) {
+        const e = chainedEventFromRow(r);
+        const why = eventHashProblem(e, this.keys);
+        if (why !== null) { alerts.add(e, why); continue; }
+        const kept = keep(e);
+        this.proven.add(kept);
+        out.push(kept);
+      }
+    });
     alerts.finish();
     return out;
   }
@@ -152,7 +182,7 @@ export class ChainProof {
     const todo = events.filter(e => !this.checked.has(e.seqNo));
     if (todo.length === 0) return;
     const seqs = [...new Set(todo.flatMap(e => [e.seqNo - 1, e.seqNo + 1]).filter(n => n > 0))];
-    // One statement, one snapshot: an append commits its event and the head together.
+    // An append commits its event and the head together.
     // One statement, one snapshot for the head and where the neighbours are; the
     // neighbours themselves are loaded in bounded queries (src/audit/eventReads.ts).
     const { rows } = await this.db.query<{ head_seq: string; head_hash: string; seq_no: string | null; byte_size: string | null }>(
@@ -168,12 +198,16 @@ export class ChainProof {
       return;
     }
     const head = { seqNo: Number(first.head_seq), eventHash: first.head_hash };
-    const near = new Map<number, ChainedEvent>();
+    // Only what the checks below need is kept of each neighbour (one can be junk of any size).
+    interface Near { seqNo: number; eventHash: string; prevEventHash: string; problem: string | null }
+    const near = new Map<number, Near>();
     const locs = rows.flatMap(r => (r.seq_no === null ? [] : [toLoc({ seq_no: r.seq_no, byte_size: r.byte_size })]));
-    for (const r of await loadEventsAt<EventRow>(this.db, locs)) {
-      const ev = chainedEventFromRow(r);
-      near.set(ev.seqNo, ev);
-    }
+    await forEachEventAt<EventRow>(this.db, locs, page => {
+      for (const r of page) {
+        const ev = chainedEventFromRow(r);
+        near.set(ev.seqNo, { seqNo: ev.seqNo, eventHash: ev.eventHash, prevEventHash: ev.prevEventHash, problem: eventHashProblem(ev, this.keys) });
+      }
+    });
 
     for (const e of todo) {
       this.checked.add(e.seqNo);
@@ -181,14 +215,14 @@ export class ChainProof {
       if (before === undefined) {
         this.alert(e.seqNo - 1, e.seqNo, 'the event before it is missing');
       } else {
-        const why = before ? eventHashProblem(before, this.keys) : null;
+        const why = before ? before.problem : null;
         if (why) this.alert(before!.seqNo, e.seqNo, `the event before it: ${why}`);
         const link = linkProblem(before, e);
         if (link) this.alert(e.seqNo, e.seqNo, `link to the event before it: ${link}`);
       }
       const after = near.get(e.seqNo + 1);
       if (after) {
-        const why = eventHashProblem(after, this.keys);
+        const why = after.problem;
         if (why) this.alert(after.seqNo, e.seqNo, `the event after it: ${why}`);
         else if (linkProblem(e, after)) this.alert(after.seqNo, e.seqNo, 'the event after it does not link to it');
       } else if (head.seqNo !== e.seqNo || head.eventHash !== e.eventHash) {
@@ -217,10 +251,14 @@ export async function loadBindingCutoff(db: Queryable): Promise<number> {
   return Number(v);
 }
 
-/** All events recorded for a run, in seq order. Nothing here is trusted yet. */
-export async function loadRunEvents(db: Queryable, runId: string): Promise<ChainedEvent[]> {
-  const rows = await loadEvents<EventRow>(db, 'action_run_id = $1 AND event_type = ANY($2::text[])', [runId, PROOF_EVENT_TYPES]);
-  return rows.map(chainedEventFromRow);
+/**
+ * The run's verified events of the types a proof reads, in seq order. The
+ * unverified ones naming it are reported and dropped page by page
+ * (ChainProof.verifiedEvents): junk can't make a genuine run unprovable, or
+ * loading it unbounded.
+ */
+export function loadRunEvents(chain: ChainProof, runId: string): Promise<ChainedEvent[]> {
+  return chain.verifiedEvents('action_run_id = $1 AND event_type = ANY($2::text[])', [runId, PROOF_EVENT_TYPES]);
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
@@ -495,7 +533,7 @@ export function viewRun(chain: ChainProof, row: ViewRow, all: readonly ChainedEv
 /** Loads a run's events and the cutoff, and views it. Refusals become { ok: false }. */
 export async function loadRunView(db: Queryable, keys: KeyRing<string>, row: ViewRow, site: string): Promise<Proof<RunView>> {
   const chain = new ChainProof(db, keys, { step: site, runId: row.id });
-  const [cutoff, all] = await Promise.all([loadBindingCutoff(db), loadRunEvents(db, row.id)]);
+  const [cutoff, all] = await Promise.all([loadBindingCutoff(db), loadRunEvents(chain, row.id)]);
   return attempt(async () => viewRun(chain, row, all, cutoff));
 }
 
@@ -613,10 +651,9 @@ export async function checkApproversAllowed(
   const ids = [...new Set(acts.map(a => a.id))];
   const { rows: idRows } = await db.query<{ id: string; role: string; disabled: boolean }>(
     'SELECT id, role, (disabled_at IS NOT NULL) AS disabled FROM public.identities WHERE id = ANY($1::text[])', [ids]);
-  const evRows = await loadEvents<EventRow>(db,
+  const idEvents = await chain.verifiedEvents(
     `action_run_id IS NULL AND event_type IN ('identity_created', 'identity_disabled')
         AND metadata->>'identity_id' = ANY($1::text[])`, [ids]);
-  const idEvents = chain.keepValid(evRows.map(chainedEventFromRow));
   for (const a of acts) {
     const row = idRows.find(r => r.id === a.id);
     const created = idEvents.find(e => e.eventType === 'identity_created' && e.seqNo < a.seqNo
@@ -680,12 +717,10 @@ export async function proveExecution(
 ): Promise<ProvenExecution> {
   const chain = new ChainProof(client, keys, { step: 'executor', runId: row.id });
   const cutoff = await loadBindingCutoff(client);
-  const all = await loadRunEvents(client, row.id);
-
   // A claim counts only if it verifies: the login can insert execution_claimed rows (each with
   // its own claim_tag, migration 028), and one must not stop the run's genuine execution.
-  // keepValid reports those (audit_event_invalid).
-  const verified = chain.keepValid(all);
+  // loadRunEvents reports those (audit_event_unverified).
+  const verified = await loadRunEvents(chain, row.id);
   const claims = verified.filter(e => e.eventType === 'execution_claimed');
   if (claims.length > 0) refuse('replay', `the run was already claimed for execution (audit event #${claims[0]!.seqNo})`);
 

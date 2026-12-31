@@ -45,17 +45,18 @@ export function assertJsonbSafe(value: unknown): void {
 }
 
 /**
- * True if `value` nests at most `maxDepth` levels (objects and arrays). Iterative:
- * safe on anything node-postgres can return (jsonb up to ~16k levels deep), which
- * JSON.stringify can't serialize (it overflows the stack at a few thousand).
+ * True if `value` nests at most `maxDepth` levels (objects and arrays). Never goes
+ * deeper than that, so it is safe on anything node-postgres can return (jsonb up to
+ * ~16k levels deep), which JSON.stringify can't serialize (it overflows the stack at a
+ * few thousand). Keeps no list of what is left to visit: an array can have millions of
+ * elements (docs/operations.md, "Memory").
  */
 export function nestsWithin(value: unknown, maxDepth: number): boolean {
-  const stack: Array<[unknown, number]> = [[value, 0]];
-  while (stack.length) {
-    const [node, depth] = stack.pop()!;
-    if (node === null || typeof node !== 'object') continue;
-    if (depth >= maxDepth) return false;
-    for (const v of Object.values(node as Record<string, unknown>)) stack.push([v, depth + 1]);
+  if (value === null || typeof value !== 'object') return true;
+  if (maxDepth <= 0) return false;
+  const values = Array.isArray(value) ? value as unknown[] : Object.values(value);
+  for (let i = 0; i < values.length; i++) {
+    if (!nestsWithin(values[i], maxDepth - 1)) return false;
   }
   return true;
 }

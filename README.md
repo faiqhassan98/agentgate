@@ -506,6 +506,8 @@ Without either flag, any signed bundle fails with `NO_TRUSTED_KEY` — including
 
 > **Non-terminal runs in agent-range exports:** The `GET /agents/:agentId/evidence` endpoint includes every run created by the agent in the requested time window, including runs that have not yet reached a terminal state. Non-terminal runs are point-in-time snapshots and do not constitute a final record — re-export after the run completes to get the full chain.
 
+> **Unverified data:** Audit events the gateway can't verify are never used, and never dropped silently: they are counted in each run's `unverified_events`, and runs left out of an agent export in the bundle's `excluded_runs`. `verify-evidence` reports both. See "Evidence exports over unverified data" in `docs/operations.md`.
+
 > **Timestamps:** `bundle.exported_at` reflects the server wall-clock when the HTTP response was produced. It is intentionally not anchored to a database event. The per-event `created_at` timestamps in `audit_events` are authoritative DB timestamps.
 
 ## Multi-approver quorum for tier-3 actions

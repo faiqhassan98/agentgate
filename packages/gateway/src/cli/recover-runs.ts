@@ -45,6 +45,10 @@
  * Junk audit events stay: the chain is append-only and later genuine events
  * link to them. Readers skip them (and alert, capped).
  *
+ * Any number of junk runs is handled in bounded memory: the junk set is kept in a
+ * temporary table of this session (dropped when the transaction ends), not in this
+ * process, and removed from there a chunk at a time.
+ *
  * Dry run by default: prints counts (by state, reason and audit key id), a few
  * correlation ids, and junkFingerprint: a SHA-256 over the sorted junk run ids
  * with their states, and the sorted ids (correlation ids) of the receipts that
@@ -75,7 +79,7 @@
  * Exit codes: 0 done (dry run or applied); 1 refused or failed (nothing
  * changed); 2 usage or configuration error.
  */
-import { createHash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import { loadAuditKeyRing, type KeyRing } from '../config';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
@@ -83,9 +87,7 @@ import { pinnedConnection } from '../db/session';
 import { schemaProblem } from '../db/sizeLimits';
 import { checkProposals, ProposalVerdicts } from '../audit/proposals';
 import { readKeyRegistry, registryProblem } from '../audit/keyRegistry';
-import { eventHashProblem, chainedEventFromRow } from '../audit/chain';
-import { loadRunView, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
-import { loadEventsAt, toLoc } from '../audit/eventReads';
+import { loadRunView, VIEW_ROW_COLUMNS, type ViewRow } from '../audit/proof';
 
 export const USAGE = 'Usage: recover-runs [--apply --expect-junk <fingerprint> [--allow-retired-keys] [--allow-unknown-keys] [--allow-failed-verification]]\n' +
   'Dry run unless --apply; --expect-junk is the junkFingerprint the dry run printed. Needs DATABASE_ADMIN_URL\n' +
@@ -197,26 +199,13 @@ export function parseRecoverArgs(args: string[]): RecoverOptions | { error: stri
  * and the ids (correlation ids) of the receipts naming them, each list sorted.
  */
 export function junkFingerprint(runs: Array<{ id: string; state: string }>, receiptIds: string[]): string {
-  const h = createHash('sha256').update('pactra-recover-runs-v1\nruns\n');
+  const h = fingerprintStart();
   for (const r of [...runs].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) h.update(`${r.id}:${r.state}\n`);
   h.update('receipts\n');
   for (const id of [...receiptIds].sort()) h.update(`${id}\n`);
   return h.digest('hex');
 }
-
-/** The first 'proposed' event of each run (the one that decides it, src/audit/proposals.ts). */
-async function firstProposed(c: PoolClient, ids: string[]): Promise<Map<string, EventRow>> {
-  const out = new Map<string, EventRow>();
-  if (ids.length === 0) return out;
-  // Located, then loaded in bounded queries: an oversized event is never loaded whole (migration 032).
-  const { rows: found } = await c.query<{ seq_no: string; byte_size: string | null }>(
-    `SELECT e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
-       CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM audit_events WHERE action_run_id = r.id AND event_type = 'proposed'
-                            ORDER BY seq_no LIMIT 1) e`, [ids]);
-  const rows = await loadEventsAt<EventRow>(c, found.map(toLoc));
-  for (const r of rows) out.set(String(r.action_run_id), r);
-  return out;
-}
+const fingerprintStart = (): Hash => createHash('sha256').update('pactra-recover-runs-v1\nruns\n');
 
 async function liveGatewaySessions(c: PoolClient): Promise<Array<{ usename: string; n: number }>> {
   const { rows } = await c.query<{ usename: string; n: number }>(
@@ -260,12 +249,15 @@ export async function recoverRuns(
       const byState: Record<string, { genuine: number; junk: number }> = {};
       const junkByReason: Record<string, number> = {};
       const junkByKeyId: Record<string, number> = {};
-      const junkIds: string[] = [];
-      const junkStates: string[] = [];
-      const junkCids: string[] = [];
+      // The junk runs, numbered 1..junk in id order. Private to this session, gone with the transaction.
+      await c.query('CREATE TEMP TABLE recover_runs_junk (n bigint PRIMARY KEY, id uuid NOT NULL, state text NOT NULL, cid text NOT NULL) ON COMMIT DROP');
+      const fp = fingerprintStart();
+      let junk = 0;
+      const junkSample: string[] = [];
       const unknownKeyIds = new Set<string>();
       let unknownKeyIdsMore = false;
-      const genuineWorking: string[] = [];
+      let differs = 0;
+      const differsSample: string[] = [];
       let examined = 0;
       let genuineCount = 0;
       let junkUnderRetiredKey = 0;
@@ -277,25 +269,27 @@ export async function recoverRuns(
         if (rows.length === 0) break;
         after = rows[rows.length - 1]!.id;
         examined += rows.length;
-        const { verdict } = await checkProposals(c, keys, rows, { site: 'recover_runs', verdicts: new ProposalVerdicts(Infinity) });
-        const junkHere = rows.filter(r => verdict.get(r.id) !== true);
-        const first = await firstProposed(c, junkHere.map(r => r.id));
+        const why = new Map<string, { keyId: string; problem: string } | null>();
+        const { verdict } = await checkProposals(c, keys, rows, {
+          site: 'recover_runs', verdicts: new ProposalVerdicts(Infinity), onJunk: (id, first) => { why.set(id, first); },
+        });
+        const working: string[] = [];
+        const junkHere: typeof rows = [];
         for (const r of rows) {
           const s = (byState[r.current_state] ??= { genuine: 0, junk: 0 });
           if (verdict.get(r.id) === true) {
             s.genuine++;
             genuineCount++;
-            if ((WORKING_STATES as readonly string[]).includes(r.current_state)) genuineWorking.push(r.id);
+            if ((WORKING_STATES as readonly string[]).includes(r.current_state)) working.push(r.id);
             continue;
           }
           s.junk++;
-          junkIds.push(r.id);
-          junkStates.push(r.current_state);
-          junkCids.push(r.correlation_id);
-          const e = first.get(r.id);
-          if (!e) { inc(junkByReason, 'no proposed event'); inc(junkByKeyId, 'none'); continue; }
-          const ev = chainedEventFromRow(e);
-          const kid = typeof ev.hmacKeyId === 'string' ? ev.hmacKeyId : '';
+          junkHere.push(r);
+          fp.update(`${r.id}:${r.current_state}\n`);
+          if (junkSample.length < SAMPLE) junkSample.push(r.correlation_id);
+          const first = why.get(r.id) ?? null;
+          if (first === null) { inc(junkByReason, 'no proposed event'); inc(junkByKeyId, 'none'); continue; }
+          const kid = first.keyId;
           const kidLabel = KEY_ID_SHAPE.test(kid) ? kid : 'invalid';
           if (kidLabel in junkByKeyId || Object.keys(junkByKeyId).length < KEY_IDS_LISTED) inc(junkByKeyId, kidLabel);
           else inc(junkByKeyId, 'other');
@@ -309,32 +303,44 @@ export async function recoverRuns(
             if (unknownKeyIds.has(kid) || unknownKeyIds.size < KEY_IDS_LISTED) unknownKeyIds.add(kid);
             else unknownKeyIdsMore = true;
           }
-          else if (eventHashProblem(ev, keys) === null) inc(junkByReason, 'verifies');
           else {
             // A ring key id: tampering, a wrong key value, or this machine reading the event differently.
             junkFailedVerification++;
             inc(junkByReason, REASON_FAILED);
           }
         }
-      }
-
-      const differs: string[] = [];
-      for (let i = 0; i < genuineWorking.length; i += CHUNK) {
-        const { rows } = await c.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = ANY($1::uuid[])`,
-          [genuineWorking.slice(i, i + CHUNK)]);
-        for (const row of rows) {
-          const v = await loadRunView(c, keys, row, 'recover_runs');
-          if (!v.ok || v.value.mismatches.length > 0) differs.push(row.correlation_id);
+        if (junkHere.length > 0) {
+          await c.query(
+            'INSERT INTO recover_runs_junk SELECT * FROM unnest($1::bigint[], $2::uuid[], $3::text[], $4::text[])',
+            [junkHere.map((_, i) => junk + i + 1), junkHere.map(r => r.id), junkHere.map(r => r.current_state), junkHere.map(r => r.correlation_id)]);
+          junk += junkHere.length;
+        }
+        if (working.length > 0) {
+          const { rows: views } = await c.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = ANY($1::uuid[]) ORDER BY id`, [working]);
+          for (const row of views) {
+            const v = await loadRunView(c, keys, row, 'recover_runs');
+            if (v.ok && v.value.mismatches.length === 0) continue;
+            differs++;
+            if (differsSample.length < SAMPLE) differsSample.push(row.correlation_id);
+          }
         }
       }
-      const receiptIds: string[] = [];
-      for (let i = 0; i < junkCids.length; i += CHUNK) {
-        const { rows: rc } = await c.query<{ correlation_id: string }>(
-          'SELECT correlation_id FROM approval_receipts WHERE correlation_id = ANY($1::text[])', [junkCids.slice(i, i + CHUNK)]);
-        for (const r of rc) receiptIds.push(r.correlation_id);
+      await c.query('ANALYZE recover_runs_junk');
+
+      // The receipts naming junk runs, sorted, a page at a time.
+      let junkReceipts = 0;
+      fp.update('receipts\n');
+      await c.query(`DECLARE recover_runs_receipts NO SCROLL CURSOR FOR
+        SELECT r.correlation_id FROM approval_receipts r JOIN recover_runs_junk j ON r.correlation_id = j.cid
+         ORDER BY r.correlation_id COLLATE "C"`);
+      for (;;) {
+        const { rows } = await c.query<{ correlation_id: string }>(`FETCH ${CHUNK} FROM recover_runs_receipts`);
+        for (const r of rows) fp.update(`${r.correlation_id}\n`);
+        junkReceipts += rows.length;
+        if (rows.length < CHUNK) break;
       }
-      const junkReceipts = receiptIds.length;
-      const fingerprint = junkFingerprint(junkIds.map((id, i) => ({ id, state: junkStates[i]! })), receiptIds);
+      await c.query('CLOSE recover_runs_receipts');
+      const fingerprint = fp.digest('hex');
       const warnings: string[] = [];
       if (junkUnderUnknownKey > 0) {
         warnings.push(`${junkUnderUnknownKey} junk run(s) have a first proposed event under audit key id(s) ` +
@@ -359,18 +365,18 @@ export async function recoverRuns(
            FROM circuit_breaker`);
       const { rows: rcap } = await c.query<{ n: number }>('SELECT count(*)::int AS n FROM rate_cap');
       const report: RecoverReport = {
-        applied: false, examined, genuine: genuineCount, junk: junkIds.length, byState, junkByReason, junkByKeyId,
-        junkUnderRetiredKey, junkUnderUnknownKey, unknownKeyIds: [...unknownKeyIds], junkFailedVerification, junkFingerprint: fingerprint, warnings, junkSample: junkCids.slice(0, SAMPLE), junkReceipts,
-        genuineRowDiffers: differs.length, genuineRowDiffersSample: differs.slice(0, SAMPLE),
+        applied: false, examined, genuine: genuineCount, junk, byState, junkByReason, junkByKeyId,
+        junkUnderRetiredKey, junkUnderUnknownKey, unknownKeyIds: [...unknownKeyIds], junkFailedVerification, junkFingerprint: fingerprint, warnings, junkSample, junkReceipts,
+        genuineRowDiffers: differs, genuineRowDiffersSample: differsSample,
         breakerRows: br[0]!.n, breakerTripped: br[0]!.tripped, breakerToolsSample: br[0]!.tools ?? [], rateCapRows: rcap[0]!.n,
       };
-      if (genuineCount + junkIds.length !== examined) throw new RecoverRefused('internal error: a run was not classified');
+      if (genuineCount + junk !== examined) throw new RecoverRefused('internal error: a run was not classified');
       if (!opts.apply) {
         await c.query('ROLLBACK');
         return report;
       }
       if (opts.expectJunk !== fingerprint) {
-        throw new RecoverRefused(`--apply refused: the junk set now (${junkIds.length} run(s), ${junkReceipts} receipt(s)) has ` +
+        throw new RecoverRefused(`--apply refused: the junk set now (${junk} run(s), ${junkReceipts} receipt(s)) has ` +
           `fingerprint ${fingerprint}, not the --expect-junk given. Run the dry run again and check what changed`);
       }
       if (junkUnderRetiredKey > 0 && opts.allowRetiredKeys !== true) {
@@ -387,7 +393,7 @@ export async function recoverRuns(
           'that does not verify (tampering, or a wrong key value or an environment problem: they may be genuine). ' +
           'Read the dry run\'s warnings; add --allow-failed-verification to remove them');
       }
-      if (junkIds.length === 0 && report.breakerRows === 0 && report.rateCapRows === 0) {
+      if (junk === 0 && report.breakerRows === 0 && report.rateCapRows === 0) {
         await c.query('ROLLBACK');
         return { ...report, applied: true };
       }
@@ -396,9 +402,11 @@ export async function recoverRuns(
       await c.query('ALTER TABLE action_runs DISABLE TRIGGER trig_action_runs_delete');
       let delReceipts = 0;
       let delRuns = 0;
-      for (let i = 0; i < junkIds.length; i += CHUNK) {
-        delReceipts += (await c.query('DELETE FROM approval_receipts WHERE correlation_id = ANY($1::text[])', [junkCids.slice(i, i + CHUNK)])).rowCount ?? 0;
-        delRuns += (await c.query('DELETE FROM action_runs WHERE id = ANY($1::uuid[])', [junkIds.slice(i, i + CHUNK)])).rowCount ?? 0;
+      for (let i = 0; i < junk; i += CHUNK) {
+        delReceipts += (await c.query(
+          'DELETE FROM approval_receipts r USING recover_runs_junk j WHERE j.n > $1 AND j.n <= $2 AND r.correlation_id = j.cid', [i, i + CHUNK])).rowCount ?? 0;
+        delRuns += (await c.query(
+          'DELETE FROM action_runs a USING recover_runs_junk j WHERE j.n > $1 AND j.n <= $2 AND a.id = j.id', [i, i + CHUNK])).rowCount ?? 0;
       }
       await c.query('DELETE FROM circuit_breaker');
       await c.query('DELETE FROM rate_cap');
@@ -413,8 +421,9 @@ export async function recoverRuns(
           WHERE (t.tgrelid, t.tgname) IN (('public.action_runs'::regclass, 'trig_action_runs_delete'),
                                           ('public.approval_receipts'::regclass, 'approval_receipts_no_mutate'))`);
       let junkLeft = 0;
-      for (let i = 0; i < junkIds.length; i += CHUNK) {
-        const { rows } = await c.query<{ n: number }>('SELECT count(*)::int AS n FROM action_runs WHERE id = ANY($1::uuid[])', [junkIds.slice(i, i + CHUNK)]);
+      for (let i = 0; i < junk; i += CHUNK) {
+        const { rows } = await c.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM action_runs a JOIN recover_runs_junk j ON a.id = j.id WHERE j.n > $1 AND j.n <= $2', [i, i + CHUNK]);
         junkLeft += rows[0]!.n;
       }
       const { rows: left } = await c.query<{ runs: number; breaker: number; rate: number }>(
@@ -425,7 +434,7 @@ export async function recoverRuns(
       if (junkLeft !== 0) problems.push(`${junkLeft} junk run(s) left`);
       // No junk left and exactly the genuine count left: every genuine run is still there.
       if (left[0]!.runs !== genuineCount) problems.push(`${left[0]!.runs} run(s) left, expected the ${genuineCount} genuine ones`);
-      if (delRuns !== junkIds.length) problems.push(`removed ${delRuns} runs, expected ${junkIds.length}`);
+      if (delRuns !== junk) problems.push(`removed ${delRuns} runs, expected ${junk}`);
       if (delReceipts !== report.junkReceipts) problems.push(`removed ${delReceipts} receipts, expected ${report.junkReceipts}`);
       if (left[0]!.breaker !== 0 || left[0]!.rate !== 0) problems.push('circuit_breaker or rate_cap is not empty');
       if (problems.length > 0) throw new RecoverRefused(`final check failed (${problems.join('; ')}); everything was rolled back`);

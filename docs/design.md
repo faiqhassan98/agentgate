@@ -336,3 +336,13 @@ Run index (`src/runIndex`, docs/operations.md "The run index"): each instance ho
 runs in working states in memory (21.5–23.3 MB per 100k measured), built at startup and kept current
 by following the audit chain, its own committed changes and a row refresh
 (`RUN_INDEX_REFRESH_MS`). Its cost grows with genuine working runs, not with junk rows.
+
+Event reads (`src/db/byteBudget.ts`, docs/operations.md "Memory"): all event loads in flight in
+one process share a 16 MiB byte budget, and every path verifies page by page and keeps only what
+it needs, so junk events make it slower, never out of memory. The exception is the evidence
+bundle (format v1), which holds every event between a run's first and last one. A streaming
+format (v2) is required before any pilot, as its own step (docs/operations.md, "Open before any
+pilot").
+
+Runs lists report `unverified_hidden` (rows shown to be no genuine run), `unverified_hidden_exact`
+and `unverified_unchecked` (rows not told apart yet). A genuine run is never counted as hidden.

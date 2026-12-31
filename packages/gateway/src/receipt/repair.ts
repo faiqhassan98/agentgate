@@ -38,6 +38,8 @@ import {
 import { ReasonCode } from '../errors/codes';
 import { makeAad, rehashStoredPayload } from '../crypto/payload';
 import { isUnavailableError } from '../db/pool';
+import { withinBudget } from '../db/byteBudget';
+import { groupByBudget, readCost } from '../audit/eventReads';
 import { logger } from '../logger';
 import { signReceipt, verifyReceiptSig, type ReceiptKeyPair } from './signer';
 import { alertOnce } from '../audit/alerts';
@@ -113,6 +115,10 @@ export function receiptKeysOf(config: Pick<GatewayConfig, 'receiptSigningKeys' |
 
 /** Rows from before migration 028 (no slot tag) are checked in pages of this many (all of them, if need be). */
 export const LEGACY_RECEIPT_PAGE = 1000;
+/** A stored receipt's fields are all short (ids, hashes, times, a quorum's approver ids): no genuine one comes near this. */
+export const RECEIPT_MAX_BYTES = 1024 * 1024;
+/** Budget for one stored ciphertext: node-postgres reads bytea as hex text, then as bytes. */
+const CIPHERTEXT_COST = 3 * SIZE_LIMITS.payloadCiphertextBytes;
 /** At most this many junk row ids are read for the receipt_invalid alert. */
 export const JUNK_ROWS_REPORTED = 10;
 
@@ -179,17 +185,26 @@ export async function findReceipt(
   }
 
   // Before migration 028: every untagged row up to the cutoff (a fixed set), oldest first.
+  // Located with their sizes, then loaded in groups within the byte budget: these rows had no
+  // size limit. One larger than RECEIPT_MAX_BYTES is no receipt of the gateway's.
   let after = '0';
   for (;;) {
-    const { rows } = await db.query<ReceiptRow>(
-      `SELECT id, receipt_json, signature FROM public.approval_receipts
+    const { rows } = await db.query<{ id: string; size: string }>(
+      `SELECT id, octet_length(receipt_json::text) + octet_length(signature) AS size FROM public.approval_receipts
         WHERE decision_seq_no = $1 AND slot_tag IS NULL AND id > $2::bigint
           AND id <= (SELECT last_untagged_id FROM public.receipt_legacy_cutoff WHERE id = 1)
         ORDER BY id LIMIT $3`,
       [d.seqNo, after, LEGACY_RECEIPT_PAGE],
     );
-    for (const r of rows) {
-      const found = check(r);
+    const fits = rows.map(r => ({ id: r.id, size: Number(r.size) })).filter(r => r.size <= RECEIPT_MAX_BYTES);
+    for (const group of groupByBudget(fits)) {
+      const found = await withinBudget(db, group.reduce((n, l) => n + readCost(l.size), 0),
+        async c => (await c.query<ReceiptRow>(
+          'SELECT id, receipt_json, signature FROM public.approval_receipts WHERE id = ANY($1::bigint[]) ORDER BY id', [group.map(l => l.id)])).rows,
+        page => {
+          for (const r of page) { const ok = check(r); if (ok) return ok; }
+          return null;
+        });
       if (found) return { kind: 'valid', stored: found };
     }
     if (rows.length < LEGACY_RECEIPT_PAGE) break;
@@ -298,8 +313,6 @@ export type ProofResult =
 
 /** A decision with no receipt, as the tables describe it. Only a starting point: nothing here is trusted. */
 export interface Candidate extends RunRow {
-  payload_encrypted: Buffer | null;
-  payload_key_id: string | null;
   /** A decision event in the window. Only a starting point: the decision signed is the verified one. */
   decision_seq: string;
   decision_at: Date;
@@ -369,12 +382,11 @@ function isDecisionStep(e: ChainedEvent): boolean {
 async function prove(pool: Pool, ctx: RepairContext, cand: Candidate, opts: ProveOptions): Promise<{ receipt: ApprovalReceipt; decision: DecisionRef }> {
   const chain = new ChainProof(pool, ctx.auditKeys, { step: 'receipt_repair', runId: cand.id });
   const cutoff = await loadBindingCutoff(pool);
-  const all = await loadRunEvents(pool, cand.id);
 
   // 1. The proposal, the correlation_id of every bound event, and the lifecycle,
   //    from the verified events only: an unverified decision event (even a later
   //    one) is ignored, never signed and never in the way.
-  const verified = chain.keepValid(all);
+  const verified = await loadRunEvents(chain, cand.id);
 
   // The event that made this run a candidate, first: when it doesn't verify and no
   // other decision does, that is the reason (event_hmac); when it verifies but is
@@ -406,17 +418,20 @@ async function prove(pool: Pool, ctx: RepairContext, cand: Candidate, opts: Prov
   const decided = await proveDecisionEvent(pool, chain, ctx, proposal, verified, d, cutoff);
 
   // 4. The stored payload, while it still exists.
-  if (cand.payload_encrypted) {
-    let rehashed: string | null = null;
-    try {
-      rehashed = rehashStoredPayload(
-        ctx.payloadKeys, cand.payload_key_id ?? ctx.payloadKeys.activeKeyId, cand.payload_encrypted,
-        makeAad(proposal.actorId, proposal.idempotencyKey, proposal.toolName, proposal.catalogVersion),
-        proposal.toolName, proposal.catalogVersion,
-      );
-    } catch { /* refused below */ }
-    if (rehashed !== proposal.payloadHash) refuse('payload_ciphertext', 'the stored ciphertext does not decrypt to the proposed payload');
-  }
+  const payloadOk = await withinBudget(pool, CIPHERTEXT_COST,
+    async c => (await c.query<{ payload_encrypted: Buffer | null; payload_key_id: string | null }>(
+      `SELECT ${boundedCiphertext('ar')}, ${boundedPayloadKeyId('ar')} FROM action_runs ar WHERE ar.id = $1`, [cand.id])).rows,
+    ([row]) => {
+      if (!row?.payload_encrypted) return true; // erased
+      try {
+        return rehashStoredPayload(
+          ctx.payloadKeys, row.payload_key_id ?? ctx.payloadKeys.activeKeyId, row.payload_encrypted,
+          makeAad(proposal.actorId, proposal.idempotencyKey, proposal.toolName, proposal.catalogVersion),
+          proposal.toolName, proposal.catalogVersion,
+        ) === proposal.payloadHash;
+      } catch { return false; }
+    });
+  if (!payloadOk) refuse('payload_ciphertext', 'the stored ciphertext does not decrypt to the proposed payload');
 
   // 5. Marker: TTL and quorum threshold.
   const marker = markerOf(d);
@@ -489,7 +504,7 @@ export async function findCandidates(pool: Pool, q: CandidateQuery): Promise<Can
   const { rows } = await pool.query<Candidate>(
     `SELECT ar.id, ar.correlation_id, ar.actor_id, ar.idempotency_key, ar.tool_name,
             ${boundedText('catalog_version', SIZE_LIMITS.catalogVersionBytes, 'ar')},
-            ar.action_class, ar.risk_tier, ar.payload_hash, ${boundedCiphertext('ar')}, ${boundedPayloadKeyId('ar')},
+            ar.action_class, ar.risk_tier, ar.payload_hash,
             ar.ttl_expires_at, ar.quorum_threshold,
             ev.seq_no AS decision_seq, ev.created_at AS decision_at, ev.event_type AS decision_type, ev.event_hash AS decision_hash,
             ${eventKeyIdColumn('ev', 'decision_key_id')}, clock_timestamp() AS db_now,

@@ -31,6 +31,7 @@ export interface HistoryResponse {
   /** As RunsResponse (lib/queuePage.ts): hidden rows the gateway can't verify. */
   unverified_hidden?: number;
   unverified_hidden_exact?: boolean;
+  unverified_unchecked?: number;
   scan_stopped_early?: boolean;
 }
 

@@ -5,14 +5,14 @@ import { requireRole } from '../auth/middleware';
 import type { ToolCatalog } from '../tools/registry';
 import { resolveTarget } from '../tools/target';
 import type { KeyRing } from '../config';
-import { chainedEventFromRow, type ChainedEvent } from '../audit/chain';
+import type { ChainedEvent } from '../audit/chain';
 import {
   attempt, ChainProof, loadBindingCutoff, PROOF_EVENT_TYPES, reportRowMismatch, reportUnproven, viewRun, viewRowColumns,
-  type EventRow, type Proof, type RunView, type ViewRow,
+  type Proof, type RunView, type ViewRow,
 } from '../audit/proof';
 import { checkProposals, WALK_MAX } from '../audit/proposals';
-import { loadEvents } from '../audit/eventReads';
 import type { RunIndex } from '../runIndex';
+import { computeHidden, HiddenCache } from '../runIndex/hidden';
 import { indexedPage, QUEUE_HINT_COLUMNS, QUEUE_RETRIES, type QueueRow } from '../runIndex/queue';
 import { keyCompare, type QueueKey, type QueueSort } from '../runIndex/store';
 
@@ -48,28 +48,36 @@ function encodeCursor(created_at_pg: string, id: string): string {
   return Buffer.from(JSON.stringify({ created_at: created_at_pg, id })).toString('base64url');
 }
 
-/** A page's runs as their verified audit events describe them (one query for all events). */
-async function viewPage(pool: Pool, keys: KeyRing<string>, rows: ViewRow[]): Promise<Map<string, Proof<RunView>>> {
-  const out = new Map<string, Proof<RunView>>();
+/** A page's runs as their verified audit events describe them, and each one's target (from its proposed payload). */
+type PageView = { view: Proof<RunView>; target: string | null };
+
+async function viewPage(pool: Pool, keys: KeyRing<string>, catalog: ToolCatalog, rows: ViewRow[]): Promise<Map<string, PageView>> {
+  const out = new Map<string, PageView>();
   if (rows.length === 0) return out;
-  const [cutoff, evRows] = await Promise.all([
+  const chain = new ChainProof(pool, keys, { step: 'runs_list' });
+  // A payload is only needed for its target, worked out as each event is verified; it is
+  // not kept, so a page costs little whatever its runs propose.
+  const targets = new Map<ChainedEvent, string | null>();
+  const [cutoff, events] = await Promise.all([
     loadBindingCutoff(pool),
     // Only the event types a proof reads (a run can have any number of detail_viewed events).
-    loadEvents<EventRow>(pool, 'action_run_id = ANY($1::uuid[]) AND event_type = ANY($2::text[])',
-      [rows.map(r => r.id), PROOF_EVENT_TYPES]),
+    chain.verifiedEvents('action_run_id = ANY($1::uuid[]) AND event_type = ANY($2::text[])', [rows.map(r => r.id), PROOF_EVENT_TYPES],
+      e => {
+        const slim: ChainedEvent = { ...e, payloadRedacted: undefined };
+        if (e.eventType === 'proposed') targets.set(slim, resolveTarget(catalog.lookup(e.toolName), e.payloadRedacted));
+        return slim;
+      }),
   ]);
   const byRun = new Map<string, ChainedEvent[]>();
-  for (const r of evRows) {
-    const e = chainedEventFromRow(r);
+  for (const e of events) {
     const list = byRun.get(e.actionRunId ?? '');
     if (list) list.push(e); else byRun.set(e.actionRunId ?? '', [e]);
   }
   for (const row of rows) {
-    const chain = new ChainProof(pool, keys, { step: 'runs_list', runId: row.id });
     const v = await attempt(async () => viewRun(chain, row, byRun.get(row.id) ?? [], cutoff));
     if (!v.ok) reportUnproven('runs_list', row, v.check, v.detail);
     else reportRowMismatch('runs_list', row, v.value.mismatches);
-    out.set(row.id, v);
+    out.set(row.id, { view: v, target: v.ok ? targets.get(v.value.proposal.event) ?? null : null });
   }
   return out;
 }
@@ -97,13 +105,13 @@ const PAGE_WALK_CHUNK_MAX = 20_000;
 export const HIDDEN_COUNT_TTL_MS = 10_000;
 
 interface Walked { id: string; correlation_id: string; k: string; us: string | null }
-interface HiddenCount { hidden: number; exact: boolean; at: number }
+interface HiddenCount { hidden: number; exact: boolean; /** Rows not yet told apart. */ unchecked: number; at: number }
 const hiddenCounts = new Map<string, HiddenCount>();
 /** Counts being computed, shared by concurrent requests for the same states. */
 const hiddenCountsInFlight = new Map<string, Promise<HiddenCount>>();
 /** Test-only. */
 export function resetHiddenCounts_TEST_ONLY(): void {
-  hiddenCounts.clear(); hiddenCountsInFlight.clear(); rowCounts.clear(); rowCountsInFlight.clear();
+  hiddenCounts.clear(); hiddenCountsInFlight.clear(); indexedHidden = new WeakMap();
 }
 const countKey = (states: string[]) => [...states].sort().join(',');
 
@@ -198,7 +206,7 @@ async function countHidden(pool: Pool, keys: KeyRing<string>, states: string[], 
     if (v === false) hidden++;
     else if (v === undefined) unknown++;
   }
-  const out = { hidden, exact: unknown === 0 && rows.length <= WALK_MAX, at: performance.now() };
+  const out = { hidden, exact: unknown === 0 && rows.length <= WALK_MAX, unchecked: unknown, at: performance.now() };
   hiddenCounts.set(key, out);
   return out;
 }
@@ -211,35 +219,16 @@ export const INDEXED_LISTS: ReadonlySet<string> = new Set(['pending_approval', '
 
 /**
  * The queue's hidden count stops counting rows at (entries hinted to the state +
- * this): below it the count is exact, at it the response gives the lower bound,
- * marked inexact ("N+"). So a request's cost grows with genuine runs, not junk.
+ * this): at it the response gives a lower bound, marked inexact ("N+"). So a request's cost grows with genuine runs, not junk.
  */
 export const HIDDEN_COUNT_CAP_OVER_HINTED = 10_000;
 
-/**
- * Rows in a state, counted up to `cap` (index-only), kept HIDDEN_COUNT_TTL_MS like the
- * hidden counts, with one count in flight per state shared by concurrent requests.
- * capped: the count reached `cap` (there may be more).
- */
-interface RowCount { n: number; capped: boolean; at: number }
-const rowCounts = new Map<string, RowCount>();
-const rowCountsInFlight = new Map<string, Promise<RowCount>>();
-async function rowsInState(pool: Pool, state: string, cap: number): Promise<RowCount> {
-  const known = rowCounts.get(state);
-  if (known && performance.now() - known.at < HIDDEN_COUNT_TTL_MS) return known;
-  const running = rowCountsInFlight.get(state);
-  if (running) return running;
-  const p = pool.query<{ n: string }>(
-    `SELECT count(*) AS n FROM (SELECT 1 FROM action_runs WHERE current_state = $1 LIMIT $2) s`, [state, cap])
-    .then(({ rows }) => {
-      const n = Number(rows[0]?.n ?? 0);
-      const out = { n, capped: n >= cap, at: performance.now() };
-      rowCounts.set(state, out);
-      return out;
-    })
-    .finally(() => rowCountsInFlight.delete(state));
-  rowCountsInFlight.set(state, p);
-  return p;
+/** The hidden counts of the lists served from a run index (src/runIndex/hidden.ts), each kept HIDDEN_COUNT_TTL_MS. */
+let indexedHidden = new WeakMap<RunIndex, HiddenCache>();
+function hiddenCacheOf(index: RunIndex): HiddenCache {
+  let c = indexedHidden.get(index);
+  if (c === undefined) { c = new HiddenCache(HIDDEN_COUNT_TTL_MS); indexedHidden.set(index, c); }
+  return c;
 }
 
 /** A cursor's time as exact microseconds (PostgreSQL parses its own text). */
@@ -379,7 +368,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
 
       let page: RunRow[];
       let nextCursor: string | null;
-      let hidden: HiddenCount = { hidden: 0, exact: true, at: 0 };
+      let hidden: HiddenCount = { hidden: 0, exact: true, unchecked: 0, at: 0 };
       let stoppedEarly = false;
       // The list may be missing runs (index still building, or rows changed under the page faster than the retries).
       let incomplete = false;
@@ -441,18 +430,19 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
           else if (ip.more && lastRow) nextCursor = cursorOf(lastRow);
           else nextCursor = null;
         }
-        // Hidden: rows in the state that no entry is hinted to (never below 0). Exact
-        // only when the page is complete and the hints are fresh (built, caught up, refreshed).
-        // Rows counted up to (hinted + HIDDEN_COUNT_CAP_OVER_HINTED): at the cap, a lower bound.
+        // Hidden and unchecked rows, for one moment (src/runIndex/hidden.ts). Whether the
+        // page is complete says nothing about them: that is `incomplete`.
         const tCount = performance.now();
-        const hinted = runIndex.store.countInState(state);
-        const counted = await rowsInState(pool, state, hinted + HIDDEN_COUNT_CAP_OVER_HINTED);
+        const answer = await hiddenCacheOf(runIndex).get(state, () => computeHidden(pool, runIndex, state, {
+          keys: auditKeys, capOverHinted: HIDDEN_COUNT_CAP_OVER_HINTED,
+        }));
         timing.countMs = performance.now() - tCount;
-        hidden = {
-          hidden: Math.max(0, counted.n - hinted),
-          exact: !counted.capped && !incomplete && !firstBuild && status.fresh,
-          at: performance.now(),
-        };
+        hidden = { hidden: answer.hidden, exact: answer.exact, unchecked: answer.unchecked, at: performance.now() };
+        if (answer.rewound && runIndexInfo.state === 'ready') {
+          // A restored database: the follower will find it out too; say so now, and have it look.
+          runIndexInfo = { state: 'rebuilding', behind: true };
+          void runIndex.catchUp(0).catch(() => undefined);
+        }
       } else if (includeUnverified) {
         // Every row, as stored; the ones the audit log doesn't prove are marked verified: false.
         let rows: RunRow[];
@@ -499,7 +489,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
         page = shown.flatMap(r => byId.get(r.id) ?? []);
         if (cursor === null && w.reachedEnd && !stoppedEarly) {
           // This walk saw the whole list, every row known: its count is exact (no second walk).
-          hidden = { hidden: w.junkSeen, exact: true, at: performance.now() };
+          hidden = { hidden: w.junkSeen, exact: true, unchecked: 0, at: performance.now() };
           hiddenCounts.set(countKey(states), hidden);
         } else {
           hidden = await hiddenCount(pool, auditKeys, states, w.budgetLeft);
@@ -507,7 +497,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
       }
 
       const tProof = performance.now();
-      const views = await viewPage(pool, auditKeys, page);
+      const views = await viewPage(pool, auditKeys, catalog, page);
       if (timing) {
         timing.proofMs = performance.now() - tProof;
         timing.totalMs = performance.now() - tRequest;
@@ -516,7 +506,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
       res.status(200).json({
         runs: page.map(r => {
           const v = views.get(r.id);
-          const view = v?.ok ? v.value : null;
+          const view = v?.view.ok ? v.view.value : null;
           const prop = view?.proposal;
           const quorum = prop?.quorumThreshold ?? Number(r.quorum_threshold);
           const decision = view?.decision ?? null;
@@ -540,7 +530,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
             quorum_threshold: quorum,
             ...(quorum > 1 ? { votes_so_far: view?.votes.length ?? 0 } : {}),
             // From the verified proposed event's redacted payload (never the encrypted one).
-            target:           prop ? resolveTarget(catalog.lookup(prop.toolName), prop.event.payloadRedacted) : null,
+            target:           v?.target ?? null,
             // Who made the human decision: the approver, or the rejecting approver
             // (REJECTED_BY_APPROVER only: a PAYLOAD_HASH_MISMATCH rejection is the gateway refusing
             // someone's approval, not their rejection). From verified events only.
@@ -556,6 +546,9 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
         // unless include_unverified=true. exact: false means "at least this many".
         unverified_hidden: hidden.hidden,
         unverified_hidden_exact: hidden.exact,
+        // Rows in these states not yet told apart (among those counted): neither hidden nor
+        // shown as genuine. Above 0, the list may be missing runs.
+        unverified_unchecked: hidden.unchecked,
         // The page stopped before it was full (RUNS_CHECK_BUDGET): next_cursor continues it.
         scan_stopped_early: stoppedEarly,
         // The list may be missing runs: the run index is still being built, or rows

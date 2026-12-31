@@ -7,8 +7,8 @@ import { alertOnce } from './alerts';
 type EventRow = Parameters<typeof chainedEventFromRow>[0];
 import { assertJsonbSafe } from './jsonbSafe';
 import { SafeMessageError } from '../logging/safeError';
-import { eventColumns } from '../db/sizeLimits';
-import { loadEvents } from './eventReads';
+import { AUDIT_EVENT_MAX_BYTES, eventColumns } from '../db/sizeLimits';
+import { forEachEvent, forEachEventAt } from './eventReads';
 import { noteWritten } from '../runIndex/localEvents';
 
 /**
@@ -18,6 +18,9 @@ import { noteWritten } from '../runIndex/localEvents';
  * (migration 026), so this must stay below that.
  */
 export const MAX_FOLLOW_AHEAD_MS = 1_000;
+
+/** The head event is read with the time when it is at most this large; a larger one within the byte budget (src/db/byteBudget.ts). */
+const HEAD_READ_INLINE_BYTES = 256 * 1024;
 
 /** What eventTimeAfter decided, and the alert to raise (if any). */
 export interface EventTime {
@@ -97,13 +100,17 @@ export async function batchFlush(
   } else {
     // Production path: DB time, read with the lock held, and the head event (if any).
     const { rows: t } = await client.query<EventRow & { db_now: Date }>(
-      `SELECT clock_timestamp() AS db_now, ${eventColumns('e')}
+      `SELECT clock_timestamp() AS db_now, ${eventColumns('e', HEAD_READ_INLINE_BYTES)}
          FROM (SELECT 1) one LEFT JOIN audit_events e ON e.seq_no = $1::bigint`,
       [headRow.seq_no],
     );
     const r = t[0]!;
-    const head = r.seq_no === null || r.seq_no === undefined ? null : chainedEventFromRow(r);
-    const decided = eventTimeAfter(r.db_now, head, keyRing);
+    const size = Number(r.byte_size ?? 0);
+    const decide = (row: EventRow | null) => eventTimeAfter(r.db_now, row === null ? null : chainedEventFromRow(row), keyRing);
+    let decided = decide(r.seq_no === null || r.seq_no === undefined ? null : r);
+    if (size > HEAD_READ_INLINE_BYTES && size <= AUDIT_EVENT_MAX_BYTES) {
+      await forEachEventAt<EventRow>(client, [{ seq: Number(r.seq_no), seqText: String(r.seq_no), size }], page => { decided = decide(page[0] ?? null); });
+    }
     if (decided.alert) {
       alertOnce(`t:${decided.alert.step}:${decided.alert.seqNo}`, { ...decided.alert },
         decided.alert.step === 'audit_clock_skew'
@@ -162,8 +169,9 @@ export async function appendAuditEvent(
   return events[0]!;
 }
 
-/** The whole chain, in seq order (loaded in bounded queries; for tests and small chains). */
+/** The whole chain in memory, in seq order: for tests and small chains only (verify-chain walks any chain page by page). */
 export async function loadChain(client: PoolClient): Promise<ChainedEvent[]> {
-  const rows = await loadEvents<EventRow>(client, 'true', []);
-  return rows.map(chainedEventFromRow);
+  const out: ChainedEvent[] = [];
+  await forEachEvent<EventRow>(client, 'true', [], page => { for (const r of page) out.push(chainedEventFromRow(r)); });
+  return out;
 }

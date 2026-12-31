@@ -4,8 +4,9 @@ import { requireRole } from '../auth/middleware';
 import { breakerBlocksSql, breakerIgnoredSql } from '../connectors/breakerRule';
 import { AUDIT_EVENT_TYPES, isoOrNull } from '../audit/chain';
 import { nestsWithin } from '../audit/jsonbSafe';
-import { groupByBudget, loadEventsAt, toLoc } from '../audit/eventReads';
-import { AUDIT_EVENT_MAX_BYTES } from '../db/sizeLimits';
+import { groupByBudget, readCost, toLoc } from '../audit/eventReads';
+import { withinBudget } from '../db/byteBudget';
+import { AUDIT_EVENT_MAX_BYTES, eventColumns } from '../db/sizeLimits';
 
 /** Deeper stored jsonb is left out of /audit responses (the gateway writes at most 20 levels). */
 const AUDIT_JSON_MAX_DEPTH = 64;
@@ -166,22 +167,16 @@ export function auditRouter(pool: Pool): express.Router {
       );
       // The page: up to limitNum events, and up to AUDIT_PAGE_BUDGET_BYTES of them.
       const want = groupByBudget(found.slice(0, limitNum).map(toLoc), AUDIT_PAGE_BUDGET_BYTES)[0] ?? [];
-      const rows = await loadEventsAt<{
+      const hasMore = found.length > want.length;
+      type AuditRow = {
         seq_no: string; action_run_id: string; event_type: string;
         actor_id: string; tool_name: string; payload_redacted: unknown;
         metadata: unknown; created_at: Date; event_hash: string; prev_event_hash: string; byte_size: string | null;
-      }>(pool, want);
-
-      const hasMore = found.length > want.length;
-      const page    = rows;
-      const nextCursor = hasMore
-        ? encodeCursor(Number(page[page.length - 1]!.seq_no), order)
-        : null;
-
+      };
       // A stored value too deep to serialize is left out (flagged), never a failed page.
       // Times JavaScript can't represent serialize as null.
       const within = (v: unknown) => nestsWithin(v, AUDIT_JSON_MAX_DEPTH);
-      res.status(200).json({
+      const bodyOf = (page: AuditRow[]): Buffer => Buffer.from(JSON.stringify({
         events: page.map(r => ({
           seq_no:          Number(r.seq_no),
           action_run_id:   r.action_run_id,
@@ -198,8 +193,15 @@ export function auditRouter(pool: Pool): express.Router {
           event_hash:      r.event_hash,
           prev_event_hash: r.prev_event_hash,
         })),
-        next_cursor: nextCursor,
-      });
+        next_cursor: hasMore ? encodeCursor(Number(page[page.length - 1]!.seq_no), order) : null,
+      }));
+      // Loaded, and turned into the response, within the byte budget (src/db/byteBudget.ts).
+      const body = want.length === 0 ? bodyOf([]) : await withinBudget(pool, want.reduce((n, l) => n + readCost(l.size), 0),
+        async c => (await c.query<AuditRow>(
+          `SELECT ${eventColumns()} FROM public.audit_events WHERE seq_no = ANY($1::bigint[]) ORDER BY seq_no ${order === 'asc' ? 'ASC' : 'DESC'}`,
+          [want.map(l => l.seqText)])).rows,
+        bodyOf);
+      res.status(200).type('application/json').send(body);
     } catch (err) { next(err); }
   });
 

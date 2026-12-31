@@ -30,7 +30,7 @@ import { performance } from 'node:perf_hooks';
 import { chainedEventFromRow, eventHashProblem } from './chain';
 import { alertOnce } from './alerts';
 import type { EventRow, Queryable } from './proof';
-import { loadEventsAt, toLoc } from './eventReads';
+import { forEachEventAt, readCost, toLoc } from './eventReads';
 
 export interface RunRef { id: string; correlation_id: string }
 
@@ -68,14 +68,11 @@ export const processVerdicts = new ProposalVerdicts();
 
 /** Runs checked per query. */
 const CHECK_CHUNK = 1000;
+/** Characters of an unverified event's key id kept for onJunk (a real one has at most 32). */
+const KEY_ID_KEPT = 64;
 /** Run ids named in one junk report line. */
 const JUNK_IDS_REPORTED = 5;
 
-/**
- * Verdicts for `runs`, checking at most `budget` runs not yet known (the rest
- * stay undefined). Junk found here is reported in one line per call, naming a
- * few run ids and the count (security alert).
- */
 /** Where checkProposals spent its time (added to, across calls). */
 export interface CheckTiming {
   /** Runs checked (not already known). */
@@ -92,9 +89,25 @@ export interface CheckTiming {
 
 export const newCheckTiming = (): CheckTiming => ({ checked: 0, locateMs: 0, located: 0, loadMs: 0, loaded: 0, verifyMs: 0 });
 
+export interface CheckOptions {
+  site: string;
+  verdicts?: ProposalVerdicts;
+  /** At most this many runs not yet known are checked. */
+  budget?: number;
+  /** At most about this many bytes of events are loaded (at least one event). */
+  maxBytes?: number;
+  timing?: CheckTiming;
+  /** Called for each run checked here whose first proposed event does not verify (null: it has none). */
+  onJunk?: (runId: string, first: { keyId: string; problem: string } | null) => void;
+}
+
+/**
+ * Verdicts for `runs`, checking at most `budget` runs and `maxBytes` of events not
+ * yet known (the rest stay undefined). Junk found here is reported in one line per
+ * call, naming a few run ids and the count (security alert).
+ */
 export async function checkProposals(
-  db: Queryable, keys: KeyRing<string>, runs: readonly RunRef[],
-  opts: { site: string; verdicts?: ProposalVerdicts; budget?: number; timing?: CheckTiming },
+  db: Queryable, keys: KeyRing<string>, runs: readonly RunRef[], opts: CheckOptions,
 ): Promise<{ verdict: Map<string, boolean>; checked: number }> {
   const t = opts.timing ?? newCheckTiming();
   const verdicts = opts.verdicts ?? processVerdicts;
@@ -108,46 +121,63 @@ export async function checkProposals(
   if (todo.length === 0) return { verdict, checked: 0 };
 
   const junk: string[] = [];
-  for (let i = 0; i < todo.length; i += CHECK_CHUNK) {
+  let bytesLeft = opts.maxBytes ?? Infinity;
+  let checked = 0;
+  for (let i = 0; i < todo.length && bytesLeft > 0; i += CHECK_CHUNK) {
     const part = todo.slice(i, i + CHECK_CHUNK);
-    t.checked += part.length;
     // Locate each run's first proposed event, then load them in bounded queries (src/audit/eventReads.ts).
     let t0 = performance.now();
-    const { rows: found } = await db.query<{ seq_no: string; byte_size: string | null }>(
-      `SELECT e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
+    const { rows: found } = await db.query<{ id: string; seq_no: string; byte_size: string | null }>(
+      `SELECT r.id, e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
          CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events
                               WHERE action_run_id = r.id AND event_type = 'proposed'
                               ORDER BY seq_no LIMIT 1) e`,
       [part.map(r => r.id)]);
     t.locateMs += performance.now() - t0;
     t.located += found.length;
-    t0 = performance.now();
-    const rows = await loadEventsAt<EventRow>(db, found.map(toLoc));
-    t.loadMs += performance.now() - t0;
-    t.loaded += rows.length;
-    t0 = performance.now();
+    // Within maxBytes: the events that fit; runs whose event doesn't stay unknown.
+    const skipped = new Set<string>();
+    const locs = found.map(r => ({ ...toLoc(r), id: r.id })).filter(l => {
+      if (bytesLeft <= 0) { skipped.add(l.id); return false; }
+      bytesLeft -= readCost(l.size);
+      return true;
+    });
     const ok = new Set<string>();
+    const why = new Map<string, { keyId: string; problem: string }>();
     const byId = new Map(part.map(r => [r.id, r]));
-    for (const row of rows) {
-      const e = chainedEventFromRow(row);
-      const run = byId.get(e.actionRunId ?? '');
-      if (!run || ok.has(run.id) || eventHashProblem(e, keys) !== null) continue;
-      ok.add(run.id);
-    }
-    t.verifyMs += performance.now() - t0;
+    let verifyMs = 0;
+    t0 = performance.now();
+    await forEachEventAt<EventRow>(db, locs, rows => {
+      const v0 = performance.now();
+      t.loaded += rows.length;
+      for (const row of rows) {
+        const e = chainedEventFromRow(row);
+        const run = byId.get(e.actionRunId ?? '');
+        if (!run) continue;
+        const problem = eventHashProblem(e, keys);
+        if (problem === null) ok.add(run.id);
+        else if (opts.onJunk) why.set(run.id, { keyId: typeof e.hmacKeyId === 'string' ? e.hmacKeyId.slice(0, KEY_ID_KEPT) : '', problem });
+      }
+      verifyMs += performance.now() - v0;
+    });
+    t.loadMs += performance.now() - t0 - verifyMs;
+    t.verifyMs += verifyMs;
     for (const r of part) {
+      if (skipped.has(r.id)) continue;
+      checked++;
       const v = ok.has(r.id);
       verdicts.set(r, v);
       verdict.set(r.id, v);
-      if (!v) junk.push(r.id);
+      if (!v) { junk.push(r.id); opts.onJunk?.(r.id, why.get(r.id) ?? null); }
     }
   }
+  t.checked += checked;
   if (junk.length > 0) {
     alertOnce(`junkruns:${opts.site}:${junk[0]}:${junk.length}`, {
       step: 'run_unverified_skipped', site: opts.site, count: junk.length, runIds: junk.slice(0, JUNK_IDS_REPORTED),
     }, 'runs with no verified proposed event were skipped: the gateway did not write them (remove them with recover-runs)');
   }
-  return { verdict, checked: todo.length };
+  return { verdict, checked };
 }
 
 /** Runs walked per query by walkVerified. */

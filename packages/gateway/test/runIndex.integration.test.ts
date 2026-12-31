@@ -379,12 +379,11 @@ describe('genuine work during a large follow backlog', () => {
     process.stdout.write(`other instance: approval seen in ${Date.now() - t1} ms, ${b.status().behindEvents} events behind\n`);
   });
 
-  it('the queue says when it is behind: hidden count inexact, list not marked complete', async () => {
+  it('the queue says when it is behind; the hidden count is right all the same (each junk row was checked)', async () => {
     const { body } = await list(http(b), 'state=pending_approval');
-    if ((b.status().behindEvents ?? 0) > 0) {
-      expect(body['run_index']).toMatchObject({ behind: true });
-      expect(body['unverified_hidden_exact']).toBe(false);
-    }
+    if ((b.status().behindEvents ?? 0) > 0) expect(body['run_index']).toMatchObject({ behind: true });
+    // Every row but the junk ones has been approved: 1000 junk rows, none of them inferred.
+    expect(body).toMatchObject({ unverified_hidden: 1000, unverified_unchecked: 0, unverified_hidden_exact: true });
   });
 
   it('the follower works through the backlog in bounded steps', async () => {
@@ -592,6 +591,40 @@ describe('restart', () => {
 
 // ── Build timing ────────────────────────────────────────────────────────────
 
+describe('stop', () => {
+  it.each([
+    ['refresh', 'FROM action_runs WHERE id = ANY'],
+    ['reconcile', 'correlation_id FROM action_runs'],
+  ])('waits for a %s pass in progress: afterwards the index sends no query', async (_pass, text) => {
+    await freshDb();
+    await seedRun(admin, config, { state: 'pending_approval', actorId: AGENT });
+    let inPass = 0;
+    let sent = 0;
+    let slowed = false;
+    const slow = new Proxy(app, {
+      get: (t, k) => {
+        if (k !== 'query') { const v = Reflect.get(t, k) as unknown; return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v; }
+        return async (sql: string, params?: unknown[]) => {
+          sent++;
+          if (!slowed || !sql.includes(text)) return t.query(sql, params);
+          inPass++;
+          try { await new Promise(r => setTimeout(r, 300)); return await t.query(sql, params); } finally { inPass--; }
+        };
+      },
+    });
+    const idx = new RunIndex(slow, { keys: config.auditHmacKeys, warnEntries: 100_000, refreshMs: 30, reconcileIntervalMs: 30, followIntervalMs: 30 });
+    idx.start();
+    await until(() => idx.indexState === 'ready');
+    slowed = true;
+    await until(() => inPass > 0);
+    await idx.stop();
+    expect(inPass).toBe(0);
+    const before = sent;
+    await new Promise(r => setTimeout(r, 500));
+    expect(sent).toBe(before);
+  });
+});
+
 describe('build timing', () => {
   it('the build logs where its time went (row scan, proposal checks, events located, loaded, verified)', async () => {
     await freshDb();
@@ -639,7 +672,8 @@ describe('until the first build is done', () => {
     expect(body.runs.map(x => x['id'])).toContain(pending.id);
     expect(body['incomplete']).toBe(true);
     expect(body['run_index']).toMatchObject({ state: 'building' });
-    expect(body['unverified_hidden_exact']).toBe(false);
+    // The walk checked every row, so the count is right although the index isn't built.
+    expect(body).toMatchObject({ unverified_hidden: 5000, unverified_unchecked: 0, unverified_hidden_exact: true });
 
     const e = await eligibleRuns(app, execConfig(idx), 5);
     expect(e.approved).toContain(approved.id);
@@ -693,14 +727,14 @@ describe('queue pagination', () => {
     });
   }
 
-  it('rows changing faster than the retries: incomplete, next_cursor not null, count inexact and never negative', async () => {
+  it('rows changing faster than the retries: incomplete, next_cursor not null; the hidden count is right all the same', async () => {
     // Hints say pending for three runs whose rows the login moved on (no refresh yet).
     for (const id of ids.slice(0, 3)) await app.query(`UPDATE action_runs SET current_state = 'rejected' WHERE id = $1`, [id]);
     const { body } = await list(http(idx, { queueRetries: 0 }), 'state=pending_approval&limit=25');
     expect(body['incomplete']).toBe(true);
     expect(body['next_cursor']).not.toBeNull();
-    expect(body['unverified_hidden_exact']).toBe(false);
-    expect(body['unverified_hidden']).toBe(0); // 6 rows, 9 hinted: clamped
+    // Six rows in the state, all genuine: nothing hidden, whatever the page missed.
+    expect(body).toMatchObject({ unverified_hidden: 0, unverified_unchecked: 0, unverified_hidden_exact: true });
     // With retries, the hints are corrected and the list is complete again.
     const again = await list(http(idx), 'state=pending_approval&limit=25');
     expect(again.body['incomplete']).toBe(false);
@@ -751,7 +785,7 @@ describe(`hidden count: capped at entries hinted + ${HIDDEN_COUNT_CAP_OVER_HINTE
   });
 
   it('one count per state shared by concurrent requests, kept 10 s; a cold request counts again', async () => {
-    const counts = () => spy.mock.calls.filter(c => typeof c[0] === 'string' && (c[0] as string).includes('SELECT 1 FROM action_runs WHERE current_state = $1')).length;
+    const counts = () => spy.mock.calls.filter(c => typeof c[0] === 'string' && (c[0] as string).includes('SELECT id FROM action_runs WHERE current_state = $1 LIMIT $2')).length;
     const spy = jest.spyOn(app, 'query');
     try {
       resetHiddenCounts_TEST_ONLY();
@@ -768,7 +802,7 @@ describe(`hidden count: capped at entries hinted + ${HIDDEN_COUNT_CAP_OVER_HINTE
     } finally { spy.mockRestore(); }
   });
 
-  it('stale hints never give a negative or exact count', async () => {
+  it('stale hints never make a genuine row hidden (or the count negative)', async () => {
     // More genuine runs than one page reads, so the page doesn't correct every hint.
     await asOwner(q => q(`DELETE FROM action_runs WHERE idempotency_key LIKE 'junk-%'`).then(() => undefined));
     const more: SeededRun[] = [];
@@ -783,8 +817,8 @@ describe(`hidden count: capped at entries hinted + ${HIDDEN_COUNT_CAP_OVER_HINTE
     expect(idx.status().fresh).toBe(false);
     const { body } = await list(http(idx), 'state=pending_approval&limit=1');
     expect(idx.store.countInState('pending_approval')).toBeGreaterThan(more.length - 3 + genuine.length - 0); // still hinted pending
-    expect(body['unverified_hidden']).toBe(0);
-    expect(body['unverified_hidden_exact']).toBe(false);
+    // Nine rows in the state, all genuine and all entries: exactly none hidden.
+    expect(body).toMatchObject({ unverified_hidden: 0, unverified_unchecked: 0, unverified_hidden_exact: true });
     await idx.refresh();
   });
 });

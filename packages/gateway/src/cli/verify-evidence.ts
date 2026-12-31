@@ -31,8 +31,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import { createPublicKey, verify } from 'node:crypto';
 import { verifyReceiptSig } from '../receipt/signer';
 import { receiptKind } from './verify-receipt';
-import { canonicalize } from '../audit/canonical';
 import type { ApprovalReceipt, StoredReceipt } from '../receipt/types';
+import { bundleBytes } from '../services/bundleBytes';
 import type { EvidenceBundle, BundleAuditEvent, EmbeddedKey } from '../services/EvidenceService';
 
 // ---------------------------------------------------------------------------
@@ -111,6 +111,22 @@ function isStoredReceipt(v: unknown): v is StoredReceipt {
   );
 }
 
+const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+function isUnverifiedEvents(v: unknown): boolean {
+  if (typeof v !== 'object' || v === null) return false;
+  const u = v as Record<string, unknown>;
+  return isCount(u['count']) && isCount(u['unknown_key_id'])
+    && Array.isArray(u['seq_nos']) && (u['seq_nos'] as unknown[]).every(n => typeof n === 'number');
+}
+
+function isExcludedRuns(v: unknown): boolean {
+  if (typeof v !== 'object' || v === null) return false;
+  const x = v as Record<string, unknown>;
+  return isCount(x['count']) && isCount(x['unverified_proposal']) && isCount(x['unknown_key_id']) && isCount(x['unproven'])
+    && Array.isArray(x['unknown_key_correlation_ids']) && (x['unknown_key_correlation_ids'] as unknown[]).every(c => typeof c === 'string');
+}
+
 function isEvidenceBundle(v: unknown): v is EvidenceBundle {
   if (typeof v !== 'object' || v === null) return false;
   const b = v as Record<string, unknown>;
@@ -124,6 +140,7 @@ function isEvidenceBundle(v: unknown): v is EvidenceBundle {
   if (sig !== undefined && sig !== null && typeof sig !== 'string') return false;
   const kid = b['key_id'];
   if (kid !== undefined && kid !== null && typeof kid !== 'string') return false;
+  if (b['excluded_runs'] !== undefined && !isExcludedRuns(b['excluded_runs'])) return false;
   for (const run of b['runs'] as unknown[]) {
     if (typeof run !== 'object' || run === null) return false;
     const r = run as Record<string, unknown>;
@@ -134,6 +151,7 @@ function isEvidenceBundle(v: unknown): v is EvidenceBundle {
       if (!isBundleAuditEvent(ev)) return false;
     }
     if (r['receipt'] !== null && r['receipt'] !== undefined && !isStoredReceipt(r['receipt'])) return false;
+    if (r['unverified_events'] !== undefined && !isUnverifiedEvents(r['unverified_events'])) return false;
     if (!Array.isArray(r['run_seq_nos'])) return false;
     for (const n of r['run_seq_nos'] as unknown[]) {
       if (typeof n !== 'number') return false;
@@ -219,15 +237,7 @@ function verifyBundleSig(bundle: EvidenceBundle, publicKeyDer: Buffer): boolean 
   if (!sig) return false;
   try {
     const pubKey = createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
-    const bundleBody: Omit<EvidenceBundle, 'signature'> = {
-      v: bundle.v,
-      bundle_kind: bundle.bundle_kind,
-      exported_at: bundle.exported_at,
-      key_id: bundle.key_id,
-      runs: bundle.runs,
-      embedded_keys: bundle.embedded_keys,
-    };
-    return verify(null, Buffer.from(canonicalize(bundleBody)), pubKey, Buffer.from(sig, 'base64url'));
+    return verify(null, bundleBytes(bundle), pubKey, Buffer.from(sig, 'base64url'));
   } catch {
     return false;
   }
@@ -369,6 +379,13 @@ function verifyRun(
   return null;
 }
 
+/** Bundles from before unverified_events: the run's own seq_nos whose window event is marked unverified. */
+function unverifiedOwnEvents(run: EvidenceBundle['runs'][number]): { count: number; unknown_key_id: number; seq_nos: number[] } | null {
+  const own = new Set(run.run_seq_nos);
+  const seqNos = run.audit_events.filter(e => e.unverified === true && own.has(e.seq_no)).map(e => e.seq_no);
+  return seqNos.length === 0 ? null : { count: seqNos.length, unknown_key_id: 0, seq_nos: seqNos.slice(0, 20) };
+}
+
 export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenceResult {
   const { bundleFile, keyFile, trustEmbedded, allowUnsigned = false } = opts;
   const warnings: string[] = [];
@@ -494,6 +511,21 @@ export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenc
     }
   }
 
+  // What the gateway could not verify and so left out or did not use: always said here.
+  const unverifiedEvents = bundle.runs.flatMap(r => {
+    const u = r.unverified_events ?? unverifiedOwnEvents(r);
+    return u ? [{ correlation_id: r.correlation_id, ...u }] : [];
+  });
+  for (const u of unverifiedEvents) {
+    warnings.push(`WARNING: ${u.count} audit event(s) naming run ${u.correlation_id} could not be verified by the gateway and were not used` +
+      (u.unknown_key_id > 0 ? `; ${u.unknown_key_id} of them are under an audit key id the gateway does not hold and may be genuine.` : '.'));
+  }
+  const excluded = bundle.excluded_runs;
+  if (excluded) {
+    warnings.push(`WARNING: ${excluded.count} run(s) recorded for this agent in the time range are not in the bundle because the audit log does not prove them` +
+      (excluded.unknown_key_id > 0 ? `; ${excluded.unknown_key_id} of them are under an audit key id the gateway does not hold and may be genuine.` : '.'));
+  }
+
   return {
     exitCode: 0,
     output: JSON.stringify({
@@ -505,6 +537,8 @@ export function runVerifyEvidence(opts: RunVerifyEvidenceOpts): RunVerifyEvidenc
         const k = receiptKind(r.receipt.receipt as ApprovalReceipt);
         return k.repaired ? [{ correlation_id: r.correlation_id, repaired_at: k.repaired_at, unverified: k.unverified }] : [];
       }),
+      ...(unverifiedEvents.length > 0 ? { unverified_events: unverifiedEvents } : {}),
+      ...(excluded ? { excluded_runs: excluded } : {}),
     }),
     warnings,
   };

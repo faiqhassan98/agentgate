@@ -40,14 +40,14 @@ export const SIZE_LIMITS = {
 
 export const AUDIT_EVENT_MAX_BYTES = SIZE_LIMITS.auditEventBytes;
 
-/**
- * Most bytes of events one query returns (EVENT_ROW_OVERHEAD_BYTES per row
- * plus its byte_size, at most AUDIT_EVENT_MAX_BYTES). At least one row is
- * always read, so an event at the limit still fits.
- */
-export const EVENT_READ_BUDGET_BYTES = 32 * MiB;
 /** Fixed columns of an event row (hashes, ids, times), counted on top of byte_size. */
 export const EVENT_ROW_OVERHEAD_BYTES = 512;
+/**
+ * Most bytes of events one query returns (EVENT_ROW_OVERHEAD_BYTES per row plus its
+ * byte_size), and most that all loads in the process hold at once (src/db/byteBudget.ts):
+ * exactly one event at the limit.
+ */
+export const EVENT_READ_BUDGET_BYTES = AUDIT_EVENT_MAX_BYTES + EVENT_ROW_OVERHEAD_BYTES;
 /** Most rows one query returns, whatever their size. */
 export const EVENT_READ_MAX_ROWS = 5000;
 
@@ -59,11 +59,12 @@ const q = (alias: string) => (alias ? `${alias}.` : '');
 /**
  * Every audit_events column, as chainedEventFromRow reads them, plus byte_size.
  * An event over the limit comes back with payload_redacted and metadata NULL and
- * hmac_key_id OVERSIZED_TEXT (the database never sends the value).
+ * hmac_key_id OVERSIZED_TEXT (the database never sends the value). `maxBytes`: a lower
+ * limit (the caller compares byte_size with it, and loads a larger event on its own).
  */
-export function eventColumns(alias = ''): string {
+export function eventColumns(alias = '', maxBytes = AUDIT_EVENT_MAX_BYTES): string {
   const a = q(alias);
-  const ok = `${a}byte_size <= ${AUDIT_EVENT_MAX_BYTES}`;
+  const ok = `${a}byte_size <= ${Math.min(maxBytes, AUDIT_EVENT_MAX_BYTES)}`;
   return [
     `${a}seq_no`, `${a}action_run_id`, `${a}event_type`, `${a}actor_id`, `${a}tool_name`, `${a}payload_hash`,
     `CASE WHEN ${ok} THEN ${a}payload_redacted END AS payload_redacted`,

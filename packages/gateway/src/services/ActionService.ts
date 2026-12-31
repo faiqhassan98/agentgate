@@ -13,8 +13,9 @@ import { applyEventTx } from '../state-machine/repository';
 import type { ToolCatalog } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
 import { TERMINAL_STATES, type State } from '../state-machine/machine';
-import { ChainProof, loadRunView, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
-import { chainedEventFromRow } from '../audit/chain';
+import { loadRunView, metaOf, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
+import { chainedEventFromRow, eventHashProblem } from '../audit/chain';
+import { UnverifiedAlerts } from '../audit/alerts';
 import type { PolicyFn } from '../policy/types';
 import type { Clock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
@@ -22,7 +23,7 @@ import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } 
 import { coalesceNow, intervalSecs } from '../db/time';
 import { postPendingRun } from '../connectors/slack/notify';
 import { idempotencyTag } from '../audit/tags';
-import { loadEventsAt, locateEvents } from '../audit/eventReads';
+import { forEachEventAt, locateEvents } from '../audit/eventReads';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -248,16 +249,30 @@ const PROPOSED_PAGE = 1000;
 export async function findProposedRun(
   client: PoolClient, config: GatewayConfig, actorId: string, idempotencyKey: string,
 ): Promise<ViewRow | null | 'key_missing'> {
-  const chain = new ChainProof(client, config.auditHmacKeys, { step: 'idempotent_replay' });
   for (let after = 0; ;) {
     // Located, then loaded in bounded queries (src/audit/eventReads.ts, migration 032).
     const locs = await locateEvents(client,
       `event_type = 'proposed' AND actor_id = $1 AND metadata->>'idempotency_key' = $2 AND seq_no > $3`,
-      [actorId, idempotencyKey, after], { limit: PROPOSED_PAGE });
+      [actorId, idempotencyKey, after], PROPOSED_PAGE);
     if (locs.length === 0) return null;
     after = locs[locs.length - 1]!.seq;
-    const rows = await loadEventsAt<EventRow>(client, locs);
-    const notInRing = [...new Set(rows.map(r => r.hmac_key_id).filter(id => typeof id === 'string' && !config.auditHmacKeys.keys.has(id)))];
+    // Verified group by group; only the key ids and the runs of matching verified events are kept.
+    const otherKeys = new Set<string>();
+    const runs: string[] = [];
+    const alerts = new UnverifiedAlerts('idempotent_replay');
+    await forEachEventAt<EventRow>(client, locs, page => {
+      for (const r of page) {
+        const kid = r.hmac_key_id;
+        // A registered key id has at most 32 characters (migration 029).
+        if (typeof kid === 'string' && kid.length <= 32 && !config.auditHmacKeys.keys.has(kid)) otherKeys.add(kid);
+        const e = chainedEventFromRow(r);
+        const why = eventHashProblem(e, config.auditHmacKeys);
+        if (why !== null) { alerts.add(e, why); continue; }
+        if (e.actorId === actorId && metaOf(e)['idempotency_key'] === idempotencyKey && e.actionRunId !== null) runs.push(e.actionRunId);
+      }
+    });
+    alerts.finish();
+    const notInRing = [...otherKeys];
     if (notInRing.length > 0) {
       const { rows: reg } = await client.query<{ key_id: string }>(
         'SELECT key_id FROM audit_key_registry WHERE key_id = ANY($1::text[])', [notInRing]);
@@ -267,10 +282,8 @@ export async function findProposedRun(
         return 'key_missing';
       }
     }
-    for (const e of chain.keepValid(rows.map(chainedEventFromRow))) {
-      const meta = (typeof e.metadata === 'object' && e.metadata !== null ? e.metadata : {}) as Record<string, unknown>;
-      if (e.actorId !== actorId || meta['idempotency_key'] !== idempotencyKey || e.actionRunId === null) continue;
-      const { rows: run } = await client.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = $1`, [e.actionRunId]);
+    for (const id of runs) {
+      const { rows: run } = await client.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = $1`, [id]);
       if (run[0]) return run[0];
     }
     if (locs.length < PROPOSED_PAGE) return null;

@@ -43,7 +43,7 @@ import type { KeyRing } from '../config';
 import { logger } from '../logger';
 import { chainedEventFromRow, eventHashProblem, type ChainedEvent } from '../audit/chain';
 import { checkProposals, newCheckTiming, processVerdicts, type CheckTiming, type ProposalVerdicts } from '../audit/proposals';
-import { loadEventPages, toLoc } from '../audit/eventReads';
+import { forEachEvent, forEachEventAt, toLoc } from '../audit/eventReads';
 import type { EventRow } from '../audit/proof';
 import { FINISHING_TYPES, indexActionFor, STATE_CHANGING_TYPES } from './classify';
 import { applyFollowed, IndexStore, type FollowedEvent, type RowHint } from './store';
@@ -122,6 +122,13 @@ export function rowHint(r: HintRow): RowHint {
   return { state: r.current_state, claimed: r.claimed, createdUs: num(r.created_us), updatedUs: num(r.updated_us), ttlUs: num(r.ttl_us) };
 }
 
+/** The chain head's seq_no. Anything else throws: following from a seq that compares with nothing would never end. */
+function headSeq(v: string): number {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n < 0) throw new Error('audit_chain_head.seq_no is not a sequence number');
+  return n;
+}
+
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 export class RunIndex {
@@ -133,6 +140,8 @@ export class RunIndex {
   private pendingLocal: Array<{ e: ChainedEvent; at: number }> = [];
   private followChain: Promise<unknown> = Promise.resolve();
   private localChain: Promise<unknown> = Promise.resolve();
+  /** Timed passes in progress (follow, refresh, reconcile): stop() waits for them. */
+  private readonly passes = new Set<Promise<unknown>>();
   private refreshing = false;
   private refreshState = { ok: true, failures: 0, lastOkAt: null as number | null, lastError: null as string | null };
   private reconciling = false;
@@ -171,7 +180,11 @@ export class RunIndex {
       this.retryBuild();
     });
     const every = (ms: number, fn: () => Promise<unknown>) => {
-      const t = setInterval(() => { if (!this.stopped) fn().catch(() => undefined); }, ms);
+      const t = setInterval(() => {
+        if (this.stopped) return;
+        const p: Promise<unknown> = fn().catch(() => undefined).finally(() => this.passes.delete(p));
+        this.passes.add(p);
+      }, ms);
       t.unref?.();
       this.timers.push(t);
     };
@@ -191,12 +204,13 @@ export class RunIndex {
     t.unref?.();
   }
 
+  /** Ends the timers and waits for what is running: afterwards the index sends no more queries. */
   async stop(): Promise<void> {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     setLocalEventSink(null);
-    await Promise.allSettled([this.building, this.followChain, this.localChain]);
+    await Promise.allSettled([this.building, this.followChain, this.localChain, ...this.passes]);
   }
 
   /** The first build has not finished: paths also walk, and lists may be incomplete. */
@@ -204,6 +218,14 @@ export class RunIndex {
   get indexState(): IndexState { return this.state; }
   /** The last build's timing (null until one finished). */
   get lastBuild(): BuildTiming | null { return this.lastBuildTiming; }
+
+  /**
+   * The entries (every one a genuine run), the last event followed and whether the
+   * index is built, at one moment (synchronous). For the hidden count (hidden.ts).
+   */
+  capture(): { entries: Set<string>; watermark: { seq: number; hash: string } | null; built: boolean } {
+    return { entries: new Set(this.store.ids()), watermark: this.watermark, built: this.state === 'ready' };
+  }
 
   status(): RunIndexStatus {
     const now = performance.now();
@@ -225,7 +247,7 @@ export class RunIndex {
     const { rows } = await this.pool.query<{ seq_no: string; event_hash: string }>(
       'SELECT seq_no, event_hash FROM public.audit_chain_head WHERE id = 1');
     if (!rows[0]) throw new Error('audit_chain_head is missing');
-    return { seq: Number(rows[0].seq_no), hash: rows[0].event_hash };
+    return { seq: headSeq(rows[0].seq_no), hash: rows[0].event_hash };
   }
 
   /**
@@ -330,7 +352,7 @@ export class RunIndex {
     const { rows: hr } = await this.pool.query<{ head_seq: string; w_hash: string | null }>(
       `SELECT h.seq_no AS head_seq, (SELECT e.event_hash FROM public.audit_events e WHERE e.seq_no = $1::bigint) AS w_hash
          FROM public.audit_chain_head h WHERE h.id = 1`, [w.seq]);
-    const head = Number(hr[0]?.head_seq ?? 0);
+    const head = hr[0] ? headSeq(hr[0].head_seq) : 0;
     this.lastHead = head;
     if (head < w.seq || (w.seq > 0 && hr[0]?.w_hash !== w.hash)) return 'rewind';
     if (head === w.seq) return 'caught_up';
@@ -343,21 +365,21 @@ export class RunIndex {
       this.pool.query<{ event_hash: string }>('SELECT event_hash FROM public.audit_events WHERE seq_no = $1::bigint', [to]),
     ]);
     if (!endRows[0]) return 'rewind';
-    const touched = new Set<string>();
-    for await (const page of loadEventPages<EventRow>(this.pool, locRows.map(toLoc))) {
-      const t = await this.applyEvents(page.map(chainedEventFromRow), false);
-      for (const id of t) touched.add(id);
-    }
-    await this.readRows([...touched]);
+    // Verified page by page; only (seq, run, type, valid) is kept of each event, then applied in seq order.
+    const followed: FollowedEvent[] = [];
+    await forEachEventAt<EventRow>(this.pool, locRows.map(toLoc), page => {
+      for (const r of page) {
+        const e = chainedEventFromRow(r);
+        followed.push({ seq: e.seqNo, runId: e.actionRunId, type: e.eventType, valid: eventHashProblem(e, this.o.keys) === null });
+      }
+    });
+    await this.readRows([...await this.applyEvents(followed, false)]);
     this.watermark = { seq: to, hash: endRows[0].event_hash };
     return to === head ? 'caught_up' : 'progress';
   }
 
-  /** Applies events in seq order (verified here unless `own`); adds only genuine runs. Returns the runs touched. */
-  private async applyEvents(events: readonly ChainedEvent[], own: boolean): Promise<Set<string>> {
-    const followed: FollowedEvent[] = events.map(e => ({
-      seq: e.seqNo, runId: e.actionRunId, type: e.eventType, valid: own || eventHashProblem(e, this.o.keys) === null,
-    }));
+  /** Applies events in seq order; adds only genuine runs (`own`: this instance wrote them). Returns the runs touched. */
+  private async applyEvents(followed: readonly FollowedEvent[], own: boolean): Promise<Set<string>> {
     const proposed = [...new Set(followed.filter(e => e.valid && e.runId !== null && indexActionFor(e.type).kind === 'adds'
       && !this.store.has(e.runId)).map(e => e.runId!))];
     const genuine = new Set<string>();
@@ -408,7 +430,7 @@ export class RunIndex {
     }
     if (apply.length === 0) return;
     apply.sort((a, b) => a.seqNo - b.seqNo);
-    const touched = await this.applyEvents(apply, true);
+    const touched = await this.applyEvents(apply.map(e => ({ seq: e.seqNo, runId: e.actionRunId, type: e.eventType, valid: true })), true);
     await this.readRows([...touched]);
   }
 
@@ -417,7 +439,7 @@ export class RunIndex {
   /** Reads these entries' rows (bounded queries) into the hints; a missing row removes its entry. */
   async readRows(ids: readonly string[]): Promise<void> {
     const sorted = [...ids].sort();
-    for (let i = 0; i < sorted.length; i += ROW_CHUNK) {
+    for (let i = 0; i < sorted.length && !this.stopped; i += ROW_CHUNK) {
       const chunk = sorted.slice(i, i + ROW_CHUNK);
       const readStamp = this.store.nextStamp();
       const { rows } = await this.pool.query<HintRow>(
@@ -477,14 +499,11 @@ export class RunIndex {
     if (this.finishOffset >= ids.length) this.finishOffset = 0;
     const chunk = ids.slice(this.finishOffset, this.finishOffset + ROW_CHUNK);
     this.finishOffset += ROW_CHUNK;
-    const { rows } = await this.pool.query<{ seq_no: string; byte_size: string | null }>(
-      `SELECT seq_no, byte_size FROM public.audit_events
-        WHERE action_run_id = ANY($1::uuid[]) AND event_type = ANY($2::text[]) ORDER BY seq_no`, [chunk, FINISHING_TYPES]);
-    for await (const page of loadEventPages<EventRow>(this.pool, rows.map(toLoc))) {
+    await forEachEvent<EventRow>(this.pool, 'action_run_id = ANY($1::uuid[]) AND event_type = ANY($2::text[])', [chunk, FINISHING_TYPES], page => {
       for (const e of page.map(chainedEventFromRow)) {
         if (e.actionRunId !== null && eventHashProblem(e, this.o.keys) === null) this.store.remove(e.actionRunId);
       }
-    }
+    });
   }
 
   // ── What the paths ask ──────────────────────────────────────────────────────

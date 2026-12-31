@@ -1,4 +1,4 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, type Hash, type Hmac } from 'node:crypto';
 import { SafeMessageError } from '../logging/safeError';
 
 export const MAX_DEPTH = 20;
@@ -26,6 +26,64 @@ export function canonicalize(value: unknown, depth = 0): string {
     }
     default:
       throw new SafeMessageError(`canonicalize: unsupported type ${typeof value}`);
+  }
+}
+
+/**
+ * canonicalize(value), piece by piece: `write` gets text whose concatenation is
+ * exactly canonicalize(value) (property-tested), and it throws for the same
+ * values. Hashing a large value this way never holds its whole canonical text (or
+ * millions of parts of it) next to the value itself.
+ */
+export function canonicalizeTo(value: unknown, write: (piece: string) => void, depth = 0): void {
+  if (depth > MAX_DEPTH) throw new SafeMessageError('canonicalize: max depth exceeded');
+  if (Array.isArray(value)) {
+    write('[');
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) write(',');
+      canonicalizeTo(value[i], write, depth + 1);
+    }
+    write(']');
+    return;
+  }
+  if (typeof value === 'object' && value !== null && !(value instanceof Date)) {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
+    write('{');
+    for (let i = 0; i < keys.length; i++) {
+      write((i > 0 ? ',' : '') + JSON.stringify(keys[i]!) + ':');
+      canonicalizeTo(obj[keys[i]!], write, depth + 1);
+    }
+    write('}');
+    return;
+  }
+  write(canonicalize(value, depth));
+}
+
+/** Text handed to a hash at a time. */
+const HASH_CHUNK = 64 * 1024;
+
+function hashCanonicalOf(h: Hash | Hmac, value: unknown): string {
+  let buf = '';
+  canonicalizeTo(value, piece => {
+    buf += piece;
+    if (buf.length >= HASH_CHUNK) { h.update(buf); buf = ''; }
+  });
+  return h.update(buf).digest('hex');
+}
+
+/** hmacHex(key, canonicalize(value)), without building the canonical text. Throws as canonicalize does. */
+export function hmacCanonical(key: string, value: unknown): string {
+  return hashCanonicalOf(createHmac('sha256', key), value);
+}
+
+/** True if `value` can be canonicalized at `depth`. Never throws. */
+export function canonicalizable(value: unknown, depth = 0): boolean {
+  try {
+    canonicalizeTo(value, () => undefined, depth);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -57,7 +115,7 @@ export function hmacHex(key: string, data: string): string {
  */
 export function resultHash(value: unknown): string | null {
   try {
-    return createHash('sha256').update(canonicalize(value)).digest('hex');
+    return hashCanonicalOf(createHash('sha256'), value);
   } catch {
     return null;
   }
