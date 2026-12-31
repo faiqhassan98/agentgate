@@ -288,6 +288,59 @@ describe('GET /runs — results', () => {
 });
 
 // ---------------------------------------------------------------------------
+// include_unverified over several states: one index range per state, merged
+// ---------------------------------------------------------------------------
+
+describe('GET /runs — include_unverified over several states, page by page', () => {
+  const STATES = ['pending_approval', 'approved', 'rejected', 'blocked'];
+
+  beforeAll(async () => {
+    await adminSeed(pool, `DELETE FROM action_runs WHERE current_state = ANY($1::text[])`, [STATES]);
+    // Five runs in each state. Times: seven equal ones across the states, a second group of
+    // six, and the rest a microsecond apart.
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) ids.push((await seedRun({ state: STATES[i % 4]! })).id);
+    const offset = (i: number) => (i < 7 ? 0 : i < 13 ? 5 : i);
+    await adminSeed(pool,
+      `UPDATE action_runs r SET created_at = t.at, updated_at = t.at
+         FROM (SELECT id, timestamptz '2026-01-02 03:04:05.123456+00' + us * interval '1 microsecond' AS at
+                 FROM unnest($1::uuid[], $2::int[]) AS x(id, us)) t WHERE r.id = t.id`,
+      [ids, ids.map((_, i) => offset(i))]);
+  });
+
+  async function pages(query: string, limit: number): Promise<string[]> {
+    const app = makeApp();
+    const got: string[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 60; page++) {
+      const res = await request(app)
+        .get(`/runs?${query}&include_unverified=true&limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`).set(approverHeaders());
+      expect(res.status).toBe(200);
+      const runs = res.body.runs as Array<{ id: string }>;
+      got.push(...runs.map(r => r.id));
+      cursor = res.body.next_cursor as string | null;
+      if (cursor === null) return got;
+      expect(runs).toHaveLength(limit);
+    }
+    throw new Error('the pages never ended');
+  }
+
+  it.each([['created_at_asc', 'created_at ASC, id ASC'], ['updated_at_desc', 'updated_at DESC, id DESC']])(
+    '%s: every row exactly once, in order, whatever the page size (equal times fall across page ends)', async (sort, order) => {
+      const { rows } = await pool.query<{ id: string }>(`SELECT id FROM action_runs WHERE current_state = ANY($1::text[]) ORDER BY ${order}`, [STATES]);
+      const all = rows.map(r => r.id);
+      expect(all).toHaveLength(20);
+      for (const limit of [1, 2, 3, 4, 7, 19, 20, 21]) expect(await pages(`state=${STATES.join(',')}&sort=${sort}`, limit)).toEqual(all);
+    });
+
+  it('a state named twice, and states in another order, change nothing', async () => {
+    const all = await pages(`state=${STATES.join(',')}`, 3);
+    expect(new Set(all).size).toBe(20);
+    expect(await pages(`state=blocked,approved,blocked,rejected,pending_approval,approved`, 3)).toEqual(all);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Pagination
 // ---------------------------------------------------------------------------
 

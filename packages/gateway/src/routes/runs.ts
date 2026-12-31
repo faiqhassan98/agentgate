@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import express from 'express';
 import type { Pool } from 'pg';
+import { orderedScan } from '../db/orderedScan';
 import { requireRole } from '../auth/middleware';
 import type { ToolCatalog } from '../tools/registry';
 import { resolveTarget } from '../tools/target';
@@ -131,7 +132,7 @@ async function walkChunk(pool: Pool, states: string[], sort: string, cursor: Run
     return `(SELECT id, correlation_id, ${col}::text AS k, ${col} AS ts FROM action_runs
               WHERE current_state = $${params.length} ${cur} ORDER BY ${col} ${dir}, id ${dir} LIMIT ${n})`;
   });
-  const { rows } = await pool.query<Walked>(
+  const { rows } = await orderedScan<Walked>(pool,
     `SELECT id, correlation_id, k, ${usOf('ts')} AS us FROM (${branches.join(' UNION ALL ')}) w ORDER BY ts ${dir}, id ${dir} LIMIT ${n}`, params);
   return rows;
 }
@@ -194,8 +195,10 @@ async function hiddenCount(pool: Pool, keys: KeyRing<string>, states: string[], 
 }
 
 async function countHidden(pool: Pool, keys: KeyRing<string>, states: string[], budget: number, key: string): Promise<HiddenCount> {
-  const { rows: idRows } = await pool.query<{ id: string }>(
-    `SELECT id FROM action_runs WHERE current_state = ANY($1::text[]) LIMIT ${WALK_MAX + 1}`, [states]);
+  const { rows: idRows } = await orderedScan<{ id: string }>(pool,
+    `SELECT r.id FROM unnest($1::text[]) AS s(state)
+      CROSS JOIN LATERAL (SELECT id FROM action_runs WHERE current_state = s.state ORDER BY created_at, id LIMIT ${WALK_MAX + 1}) r
+      LIMIT ${WALK_MAX + 1}`, [states]);
   // The verdict depends on the run id only (src/audit/proposals.ts).
   const rows = idRows.map(r => ({ id: r.id, correlation_id: '' }));
   const { verdict } = await checkProposals(pool, keys, rows.slice(0, WALK_MAX), { site: 'runs_list', budget });
@@ -288,7 +291,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
 
       // Parse comma-separated state values
       const states = stateRaw.includes(',')
-        ? stateRaw.split(',').map(s => s.trim()).filter(s => s.length > 0)
+        ? [...new Set(stateRaw.split(',').map(s => s.trim()).filter(s => s.length > 0))]
         : [stateRaw];
 
       if (states.length === 0) {
@@ -354,10 +357,6 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
         created_at_pg: string; // raw PG text with µs precision, used for the cursor
         updated_at_pg: string;
       };
-
-      const orderClause = sortRaw === 'updated_at_desc'
-        ? 'ORDER BY ar.updated_at DESC, ar.id DESC'
-        : 'ORDER BY ar.created_at ASC, ar.id ASC';
 
       // The row is only the index (the state filter and the order). What the list shows
       // about a run comes from its verified audit events (viewPage); a run they don't
@@ -445,29 +444,18 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
         }
       } else if (includeUnverified) {
         // Every row, as stored; the ones the audit log doesn't prove are marked verified: false.
-        let rows: RunRow[];
-        if (cursor === null) {
-          ({ rows } = await pool.query<RunRow>(
-            `SELECT ${selectCols}
-             FROM action_runs ar
-             WHERE ar.current_state = ANY($1::text[])
-             ${orderClause}
-             LIMIT $2`,
-            [states, limitNum + 1],
-          ));
-        } else {
-          const cursorCol = sortRaw === 'updated_at_desc' ? 'ar.updated_at' : 'ar.created_at';
-          const cursorOp  = sortRaw === 'updated_at_desc' ? '<' : '>';
-          ({ rows } = await pool.query<RunRow>(
-            `SELECT ${selectCols}
-             FROM action_runs ar
-             WHERE ar.current_state = ANY($1::text[])
-               AND (${cursorCol}, ar.id) ${cursorOp} ($2::timestamptz, $3::uuid)
-             ${orderClause}
-             LIMIT $4`,
-            [states, cursor.created_at, cursor.id, limitNum + 1],
-          ));
-        }
+        // One index range per state, merged, as walkChunk does.
+        const col = sortRaw === 'updated_at_desc' ? 'updated_at' : 'created_at';
+        const [dir, op] = sortRaw === 'updated_at_desc' ? ['DESC', '<'] : ['ASC', '>'];
+        const params: unknown[] = cursor ? [cursor.created_at, cursor.id] : [];
+        const after = cursor ? `AND (ar.${col}, ar.id) ${op} ($1::timestamptz, $2::uuid)` : '';
+        const branches = states.map(st => {
+          params.push(st);
+          return `(SELECT ${selectCols} FROM action_runs ar WHERE ar.current_state = $${params.length} ${after}
+                    ORDER BY ar.${col} ${dir}, ar.id ${dir} LIMIT ${limitNum + 1})`;
+        });
+        const { rows } = await orderedScan<RunRow>(pool,
+          `SELECT * FROM (${branches.join(' UNION ALL ')}) w ORDER BY ${col} ${dir}, id ${dir} LIMIT ${limitNum + 1}`, params);
         const hasMore = rows.length > limitNum;
         page = hasMore ? rows.slice(0, limitNum) : rows;
         const lastRow = page[page.length - 1];

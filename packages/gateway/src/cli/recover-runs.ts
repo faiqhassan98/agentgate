@@ -83,6 +83,7 @@ import { createHash, type Hash } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import { loadAuditKeyRing, type KeyRing } from '../config';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
+import { orderedScan } from '../db/orderedScan';
 import { pinnedConnection } from '../db/session';
 import { schemaProblem } from '../db/sizeLimits';
 import { checkProposals, ProposalVerdicts } from '../audit/proposals';
@@ -101,6 +102,8 @@ const GUARD_TRIGGERS = [
 ] as const;
 const SAMPLE = 20;
 const CHUNK = 5000;
+/** The ids of one chunk of junk runs ($1 < n <= $2), as an array: each is looked up by id, never a join over the whole table. */
+const JUNK_IDS = 'ARRAY(SELECT j.id FROM recover_runs_junk j WHERE j.n > $1 AND j.n <= $2)';
 /** Distinct audit key ids named in junkByKeyId (the rest are counted under "other"). */
 const KEY_IDS_LISTED = 20;
 const KEY_ID_SHAPE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -264,7 +267,7 @@ export async function recoverRuns(
       let junkUnderUnknownKey = 0;
       let junkFailedVerification = 0;
       for (let after = '00000000-0000-0000-0000-000000000000'; ;) {
-        const { rows } = await c.query<{ id: string; correlation_id: string; current_state: string }>(
+        const { rows } = await orderedScan<{ id: string; correlation_id: string; current_state: string }>(c,
           `SELECT id, correlation_id, current_state FROM action_runs WHERE id > $1::uuid ORDER BY id LIMIT ${CHUNK}`, [after]);
         if (rows.length === 0) break;
         after = rows[rows.length - 1]!.id;
@@ -406,7 +409,7 @@ export async function recoverRuns(
         delReceipts += (await c.query(
           'DELETE FROM approval_receipts r USING recover_runs_junk j WHERE j.n > $1 AND j.n <= $2 AND r.correlation_id = j.cid', [i, i + CHUNK])).rowCount ?? 0;
         delRuns += (await c.query(
-          'DELETE FROM action_runs a USING recover_runs_junk j WHERE j.n > $1 AND j.n <= $2 AND a.id = j.id', [i, i + CHUNK])).rowCount ?? 0;
+          `DELETE FROM action_runs WHERE id = ANY(${JUNK_IDS})`, [i, i + CHUNK])).rowCount ?? 0;
       }
       await c.query('DELETE FROM circuit_breaker');
       await c.query('DELETE FROM rate_cap');
@@ -423,7 +426,7 @@ export async function recoverRuns(
       let junkLeft = 0;
       for (let i = 0; i < junk; i += CHUNK) {
         const { rows } = await c.query<{ n: number }>(
-          'SELECT count(*)::int AS n FROM action_runs a JOIN recover_runs_junk j ON a.id = j.id WHERE j.n > $1 AND j.n <= $2', [i, i + CHUNK]);
+          `SELECT count(*)::int AS n FROM action_runs WHERE id = ANY(${JUNK_IDS})`, [i, i + CHUNK]);
         junkLeft += rows[0]!.n;
       }
       const { rows: left } = await c.query<{ runs: number; breaker: number; rate: number }>(

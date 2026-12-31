@@ -9,8 +9,13 @@
  *   follow 1M junk proposed events                         <= 75 s
  *   idle executor poll (10k indexed runs)                  <= 5 ms   (p95)
  *   queue page 1, cold hidden count (10k indexed runs)     <= 100 ms (p95)
+ *   approval to execution under the flood               reported
  *   recover-runs dry run / apply (1M junk rows)            <= 5 min / <= 10 min
  *   at 100k indexed runs: executor and queue reported (with the in-memory sort)
+ *
+ * The flood is measured with stale statistics: action_runs is analyzed while pending
+ * runs are rare (LOAD_BACKGROUND finished rows, default 50000, and 100 pending ones),
+ * then filled with autovacuum off. LOAD_ANALYZE=1 analyzes before a phase measures.
  *
  * LOAD_GENUINE (default 10000) and LOAD_JUNK (default 1000000) change the sizes
  * (LOAD_SKIP_100K=1 leaves out the 100k step);
@@ -30,6 +35,8 @@ import { loadConfig, type GatewayConfig } from '@gateway/config';
 import { createApp } from '@gateway/app';
 import { loadCatalog } from '@gateway/tools/catalog';
 import type { ToolCatalog } from '@gateway/tools/registry';
+import { createExecutor } from '@gateway/executor';
+import type { GitHubConnector } from '@gateway/connectors/types';
 import { eligibleRuns, type ExecutorConfig } from '@gateway/executor/worker';
 import { RunIndex } from '@gateway/runIndex';
 import { IndexStore } from '@gateway/runIndex/store';
@@ -50,10 +57,15 @@ const AT_100K = 100_000;
  * LOAD_PHASE: 'all' (default) runs everything below. 'seed' resets the database, seeds the
  * genuine runs and the flood, and stops. 'startup' measures startup with the flood already
  * there (no reset), e.g. once after restarting the database container (cold) and once more
- * (warm); LOAD_STARTUP_LABEL names the measurement.
+ * (warm); LOAD_STARTUP_LABEL names the measurement. 'queue' measures the idle executor, the
+ * queue and approval-to-execution on it; LOAD_VACUUM=1 vacuums first. LOAD_LIVE_FLOOD=1 adds
+ * approvals while junk approved runs are being written (it leaves those rows behind).
+ * 'recover' runs recover-runs, dry run and --apply: last, it removes the flood.
  */
 const PHASE = process.env['LOAD_PHASE'] ?? 'all';
-if (!['all', 'seed', 'startup'].includes(PHASE)) throw new Error('LOAD_PHASE: all, seed or startup');
+if (!['all', 'seed', 'startup', 'queue', 'recover'].includes(PHASE)) throw new Error('LOAD_PHASE: all, seed, startup, queue or recover');
+const ON_FLOOD = ['startup', 'queue', 'recover'].includes(PHASE);
+const N_BACKGROUND = Number(process.env['LOAD_BACKGROUND'] ?? 50_000);
 const STARTUP_LABEL = process.env['LOAD_STARTUP_LABEL'] ?? 'startup';
 /** LOAD_SKIP_100K=1: leave out the 100k step (a quick run of the suite itself). */
 const SKIP_100K = process.env['LOAD_SKIP_100K'] === '1';
@@ -194,6 +206,40 @@ async function queuePolls(idx: RunIndex, n = 100): Promise<QueueResult> {
   return { total: stats(xs), steps };
 }
 
+/**
+ * Approval to execution: a genuine pending run is approved over HTTP while an executor
+ * polls as it does in the gateway; the time from the approve request to the connector's
+ * call.
+ */
+async function approvals(idx: RunIndex, n = 30): Promise<Stats> {
+  const called = new Map<string, number>();
+  const connector: GitHubConnector = { call: async (_tool, payload) => { called.set((payload as { q: string }).q, performance.now()); return { ok: true, data: {} }; } };
+  const executor = createExecutor(app, { ...execConfig(idx), executorPollMs: config.executorPollMs, executorBatchSize: config.executorBatchSize }, catalog, connector);
+  const http = createApp(config, app, catalog, undefined, undefined, undefined, { runIndex: idx });
+  setLocalEventSink(events => idx.noteLocal(events)); // seeding clears it
+  executor.start();
+  const xs: number[] = [];
+  try {
+    for (let i = 0; i < n; i++) {
+      const q = randomUUID();
+      const c = await admin.connect();
+      let run;
+      try {
+        await c.query('BEGIN');
+        run = await seedRunTx(c, config, { state: 'pending_approval', toolName: 'test_read', actionClass: 'read', riskTier: 1, actorId: AGENT, payload: { q }, catalogVersion: config.catalogVersion ?? null });
+        await c.query('COMMIT');
+      } finally { c.release(); }
+      const t0 = performance.now();
+      const res = await request(http).post(`/approval/${run.correlationId}/approve`).set('Authorization', `Bearer ${APPROVER_TOKEN}`).send({ binding_hash: run.hash });
+      expect({ status: res.status, error: (res.body as { error?: string }).error }).toEqual({ status: 200, error: undefined });
+      await until(() => called.has(q), 300_000);
+      xs.push(called.get(q)! - t0);
+      await until(async () => (await admin.query<{ s: string }>('SELECT current_state AS s FROM action_runs WHERE id = $1', [run.id])).rows[0]!.s === 'executed', 60_000);
+    }
+  } finally { await executor.stop(); http.stop(); }
+  return stats(xs);
+}
+
 /** When the flood of junk rows began (database time). */
 let floodStart: string | null = null;
 
@@ -221,19 +267,26 @@ beforeAll(async () => {
   admin = new Pool({ connectionString: DB_URL, max: 6 });
   config = loadTestConfig();
   catalog = loadCatalog(join(__dirname, '..', 'fixtures', 'tools.json')).catalog;
-  if (PHASE !== 'startup') await resetAndMigrate(admin);
+  if (!ON_FLOOD) await resetAndMigrate(admin);
   await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
   const u = new URL(DB_URL);
   app = new Pool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 10 });
-  if (PHASE === 'startup') return;
-  await seedGenuine(N_GENUINE);
+  if (ON_FLOOD) {
+    if (process.env['LOAD_ANALYZE'] === '1') await admin.query('ANALYZE action_runs');
+    return;
+  }
+  // The statistics are taken now, while pending runs are rare, and stay as they are (autovacuum off).
+  await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
+  if (N_BACKGROUND > 0) await junkRuns(app, N_BACKGROUND, { state: 'blocked', retention: 'none' });
+  const rare = Math.min(100, N_GENUINE);
+  await seedGenuine(rare);
+  await admin.query('ANALYZE action_runs');
+  await seedGenuine(N_GENUINE - rare);
   await registerAuditKeys(admin, config.auditHmacKeys); // as migrate does: recover-runs needs it
 });
 
 /** Junk rows (pending, ids the login picked to sort first) and a junk proposed event for each, autovacuum off on action_runs. */
 async function flood(): Promise<JunkRun[]> {
-  // The flooded rows are measured before autovacuum reaches them, then after VACUUM.
-  await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
   floodStart = (await admin.query<{ t: string }>('SELECT clock_timestamp()::text AS t')).rows[0]!.t;
   let junk: JunkRun[] = [];
   const t0 = performance.now();
@@ -407,7 +460,7 @@ afterAll(async () => {
     await app.end(); // --apply refuses while the gateway's login is connected
     const [dryMs, dry] = await time(() => recoverRuns(admin, config.auditHmacKeys, { apply: false }));
     note('recover_runs_dry_ms', Math.round(dryMs));
-    expect(dry.junk).toBe(N_JUNK);
+    expect(dry.junk).toBe(N_JUNK + N_BACKGROUND);
     const [applyMs] = await time(() => recoverRuns(admin, config.auditHmacKeys, {
       // The junk proposals name key k1 and don't verify: the dry run warns, the owner confirms.
       apply: true, expectJunk: dry.junkFingerprint, allowFailedVerification: true,
@@ -428,6 +481,67 @@ afterAll(async () => {
               (SELECT count(*) FROM audit_events WHERE event_type = 'proposed') AS proposed`);
     expect(Number(rows[0]!.runs)).toBe(N_GENUINE + N_JUNK);
     expect(Number(rows[0]!.proposed)).toBe(N_GENUINE + N_JUNK);
+  });
+});
+
+(PHASE === 'queue' ? describe : describe.skip)('queue phase: on the flood already there', () => {
+  let idx: RunIndex;
+  const label = STARTUP_LABEL;
+  beforeAll(async () => {
+    if (process.env['LOAD_VACUUM'] === '1') await admin.query('VACUUM action_runs');
+    const { rows } = await admin.query<{ vacuumed: boolean; analyzed: string | null }>(
+      `SELECT last_vacuum IS NOT NULL OR last_autovacuum IS NOT NULL AS vacuumed, last_analyze::text AS analyzed
+         FROM pg_stat_user_tables WHERE relname = 'action_runs'`);
+    note(`${label}_table`, rows[0]);
+    idx = newIndex();
+    idx.start();
+    await until(() => idx.indexState === 'ready', 1_800_000);
+    expect(idx.store.countInState('pending_approval')).toBe(N_GENUINE);
+  });
+
+  it('idle executor poll: p95 <= 5 ms', async () => {
+    const s = await executorIdle(idx);
+    note(`${label}_executor_idle`, s);
+    expect(s.p95).toBeLessThanOrEqual(5);
+  });
+
+  it('queue page 1, cold hidden count: p95 <= 100 ms', async () => {
+    const r = await queuePolls(idx);
+    note(`${label}_queue`, r);
+    expect(r.total.p95).toBeLessThanOrEqual(100);
+  });
+
+  it('approval to execution (reported)', async () => {
+    note(`${label}_approval_to_execution`, await approvals(idx));
+  });
+
+  (process.env['LOAD_LIVE_FLOOD'] === '1' ? it : it.skip)('approval to execution while junk approved runs are being written (reported)', async () => {
+    let done = false;
+    let written = 0;
+    const flooding = (async () => {
+      while (!done) {
+        const part = await junkRuns(app, 5000, { state: 'approved' });
+        await junkEvents(app, part.map(j => junkProposal(j)));
+        written += part.length;
+      }
+    })();
+    try {
+      await until(() => written >= 20_000, 300_000);
+      note(`${label}_approval_to_execution_live_flood`, { ...await approvals(idx), junk_approved_written: written });
+    } finally { done = true; await flooding; }
+  });
+});
+
+(PHASE === 'recover' ? describe : describe.skip)('recover phase: on the flood already there', () => {
+  it('recover-runs: dry run <= 5 min, apply <= 10 min', async () => {
+    await app.end(); // --apply refuses while the gateway's login is connected
+    const [dryMs, dry] = await time(() => recoverRuns(admin, config.auditHmacKeys, { apply: false }));
+    const [applyMs, r] = await time(() => recoverRuns(admin, config.auditHmacKeys, { apply: true, expectJunk: dry.junkFingerprint, allowFailedVerification: true }));
+    note(`${STARTUP_LABEL}_recover_runs`, { junk: dry.junk, genuine: dry.genuine, dry_ms: Math.round(dryMs), apply_ms: Math.round(applyMs) });
+    expect(dry.junk).toBeGreaterThanOrEqual(N_JUNK + N_BACKGROUND);
+    expect(r.applied).toBe(true);
+    expect(dryMs).toBeLessThanOrEqual(5 * 60_000);
+    expect(applyMs).toBeLessThanOrEqual(10 * 60_000);
   });
 });
 

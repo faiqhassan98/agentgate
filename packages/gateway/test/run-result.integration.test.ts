@@ -20,6 +20,7 @@ import type { GitHubConnector, ConnectorResult } from '../src/connectors/types';
 import { purgeExpiredOutputs, sweepNeverClaimed, sweepStaleExecuting } from '../src/sweeper';
 import { RESULT_MAX_BYTES } from '../src/policy/limits';
 import { testDatabaseUrl } from './helpers/testDb';
+import { endPool } from './helpers/endPool';
 import { adminSeed } from './helpers/adminSeed';
 import { seedRun } from './helpers/seedRuns';
 
@@ -149,7 +150,7 @@ beforeEach(async () => {
 });
 
 afterAll(async () => {
-  await Promise.race([pool.end(), new Promise<void>(r => setTimeout(r, 10_000))]);
+  await endPool(pool);
 }, 15000);
 
 // ---------------------------------------------------------------------------

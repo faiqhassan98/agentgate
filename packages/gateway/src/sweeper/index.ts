@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import type { Pool, PoolClient } from 'pg';
+import { orderedScan } from '../db/orderedScan';
 import { isUnavailableError, withClient } from '../db/pool';
 import { applyEventTx, type ApplyResult } from '../state-machine/repository';
 import type { RepoConfig } from '../state-machine/repository';
@@ -214,7 +215,7 @@ export async function sweepExpiredApprovals(
       if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
-         WHERE current_state = 'pending_approval'
+         WHERE (current_state || '') = 'pending_approval' -- found by id only: ONLY_BY_ID in executor/worker.ts
            AND ttl_expires_at <= clock_timestamp()
            AND NOT (id = ANY($1::uuid[]))
            AND id = ANY($2::uuid[])
@@ -251,7 +252,7 @@ export async function sweepNeverClaimed(
       if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
-         WHERE current_state = 'executing'
+         WHERE (current_state || '') = 'executing' -- found by id only: ONLY_BY_ID in executor/worker.ts
            AND execution_claimed_at IS NULL
            AND updated_at <= clock_timestamp() - make_interval(secs => $1)
            AND NOT (id = ANY($2::uuid[]))
@@ -289,7 +290,7 @@ export async function sweepStaleExecuting(
       if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
-         WHERE current_state = 'executing'
+         WHERE (current_state || '') = 'executing' -- found by id only: ONLY_BY_ID in executor/worker.ts
            AND execution_claimed_at IS NOT NULL
            AND updated_at <= clock_timestamp() - make_interval(secs => $1)
            AND NOT (id = ANY($2::uuid[]))
@@ -317,12 +318,12 @@ export async function purgeExpiredOutputs(
   let total = 0;
   for (let batch = 0; batch < MAX_PURGE_BATCHES_PER_CYCLE; batch++) {
     if (isStopping()) break;
-    const { rowCount } = await pool.query(
+    const { rowCount } = await orderedScan(pool,
       `UPDATE action_runs SET result_encrypted = NULL, result_key_id = NULL
        WHERE id IN (
          SELECT id FROM action_runs
          WHERE result_encrypted IS NOT NULL AND result_expires_at <= clock_timestamp()
-         LIMIT $1
+         ORDER BY result_expires_at LIMIT $1
        )`,
       [batchSize],
     );

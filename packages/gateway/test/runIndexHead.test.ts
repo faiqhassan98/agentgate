@@ -12,7 +12,8 @@ function stub(head: () => unknown): { pool: Pool; sent: () => number } {
     if (sql.includes('audit_chain_head')) return { rows: [{ seq_no: head(), head_seq: head(), event_hash: 'h', w_hash: 'h' }] };
     return { rows: [] };
   };
-  return { pool: { totalCount: 0, query } as unknown as Pool, sent: () => sent };
+  const connect = async () => ({ query, on: () => undefined, removeListener: () => undefined, release: () => undefined });
+  return { pool: { totalCount: 0, query, connect } as unknown as Pool, sent: () => sent };
 }
 
 let errors: jest.SpyInstance;

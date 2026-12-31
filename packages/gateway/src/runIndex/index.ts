@@ -40,6 +40,7 @@
 import { performance } from 'node:perf_hooks';
 import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
+import { orderedScan } from '../db/orderedScan';
 import { logger } from '../logger';
 import { chainedEventFromRow, eventHashProblem, type ChainedEvent } from '../audit/chain';
 import { checkProposals, newCheckTiming, processVerdicts, type CheckTiming, type ProposalVerdicts } from '../audit/proposals';
@@ -292,7 +293,7 @@ export class RunIndex {
   private async scanStep(state: string, after: string, timing?: { rowScanMs: number; proofMs: number; check: CheckTiming }): Promise<{ rows: number; added: number; last: string | null }> {
     const readStamp = this.store.nextStamp();
     let t0 = performance.now();
-    const { rows } = await this.pool.query<HintRow & { correlation_id: string }>(
+    const { rows } = await orderedScan<HintRow & { correlation_id: string }>(this.pool,
       `SELECT ${ROW_HINT_COLUMNS}, correlation_id FROM action_runs
         WHERE current_state = $2 AND id > $1::uuid ORDER BY id LIMIT ${this.o.scanBatch}`, [after, state]);
     if (timing) timing.rowScanMs += performance.now() - t0;

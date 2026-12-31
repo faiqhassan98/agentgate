@@ -20,6 +20,7 @@ import type { GitHubConnector, ConnectorResult } from '../src/connectors/types';
 import { sweepExpiredApprovals } from '../src/sweeper';
 import type { RepoConfig } from '../src/state-machine/repository';
 import { testDatabaseUrl } from './helpers/testDb';
+import { endPool } from './helpers/endPool';
 import { seedRun } from './helpers/seedRuns';
 
 // ---------------------------------------------------------------------------
@@ -122,11 +123,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  // Race pool.end() against a 10s deadline; --forceExit handles any residual handles.
-  await Promise.race([
-    pool.end(),
-    new Promise<void>(resolve => setTimeout(resolve, 10_000)),
-  ]);
+  await endPool(pool);
 }, 15000);
 
 function mockConnector(responses: ConnectorResult[]): GitHubConnector {

@@ -107,7 +107,14 @@ async function walkEligible(pool: Pool, config: ExecutorConfig, want: number): P
   return { approved, executing };
 }
 
-/** Finds and locks one run (approved-state or unclaimed executing-state) among `ids`. */
+/**
+ * Finds and locks one run (approved-state or unclaimed executing-state) among `ids`.
+ *
+ * ONLY_BY_ID: a query that is given run ids and also checks their state must look the
+ * ids up. An index on the state would match too, and with statistics from before a
+ * flood the planner expects one row there and reads the whole state instead. Comparing
+ * (current_state || '') is the same check, but no index serves it.
+ */
 async function findOne(
   client: PoolClient,
   state: 'approved' | 'executing',
@@ -121,7 +128,7 @@ async function findOne(
     `SELECT ${runRowColumns('ar')}, ar.current_state, ar.approved_by, ${boundedCiphertext('ar')}, ${boundedPayloadKeyId('ar')}
      FROM action_runs ar
      LEFT JOIN circuit_breaker cb ON cb.tool_name = ar.tool_name
-     WHERE ar.current_state = $1
+     WHERE (ar.current_state || '') = $1 -- ONLY_BY_ID
        ${extraWhere}
        AND ${BREAKER_ALLOW}
        AND NOT (ar.id = ANY($2::uuid[]))

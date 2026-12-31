@@ -9,7 +9,7 @@
  * handled as before (once a row read has seen it).
  */
 import { join } from 'node:path';
-import { Pool } from 'pg';
+import { Client, Pool, type PoolConfig } from 'pg';
 import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
@@ -601,17 +601,22 @@ describe('stop', () => {
     let inPass = 0;
     let sent = 0;
     let slowed = false;
-    const slow = new Proxy(app, {
-      get: (t, k) => {
-        if (k !== 'query') { const v = Reflect.get(t, k) as unknown; return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v; }
-        return async (sql: string, params?: unknown[]) => {
-          sent++;
-          if (!slowed || !sql.includes(text)) return t.query(sql, params);
-          inPass++;
-          try { await new Promise(r => setTimeout(r, 300)); return await t.query(sql, params); } finally { inPass--; }
-        };
-      },
-    });
+    // On every connection: the reconcile's scan runs on a client of its own, the rest through pool.query.
+    class SlowClient extends Client {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      override query(...args: any[]): any {
+        sent++;
+        const real = super.query.bind(this) as unknown as (...a: unknown[]) => unknown;
+        if (!slowed || typeof args[0] !== 'string' || !args[0].includes(text)) return real(...args);
+        inPass++;
+        const cb = args.find(x => typeof x === 'function') as ((err: Error | null, res?: unknown) => void) | undefined;
+        const p = new Promise(r => setTimeout(r, 300)).then(() => real(...args.filter(x => typeof x !== 'function'))).finally(() => { inPass--; });
+        if (!cb) return p;
+        p.then(res => cb(null, res), (err: Error) => cb(err));
+        return undefined;
+      }
+    }
+    const slow = new Pool({ ...app.options, Client: SlowClient } as PoolConfig);
     const idx = new RunIndex(slow, { keys: config.auditHmacKeys, warnEntries: 100_000, refreshMs: 30, reconcileIntervalMs: 30, followIntervalMs: 30 });
     idx.start();
     await until(() => idx.indexState === 'ready');
@@ -622,6 +627,7 @@ describe('stop', () => {
     const before = sent;
     await new Promise(r => setTimeout(r, 500));
     expect(sent).toBe(before);
+    await slow.end();
   });
 });
 
@@ -785,8 +791,8 @@ describe(`hidden count: capped at entries hinted + ${HIDDEN_COUNT_CAP_OVER_HINTE
   });
 
   it('one count per state shared by concurrent requests, kept 10 s; a cold request counts again', async () => {
-    const counts = () => spy.mock.calls.filter(c => typeof c[0] === 'string' && (c[0] as string).includes('SELECT id FROM action_runs WHERE current_state = $1 LIMIT $2')).length;
-    const spy = jest.spyOn(app, 'query');
+    const counts = () => spy.mock.calls.filter(c => typeof c[0] === 'string' && (c[0] as string).includes('SELECT id FROM action_runs WHERE current_state = $1 ORDER BY created_at, id LIMIT $2')).length;
+    const spy = jest.spyOn(Client.prototype, 'query'); // the count runs on a checked-out client
     try {
       resetHiddenCounts_TEST_ONLY();
       const a = http(idx);

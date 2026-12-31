@@ -31,6 +31,7 @@ import { chainedEventFromRow, eventHashProblem } from './chain';
 import { alertOnce } from './alerts';
 import type { EventRow, Queryable } from './proof';
 import { forEachEventAt, readCost, toLoc } from './eventReads';
+import { orderedScan } from '../db/orderedScan';
 
 export interface RunRef { id: string; correlation_id: string }
 
@@ -187,7 +188,8 @@ export const WALK_MAX = 200_000;
 
 /**
  * Walks the runs in `state` (plus `extraWhere`, SQL over action_runs with
- * parameters from $3 on) in id order, in chunks (index action_runs_state_id),
+ * parameters from $3 on) in id order, in chunks (index action_runs_state_id,
+ * src/db/orderedScan.ts; a client passed as `db` must be in a transaction),
  * and returns up to `want` ids that have a verified proposal. Known junk costs
  * one index row each: no query of its own, no lock, no write. Stops after
  * WALK_MAX rows.
@@ -200,7 +202,7 @@ export async function walkVerified(
   const verdicts = opts.verdicts ?? processVerdicts;
   let after = '00000000-0000-0000-0000-000000000000';
   for (let walked = 0; walked < WALK_MAX && out.length < want;) {
-    const { rows } = await db.query<RunRef>(
+    const { rows } = await orderedScan<RunRef>(db,
       `SELECT id, correlation_id FROM action_runs
         WHERE current_state = $2 AND id > $1::uuid ${extraWhere}
         ORDER BY id LIMIT ${WALK_CHUNK}`,

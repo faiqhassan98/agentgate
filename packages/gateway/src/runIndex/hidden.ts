@@ -30,6 +30,7 @@
 import { performance } from 'node:perf_hooks';
 import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
+import { orderedScan } from '../db/orderedScan';
 import { checkProposals, processVerdicts, type ProposalVerdicts } from '../audit/proposals';
 import type { RunIndex } from './index';
 import type { HintState } from './classify';
@@ -110,8 +111,9 @@ export async function computeHidden(pool: Pool, index: RunIndex, state: HintStat
   const cap = index.store.countInState(state) + o.capOverHinted;
 
   const w = watermark?.seq ?? 0;
-  const { rows } = await pool.query<{ ids: string | null; head: string | null; w_hash: string | null; recent: string | null }>(
-    `SELECT (SELECT string_agg(r.id::text, ',') FROM (SELECT id FROM action_runs WHERE current_state = $1 LIMIT $2) r) AS ids,
+  const { rows } = await orderedScan<{ ids: string | null; head: string | null; w_hash: string | null; recent: string | null }>(pool,
+    // Oldest first (index action_runs_state_created): close to the order the rows are stored in, whatever ids they have.
+    `SELECT (SELECT string_agg(r.id::text, ',') FROM (SELECT id FROM action_runs WHERE current_state = $1 ORDER BY created_at, id LIMIT $2) r) AS ids,
             (SELECT h.seq_no FROM public.audit_chain_head h WHERE h.id = 1) AS head,
             (SELECT e.event_hash FROM public.audit_events e WHERE e.seq_no = $3::bigint) AS w_hash,
             (SELECT string_agg(DISTINCT e.action_run_id::text, ',') FROM public.audit_events e
@@ -134,7 +136,7 @@ export async function computeHidden(pool: Pool, index: RunIndex, state: HintStat
     // A row's proposal commits with the row, so a check made after the snapshot holds for it too.
     out = classifyRows(snap, id => verdict.get(id) ?? known(id));
   }
-  // At the cap which rows were read is arbitrary, so the count is a lower bound: the same one every time.
+  // At the cap only the state's oldest rows were read, so the count is a lower bound: the same one every time.
   const capped = snap.rows.length >= cap;
   return {
     hidden: capped ? Math.min(out.hidden, o.capOverHinted) : out.hidden, unchecked: out.unchecked.length,

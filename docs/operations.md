@@ -918,6 +918,33 @@ working runs only; junk rows cost nothing in memory.
 **Two or more instances.** Each builds and keeps its own index. A change made by one shows on the
 others within one refresh (or sooner, when their follower reaches it).
 
+### Planner statistics
+
+**Run `ANALYZE` as the owner after a restore and after a large flood** (`psql "$DATABASE_ADMIN_URL"
+-c 'ANALYZE'`; seconds, no lock that stops the gateway). A restored database has no column
+statistics, and a flood leaves the old ones behind until autovacuum gets to the table. It helps every
+query, but the gateway must not depend on it, and its queries over `action_runs` don't:
+
+- Queries that page or count runs by state or time (index build and reconcile, the walks, the run
+  lists and their hidden counts, `recover-runs`' pass, the expired-output purge) go through
+  `src/db/orderedScan.ts`: a transaction with `enable_seqscan`, `enable_bitmapscan`, `enable_sort`
+  and `jit` off (`SET LOCAL`), so only an index that already gives the order is used. Without
+  this, PostgreSQL expected 375 rows where there were 1,010,000, and read and sorted every
+  remaining row for each batch (Bitmap Heap Scan through `action_runs_state_id`, then Sort).
+- The executor's claim and the sweeper's picks are given run ids, and look them up by id only: with
+  old statistics PostgreSQL preferred to read the whole state through one of its indexes. The run's
+  state and every other condition are still checked by the statement that locks the row, again on
+  its newest version (`test/pickRaces.integration.test.ts`).
+- `test/scanPlans.integration.test.ts` runs each of these paths and checks the plan of every
+  `action_runs` query it sends, with no statistics, none for the columns (a restore), stale ones
+  (from before a flood) and fresh ones. A new query that pages or counts runs belongs in it.
+
+**Follow-up: an index on `retention_delete_at`.** The retention purge (`purgeTerminalRuns`) looks
+for finished runs by `retention_delete_at`, which no index covers, so every sweep (5 s by default)
+reads all finished runs when few are due, whatever the statistics. It needs a migration of its own,
+for example a partial index on `(retention_delete_at) WHERE retention_delete_at IS NOT NULL`, and
+the purge in that order.
+
 ### Run index load test
 
 `npm run test:load` (in `packages/gateway`) needs its own throwaway, disk-backed database in
@@ -926,8 +953,13 @@ the throwaway marker, not the database any other URL names). It writes 10k genui
 pending rows and 1M junk `proposed` events, then 90k more genuine runs, and takes about an hour.
 `LOAD_GENUINE`, `LOAD_JUNK`, `LOAD_SKIP_100K=1` and `LOAD_REPORT=<file>` change it.
 `LOAD_PHASE=seed` writes the data and stops; `LOAD_PHASE=startup` (with `LOAD_STARTUP_LABEL`)
-then measures startup on it without writing anything, e.g. once after restarting the database
-(cold) and once more (warm).
+then measures startup on it without writing runs or events, e.g. once after restarting the database
+(cold) and once more (warm); `LOAD_PHASE=queue` measures the idle executor, the queue and the time
+from an approval to the connector's call (`LOAD_VACUUM=1` vacuums first, `LOAD_LIVE_FLOOD=1` adds
+approvals while junk approved runs are being written). The data has stale statistics: `action_runs`
+is analyzed with 50k finished runs (`LOAD_BACKGROUND`) and 100 pending ones, then filled with
+autovacuum off. `LOAD_ANALYZE=1` analyzes it before a phase measures.
+`LOAD_PHASE=recover` runs `recover-runs`, which removes the flood.
 
 Measured on a 4-core, 8 GB laptop, PostgreSQL 16.16 in Docker on a volume (disk), shared_buffers
 512 MB, the test process outside the container. Three database container limits: none, 2 CPUs
@@ -938,30 +970,46 @@ request, each with a cold hidden count (the 10 s cache cleared). With 1M junk th
 | Measure | Target | No limit | 2 CPUs, 2 GB | 2 CPUs, 4 GB |
 | --- | --- | --- | --- | --- |
 | Startup, 10k genuine runs, no junk | ≤ 10 s | 0.74–0.78 s | 0.73 s | |
-| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s | **374 s (missed)** | 76.8 s cold, 84.9 s warm; **without statistics 399 s cold, 391 s warm (missed)** |
+| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s | **374 s (missed)** | 83–97 s cold, 76–91 s warm (**3 of 6 missed**, see below); before the scan fix, without statistics, 399 s and 391 s |
 | Follow 1M junk `proposed` events | ≤ 75 s | 64.4–67.1 s | 62.1 s | |
 | Memory per 100k entries | ≤ 25 MB | 21.5–23.3 MB | 23.2 MB | |
 | Idle executor poll, 10k indexed | p95 ≤ 5 ms | p95 0.08–0.12 ms | p95 0.15 ms | |
-| Queue page 1, 10k indexed, flooded rows not yet vacuumed | p95 ≤ 100 ms | p50 16.7, p95 54.0 ms | p50 55.9, p95 84.6 ms | |
-| Queue page 1, 10k indexed, after VACUUM | p95 ≤ 100 ms | p50 13.1–14.2, p95 20.9–41.4 ms | p50 13.5, p95 21.2 ms | |
+| Queue page 1, 10k indexed, flooded rows not yet vacuumed | p95 ≤ 100 ms | p50 16.7, p95 54.0 ms | p50 55.9, p95 84.6 ms | see below |
+| Queue page 1, 10k indexed, after VACUUM | p95 ≤ 100 ms | p50 13.1–14.2, p95 20.9–41.4 ms | p50 13.5, p95 21.2 ms | see below |
 | `recover-runs` dry run, 1M junk rows | ≤ 5 min | 2 min 41 s – 4 min 44 s | 4 min 17 s | |
 | `recover-runs --apply`, 1M junk rows | ≤ 10 min | 2 min 38 s – 4 min 49 s | 4 min 28 s | |
 | Migration 032, 1.02M audit events (1.1 GB) | reported | 37–41 s | 37.8 s | |
 | Idle executor poll, 100k indexed | reported | p95 0.82 ms | p95 0.80 ms | |
 | Queue page 1, 100k indexed | reported | p50 78, p95 197 ms | p50 64, p95 145 ms | |
 
-**Startup depends on the planner's statistics (open).** Startup met its 90 s target only when
-PostgreSQL had statistics for `action_runs`. Without any (never analyzed: the load test turns
-autovacuum off for that table before the flood) it sorts all remaining rows again for every batch
-of the row scan, and the same data at 2 CPUs and 4 GB took 399 s cold and 391 s warm, 328 s of it
-in the row scan. After `ANALYZE action_runs`, and nothing else, it took 77 s (row scan 7.9 s). The
-374 s at 2 GB in the table is probably the same effect, not a lack of memory: that run didn't
-record its row scan. With autovacuum on, statistics normally follow a flood on their own; they are
-missing after a restore, or when the gateway restarts right after a fast flood. Until this is
-fixed, run `ANALYZE action_runs` as the owner if startup is slow. The index answers from what it
-has found, and the paths also walk, until the build is done.
+The 374 s at 2 GB is probably the missing statistics too, not a lack of memory: that run didn't
+record its row scan.
 
-Where startup's time goes, 1M junk, 2 CPUs, 4 GB (`run_index_built` log line, ms):
+**Startup no longer depends on the planner's statistics, but it has no margin (open).** Measured
+again after the queries were pinned to their indexes (see [Planner statistics](#planner-statistics)),
+at 2 CPUs and 4 GB, on copies of one set of data (1M junk rows and events, 50k finished rows). The
+row scan is no longer what decides it (8–16 s, was 328 s). Three of the six startups missed 90 s:
+
+| 2 CPUs, 4 GB | Stale statistics | Stale, repeated | After `ANALYZE` |
+| --- | --- | --- | --- |
+| Startup, cold | **97.4 s (missed)** | 82.9 s | **92.0 s (missed)** |
+| Startup, warm | **91.3 s (missed)** | 75.9 s | 76.2 s |
+| of it: row scan, cold / warm | 16.1 / 11.5 s | 12.3 / 8.0 s | 11.7 / 7.9 s |
+| of it: locating events | 14.7 / 12.5 s | 9.6 / 7.0 s | 18.6 / 7.1 s |
+| of it: loading events | 21.7 / 22.1 s | 18.9 / 18.8 s | 20.5 / 18.4 s |
+| of it: checking HMACs (one CPU core) | 41.5 / 41.9 s | 39.2 / 39.2 s | 38.1 / 39.9 s |
+| Queue page 1, not vacuumed, p50 / p95 | 37 / **103 ms (missed)** | 37 / 73 ms | 37 / 49 ms |
+| Queue page 1, after VACUUM, p50 / p95 | 33 / **103 ms (missed)** | | 33 / 39 ms |
+| Idle executor poll, p95 | 0.10–0.11 ms | 0.14 ms | 0.13–0.18 ms |
+| Approval to the connector's call, p50 / p95 (the executor polls every 2 s) | 2.0 / 2.0 s | 2.0 / 2.0 s | 2.0 / 2.1 s |
+| The same while junk approved runs are being written | 2.3 / 4.1 s | | 2.1 / 3.4 s |
+| `recover-runs`, 1.05M junk rows, dry run / apply | | 95 / 109 s | |
+
+The test clears the 10 s cache, so each request counts hidden rows afresh. That reads up to 20,000 ids to tell them
+apart, so it takes 20–24 ms (p50) where the plain count took 2.3 ms after VACUUM.
+
+Where startup's time went in an earlier run, before the scan fix, with statistics (1M junk, 2 CPUs,
+4 GB; `run_index_built` log line, ms):
 
 | Step | Cold (after a database restart) | Warm (right after) |
 | --- | --- | --- |
@@ -1099,8 +1147,12 @@ round.
   then an export of a run with millions of junk events in its window can fail for lack of memory.
 
 - **Junk audit events on a genuine run.** Every read of the run loads and checks every junk event
-  of a proof type that names it, and they can't be deleted. Measured above: 300k junk events on
-  one run make its reads take 5.5 s and its evidence export 18 s, permanently.
+  of a proof type that names it. Events can't be deleted, so this stays after the attacker is cut
+  off: rotating the login ends the flood, not the slowness. Measured above: 300k small junk
+  events on one run make its reads take 5.5 s and its evidence export 18 s. With 2 GiB of
+  worst-case junk events aimed at genuine runs and 14 requests at once, the slowest list took
+  **7 minutes** and the slowest export **13.5 minutes** ([Memory](#memory)). They finish, with the
+  right answer, but later than a browser or proxy usually waits.
 - **Junk under an agent's (actor, idempotency key).** The idempotency lookup walks every junk
   `proposed` event under the pair until it reaches the genuine one. That only costs time when the
   genuine run's row is gone (purged by retention) and the agent reuses the key, or when the login

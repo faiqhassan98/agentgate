@@ -103,12 +103,22 @@ describe.each(['pre026', 'pre028'] as LegacyEra[])('%s', era => {
       EXECUTOR_ENABLED: 'false',
     });
     try {
+      // The pending legacy run is past its TTL, so the gateway's sweeper expires it a few seconds
+      // after start. Wait for that: the list is then the 14 finished legacy runs and this one, always.
+      const pending = [...legacy].filter(([, state]) => state === 'pending_approval').map(([id]) => id);
+      expect(pending).toHaveLength(1);
+      for (const end = Date.now() + 60_000; (await legacyRuns()).get(pending[0]!) !== 'expired';) {
+        if (Date.now() > end) throw new Error('the sweeper did not expire the pending legacy run');
+        await new Promise(r => setTimeout(r, 100));
+      }
       const res = await fetch(`${gw.base}/runs?state=executed,failed,rejected,expired,blocked&limit=50`, {
         headers: { Authorization: `Bearer ${LEGACY.approverToken}` },
       });
       expect(res.status).toBe(200);
-      const body = await res.json() as { runs: Array<{ verified: boolean }>; unverified_hidden: number };
-      expect(body.runs).toHaveLength(14);
+      const body = await res.json() as { runs: Array<{ id: string; verified: boolean }>; unverified_hidden: number };
+      const listed = body.runs.map(r => r.id);
+      expect(listed.filter(id => id !== pending[0])).toHaveLength(14);
+      expect([...listed].sort()).toEqual([...legacy.keys()].sort());
       expect(body.runs.every(r => r.verified)).toBe(true);
       expect(body.unverified_hidden).toBe(0);
     } finally {
