@@ -906,35 +906,69 @@ others within one refresh (or sooner, when their follower reaches it).
 `npm run test:load` (in `packages/gateway`) needs its own throwaway, disk-backed database in
 `LOAD_DATABASE_URL`, with the same refusals as the integration tests (name ending in `_test`,
 the throwaway marker, not the database any other URL names). It writes 10k genuine runs, 1M junk
-pending rows and 1M junk `proposed` events, then 90k more genuine runs, and takes about 45
-minutes. `LOAD_GENUINE`, `LOAD_JUNK`, `LOAD_SKIP_100K=1` and `LOAD_REPORT=<file>` change it.
+pending rows and 1M junk `proposed` events, then 90k more genuine runs, and takes about an hour.
+`LOAD_GENUINE`, `LOAD_JUNK`, `LOAD_SKIP_100K=1` and `LOAD_REPORT=<file>` change it.
+`LOAD_PHASE=seed` writes the data and stops; `LOAD_PHASE=startup` (with `LOAD_STARTUP_LABEL`)
+then measures startup on it without writing anything, e.g. once after restarting the database
+(cold) and once more (warm).
 
-Measured on a 4-core laptop, PostgreSQL 16 in Docker on a volume (disk), one process. Queue
-times are wall-clock per request, each with a cold hidden count (the 10 s cache cleared).
+Measured on a 4-core, 8 GB laptop, PostgreSQL 16.16 in Docker on a volume (disk), shared_buffers
+512 MB, the test process outside the container. Three database container limits: none, 2 CPUs
+with 2 GB RAM, and 2 CPUs with 4 GB RAM (no extra swap in either). Queue times are wall-clock per
+request, each with a cold hidden count (the 10 s cache cleared). With 1M junk the tables were
+1.57 GB (`action_runs`) and 1.12 GB (`audit_events`).
 
-| Measure | Target | Result |
+| Measure | Target | No limit | 2 CPUs, 2 GB | 2 CPUs, 4 GB |
+| --- | --- | --- | --- | --- |
+| Startup, 10k genuine runs, no junk | ≤ 10 s | 0.74–0.78 s | 0.73 s | |
+| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s | **374 s (missed)** | 76.8 s cold, 84.9 s warm |
+| Follow 1M junk `proposed` events | ≤ 75 s | 64.4–67.1 s | 62.1 s | |
+| Memory per 100k entries | ≤ 25 MB | 21.5–23.3 MB | 23.2 MB | |
+| Idle executor poll, 10k indexed | p95 ≤ 5 ms | p95 0.08–0.12 ms | p95 0.15 ms | |
+| Queue page 1, 10k indexed, flooded rows not yet vacuumed | p95 ≤ 100 ms | p50 16.7, p95 54.0 ms | p50 55.9, p95 84.6 ms | |
+| Queue page 1, 10k indexed, after VACUUM | p95 ≤ 100 ms | p50 13.1–14.2, p95 20.9–41.4 ms | p50 13.5, p95 21.2 ms | |
+| `recover-runs` dry run, 1M junk rows | ≤ 5 min | 2 min 41 s – 4 min 44 s | 4 min 17 s | |
+| `recover-runs --apply`, 1M junk rows | ≤ 10 min | 2 min 38 s – 4 min 49 s | 4 min 28 s | |
+| Migration 032, 1.02M audit events (1.1 GB) | reported | 37–41 s | 37.8 s | |
+| Idle executor poll, 100k indexed | reported | p95 0.82 ms | p95 0.80 ms | |
+| Queue page 1, 100k indexed | reported | p50 78, p95 197 ms | p50 64, p95 145 ms | |
+
+**Database memory under a flood.** With 1M junk rows and events, startup met its 90 s target
+when the database container had 4 GB of memory and took 374 s with 2 GB (same 2 CPUs). Nothing
+in between was measured. Give the database at least 4 GB for a flood of this size; startup reads
+both tables in full, so more junk needs more.
+
+Where startup's time goes, 1M junk, 2 CPUs, 4 GB (`run_index_built` log line, ms):
+
+| Step | Cold (after a database restart) | Warm (right after) |
 | --- | --- | --- |
-| Startup, 10k genuine runs, no junk | ≤ 10 s | 0.74–0.78 s |
-| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s |
-| Follow 1M junk `proposed` events | ≤ 75 s | 64.4–67.1 s |
-| Memory per 100k entries | ≤ 25 MB | 21.5–23.3 MB |
-| Idle executor poll, 10k indexed | p95 ≤ 5 ms | p95 0.08–0.12 ms |
-| Queue page 1, 10k indexed, flooded rows not yet vacuumed | p95 ≤ 100 ms | p50 16.7 ms, p95 54.0 ms |
-| Queue page 1, 10k indexed, after VACUUM | p95 ≤ 100 ms | p50 13.1–14.2 ms, p95 20.9–41.4 ms |
-| `recover-runs` dry run, 1M junk rows | ≤ 5 min | 2 min 41 s – 4 min 44 s |
-| `recover-runs --apply`, 1M junk rows | ≤ 10 min | 2 min 38 s – 4 min 49 s |
-| Idle executor poll, 100k indexed | reported | p95 0.82 ms |
-| Queue page 1, 100k indexed | reported | p50 78 ms, p95 197 ms |
+| Reading 1.01M working rows (`row_scan_ms`) | 8,514 | 9,001 |
+| Locating each run's first `proposed` event (`event_locate_ms`) | 11,089 | 19,809 |
+| Loading those 1.01M events (`event_load_ms`) | 20,359 | 20,362 |
+| Checking their HMACs (`event_verify_ms`) | 35,072 | 34,075 |
+| Whole build (`duration_ms`) | 76,789 | 84,900 |
+| Database: read from the OS / its read time | 1,791 MB / 8.3 s | 1,220 MB / 17.4 s |
+
+Each startup began with no cached verdicts, as a restarted gateway does. The second run was not
+faster: the tables don't fit in shared buffers, and under the 4 GB limit the page cache didn't
+keep them either.
 
 Where a queue request's time goes (gateway's own time, p50 / p95, ms):
 
 | Step | 10k, not vacuumed | 10k, vacuumed | 100k |
 | --- | --- | --- | --- |
+| *No limit:* | | | |
 | Hidden count (capped at hinted + 10,000) | 5.1 / 14.9 | 2.3 / 6.0 | 31.1 / 71.7 |
 | In-memory sort (first page among all entries) | 2.7 / 5.6 | 2.7 / 4.0 | 31.3 / 36.8 |
 | Reading the page's rows | 1.6 / 5.5 | 1.6 / 4.8 | 2.7 / 31.6 |
 | Proving the page's runs | 4.4 / 7.7 | 4.3 / 6.8 | 4.7 / 8.6 |
 | Whole request in the gateway | 14.2 / 35.0 | 11.1 / 29.0 | 74.9 / 155.5 |
+| *2 CPUs, 2 GB:* | | | |
+| Hidden count | 40.7 / 58.5 | 2.3 / 4.1 | 28.0 / 57.1 |
+| In-memory sort | 2.7 / 6.3 | 2.7 / 5.6 | 26.0 / 29.8 |
+| Reading the page's rows | 1.8 / 2.7 | 1.6 / 2.3 | 2.3 / 9.9 |
+| Proving the page's runs | 5.0 / 7.8 | 4.2 / 6.4 | 4.4 / 11.0 |
+| Whole request in the gateway | 53.4 / 72.8 | 11.0 / 17.0 | 61.8 / 116.3 |
 
 Before the cap, the count over every pending row took 45–80 ms after VACUUM and 200–1300 ms
 before it, and the queue missed its target (p95 169 ms at 10k).
@@ -989,8 +1023,8 @@ so it counts as junk), and reads the run columns above through size checks too.
 lock: nothing can read or write the table until it commits, and it needs free disk space of up to
 the table's size again (`SELECT pg_size_pretty(pg_total_relation_size('audit_events'))`). Stop
 every gateway instance first; the gateway refuses to start until 032 is applied. Measured (disk,
-4 cores): 37–41 s for 1.02M events (1.1 GB, 0.9 GB after the rewrite); expect it to grow in
-proportion to the table.
+4 cores): 37–41 s for 1.02M events (1.1 GB, 0.9 GB after the rewrite), also 37.8 s with the
+database limited to 2 CPUs and 2 GB; expect it to grow in proportion to the table.
 
 1. Back up the database. Stop every gateway instance.
 2. `npm run migrate`. For each limited column it prints a line: `NOTICE` with 0 rows, or

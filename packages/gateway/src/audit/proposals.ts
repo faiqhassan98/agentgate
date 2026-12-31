@@ -26,6 +26,7 @@
  * every poll. The ring can only change with a restart.
  */
 import type { KeyRing } from '../config';
+import { performance } from 'node:perf_hooks';
 import { chainedEventFromRow, eventHashProblem } from './chain';
 import { alertOnce } from './alerts';
 import type { EventRow, Queryable } from './proof';
@@ -75,10 +76,27 @@ const JUNK_IDS_REPORTED = 5;
  * stay undefined). Junk found here is reported in one line per call, naming a
  * few run ids and the count (security alert).
  */
+/** Where checkProposals spent its time (added to, across calls). */
+export interface CheckTiming {
+  /** Runs checked (not already known). */
+  checked: number;
+  /** Finding each run's first proposed event (seq_no, size). */
+  locateMs: number;
+  located: number;
+  /** Loading those events (byte-bounded queries). */
+  loadMs: number;
+  loaded: number;
+  /** Checking their HMACs. */
+  verifyMs: number;
+}
+
+export const newCheckTiming = (): CheckTiming => ({ checked: 0, locateMs: 0, located: 0, loadMs: 0, loaded: 0, verifyMs: 0 });
+
 export async function checkProposals(
   db: Queryable, keys: KeyRing<string>, runs: readonly RunRef[],
-  opts: { site: string; verdicts?: ProposalVerdicts; budget?: number },
+  opts: { site: string; verdicts?: ProposalVerdicts; budget?: number; timing?: CheckTiming },
 ): Promise<{ verdict: Map<string, boolean>; checked: number }> {
+  const t = opts.timing ?? newCheckTiming();
   const verdicts = opts.verdicts ?? processVerdicts;
   const verdict = new Map<string, boolean>();
   const todo: RunRef[] = [];
@@ -92,14 +110,22 @@ export async function checkProposals(
   const junk: string[] = [];
   for (let i = 0; i < todo.length; i += CHECK_CHUNK) {
     const part = todo.slice(i, i + CHECK_CHUNK);
+    t.checked += part.length;
     // Locate each run's first proposed event, then load them in bounded queries (src/audit/eventReads.ts).
+    let t0 = performance.now();
     const { rows: found } = await db.query<{ seq_no: string; byte_size: string | null }>(
       `SELECT e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
          CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events
                               WHERE action_run_id = r.id AND event_type = 'proposed'
                               ORDER BY seq_no LIMIT 1) e`,
       [part.map(r => r.id)]);
+    t.locateMs += performance.now() - t0;
+    t.located += found.length;
+    t0 = performance.now();
     const rows = await loadEventsAt<EventRow>(db, found.map(toLoc));
+    t.loadMs += performance.now() - t0;
+    t.loaded += rows.length;
+    t0 = performance.now();
     const ok = new Set<string>();
     const byId = new Map(part.map(r => [r.id, r]));
     for (const row of rows) {
@@ -108,6 +134,7 @@ export async function checkProposals(
       if (!run || ok.has(run.id) || eventHashProblem(e, keys) !== null) continue;
       ok.add(run.id);
     }
+    t.verifyMs += performance.now() - t0;
     for (const r of part) {
       const v = ok.has(r.id);
       verdicts.set(r, v);

@@ -37,6 +37,7 @@ import { setLocalEventSink } from '@gateway/runIndex/localEvents';
 import { resetHiddenCounts_TEST_ONLY, type QueueTiming } from '@gateway/routes/runs';
 import { readFileSync } from 'node:fs';
 import { recoverRuns } from '@gateway/cli/recover-runs';
+import { ProposalVerdicts } from '@gateway/audit/proposals';
 import { registerAuditKeys } from '@gateway/cli/register-audit-keys';
 
 jest.setTimeout(4 * 3_600_000);
@@ -45,6 +46,15 @@ const DB_URL = loadDatabaseUrl();
 const N_GENUINE = Number(process.env['LOAD_GENUINE'] ?? 10_000);
 const N_JUNK = Number(process.env['LOAD_JUNK'] ?? 1_000_000);
 const AT_100K = 100_000;
+/**
+ * LOAD_PHASE: 'all' (default) runs everything below. 'seed' resets the database, seeds the
+ * genuine runs and the flood, and stops. 'startup' measures startup with the flood already
+ * there (no reset), e.g. once after restarting the database container (cold) and once more
+ * (warm); LOAD_STARTUP_LABEL names the measurement.
+ */
+const PHASE = process.env['LOAD_PHASE'] ?? 'all';
+if (!['all', 'seed', 'startup'].includes(PHASE)) throw new Error('LOAD_PHASE: all, seed or startup');
+const STARTUP_LABEL = process.env['LOAD_STARTUP_LABEL'] ?? 'startup';
 /** LOAD_SKIP_100K=1: leave out the 100k step (a quick run of the suite itself). */
 const SKIP_100K = process.env['LOAD_SKIP_100K'] === '1';
 const APP_PW = 'load-app-pw-not-a-secret';
@@ -211,13 +221,65 @@ beforeAll(async () => {
   admin = new Pool({ connectionString: DB_URL, max: 6 });
   config = loadTestConfig();
   catalog = loadCatalog(join(__dirname, '..', 'fixtures', 'tools.json')).catalog;
-  await resetAndMigrate(admin);
+  if (PHASE !== 'startup') await resetAndMigrate(admin);
   await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
   const u = new URL(DB_URL);
   app = new Pool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 10 });
+  if (PHASE === 'startup') return;
   await seedGenuine(N_GENUINE);
   await registerAuditKeys(admin, config.auditHmacKeys); // as migrate does: recover-runs needs it
 });
+
+/** Junk rows (pending, ids the login picked to sort first) and a junk proposed event for each, autovacuum off on action_runs. */
+async function flood(): Promise<JunkRun[]> {
+  // The flooded rows are measured before autovacuum reaches them, then after VACUUM.
+  await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
+  floodStart = (await admin.query<{ t: string }>('SELECT clock_timestamp()::text AS t')).rows[0]!.t;
+  let junk: JunkRun[] = [];
+  const t0 = performance.now();
+  for (let done = 0; done < N_JUNK; done += 100_000) {
+    const part = await junkRuns(app, Math.min(100_000, N_JUNK - done), { state: 'pending_approval', idPrefix: (1 + done / 100_000).toString(16).padStart(8, '0') });
+    await junkEvents(app, part.map(j => junkProposal(j)));
+    junk = junk.concat(part);
+  }
+  process.stdout.write(`[load] wrote ${N_JUNK} junk rows and events in ${Math.round(performance.now() - t0)} ms\n`);
+  const { rows: sz } = await admin.query<{ events: string; runs: string }>(
+    `SELECT pg_size_pretty(pg_total_relation_size('audit_events')) AS events, pg_size_pretty(pg_total_relation_size('action_runs')) AS runs`);
+  note('table_sizes', sz[0]);
+  return junk;
+}
+
+/** Block reads in this database (pg_stat_database): from shared buffers, from the OS, and read time (track_io_timing). */
+async function ioStats(): Promise<{ hit: number; read: number; readMs: number }> {
+  const { rows } = await admin.query<{ hit: string; read: string; ms: number }>(
+    `SELECT blks_hit AS hit, blks_read AS read, blk_read_time AS ms FROM pg_stat_database WHERE datname = current_database()`);
+  return { hit: Number(rows[0]!.hit), read: Number(rows[0]!.read), readMs: Number(rows[0]!.ms) };
+}
+
+/**
+ * A new index (its own, empty verdict cache, as a restarted gateway has) on the flooded
+ * database, timed to ready, with its build breakdown and the database's block reads.
+ */
+async function measureStartup(label: string): Promise<{ ms: number; idx: RunIndex }> {
+  const before = await ioStats();
+  const idx = newIndex({ verdicts: new ProposalVerdicts() });
+  const t0 = performance.now();
+  idx.start();
+  await until(() => idx.indexState === 'ready', 1_800_000);
+  const ms = performance.now() - t0;
+  // Sessions report their block counts about a second after they go idle.
+  await new Promise(r => setTimeout(r, 2500));
+  const after = await ioStats();
+  note(`${label}_ms`, Math.round(ms));
+  note(`${label}_build`, idx.lastBuild);
+  const mb = (blocks: number) => Math.round(blocks * 8 / 1024);
+  note(`${label}_db_io`, {
+    shared_buffer_hits_mb: mb(after.hit - before.hit), read_from_os_mb: mb(after.read - before.read),
+    read_time_ms: Math.round(after.readMs - before.readMs),
+  });
+  expect(idx.store.size).toBe(N_GENUINE);
+  return { ms, idx };
+}
 
 afterAll(async () => {
   await stopIndexes();
@@ -227,9 +289,8 @@ afterAll(async () => {
   process.stdout.write(`[load] report ${JSON.stringify(report)}\n`);
 });
 
-describe('run index under load', () => {
+(PHASE === 'all' ? describe : describe.skip)('run index under load', () => {
   let main: RunIndex;
-  let junk: JunkRun[] = [];
 
   it(`startup without junk (${N_GENUINE} genuine pending runs): <= 10 s`, async () => {
     const idx = newIndex();
@@ -247,20 +308,7 @@ describe('run index under load', () => {
     const idx = newIndex({ followIntervalMs: 3_600_000 }); // followed by hand below
     idx.start();
     await until(() => idx.indexState === 'ready', 120_000);
-    // The flooded rows are measured before autovacuum reaches them (queue test below), then after VACUUM.
-    await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
-    floodStart = (await admin.query<{ t: string }>('SELECT clock_timestamp()::text AS t')).rows[0]!.t;
-    // Junk rows (pending, ids the login picked to sort first) and a junk proposed event for each.
-    const t0 = performance.now();
-    for (let done = 0; done < N_JUNK; done += 100_000) {
-      const part = await junkRuns(app, Math.min(100_000, N_JUNK - done), { state: 'pending_approval', idPrefix: (1 + done / 100_000).toString(16).padStart(8, '0') });
-      await junkEvents(app, part.map(j => junkProposal(j)));
-      junk = junk.concat(part);
-    }
-    process.stdout.write(`[load] wrote ${N_JUNK} junk rows and events in ${Math.round(performance.now() - t0)} ms\n`);
-    const { rows: sz } = await admin.query<{ events: string; runs: string }>(
-      `SELECT pg_size_pretty(pg_total_relation_size('audit_events')) AS events, pg_size_pretty(pg_total_relation_size('action_runs')) AS runs`);
-    note('table_sizes', sz[0]);
+    await flood();
     const [ms] = await time(async () => { while (!(await idx.catchUp(10_000))) { /* next round */ } });
     note('follow_junk_events_ms', Math.round(ms));
     expect(idx.status().behindEvents).toBe(0);
@@ -293,14 +341,9 @@ describe('run index under load', () => {
   });
 
   it(`startup with ${N_JUNK} junk rows and events: <= 90 s`, async () => {
-    main = newIndex();
-    const t0 = performance.now();
-    main.start();
-    await until(() => main.indexState === 'ready', 600_000);
-    const ms = performance.now() - t0;
-    note('startup_with_junk_ms', Math.round(ms));
-    expect(main.store.size).toBe(N_GENUINE);
-    expect(ms).toBeLessThanOrEqual(90_000);
+    const r = await measureStartup('startup_with_junk');
+    main = r.idx;
+    expect(r.ms).toBeLessThanOrEqual(90_000);
   });
 
   it(`idle executor poll at ${N_GENUINE} indexed runs: p95 <= 5 ms`, async () => {
@@ -374,5 +417,32 @@ describe('run index under load', () => {
     expect(Number(rows[0]!.n)).toBe(SKIP_100K ? N_GENUINE : Math.max(N_GENUINE, AT_100K));
     expect(dryMs).toBeLessThanOrEqual(5 * 60_000);
     expect(applyMs).toBeLessThanOrEqual(10 * 60_000);
+  });
+});
+
+(PHASE === 'seed' ? describe : describe.skip)('seed phase: the flood', () => {
+  it(`${N_GENUINE} genuine runs, ${N_JUNK} junk rows and junk proposed events`, async () => {
+    await flood();
+    const { rows } = await admin.query<{ runs: string; proposed: string }>(
+      `SELECT (SELECT count(*) FROM action_runs WHERE current_state = 'pending_approval') AS runs,
+              (SELECT count(*) FROM audit_events WHERE event_type = 'proposed') AS proposed`);
+    expect(Number(rows[0]!.runs)).toBe(N_GENUINE + N_JUNK);
+    expect(Number(rows[0]!.proposed)).toBe(N_GENUINE + N_JUNK);
+  });
+});
+
+(PHASE === 'startup' ? describe : describe.skip)('startup phase: on the flood already there', () => {
+  it(`startup with ${N_JUNK} junk rows and events (${STARTUP_LABEL}): <= 90 s`, async () => {
+    // The data the seed phase left, unchanged.
+    const { rows } = await admin.query<{ runs: string; proposed: string; vacuumed: boolean }>(
+      `SELECT (SELECT count(*) FROM action_runs WHERE current_state = 'pending_approval') AS runs,
+              (SELECT count(*) FROM audit_events WHERE event_type = 'proposed') AS proposed,
+              (SELECT last_vacuum IS NOT NULL OR last_autovacuum IS NOT NULL FROM pg_stat_user_tables WHERE relname = 'action_runs') AS vacuumed`);
+    note(`${STARTUP_LABEL}_data`, { pending_rows: Number(rows[0]!.runs), proposed_events: Number(rows[0]!.proposed), action_runs_vacuumed_ever: rows[0]!.vacuumed });
+    expect(Number(rows[0]!.runs)).toBe(N_GENUINE + N_JUNK);
+    expect(Number(rows[0]!.proposed)).toBe(N_GENUINE + N_JUNK);
+    const { ms } = await measureStartup(STARTUP_LABEL);
+    await stopIndexes();
+    expect(ms).toBeLessThanOrEqual(90_000);
   });
 });

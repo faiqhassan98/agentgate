@@ -42,7 +42,7 @@ import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
 import { logger } from '../logger';
 import { chainedEventFromRow, eventHashProblem, type ChainedEvent } from '../audit/chain';
-import { checkProposals } from '../audit/proposals';
+import { checkProposals, newCheckTiming, processVerdicts, type CheckTiming, type ProposalVerdicts } from '../audit/proposals';
 import { loadEventPages, toLoc } from '../audit/eventReads';
 import type { EventRow } from '../audit/proof';
 import { FINISHING_TYPES, indexActionFor, STATE_CHANGING_TYPES } from './classify';
@@ -70,6 +70,26 @@ export interface RunIndexOptions {
   scanBatch?: number;
   /** Test hook: delay before each build step (ms). */
   buildStepDelayMs?: number;
+  /** Test hook: the proposal verdict cache (default: the process's, shared with every path). */
+  verdicts?: ProposalVerdicts;
+}
+
+/** What the last build or rebuild took (also logged as run_index_built). Milliseconds unless named otherwise. */
+export interface BuildTiming {
+  mode: 'building' | 'rebuilding';
+  duration_ms: number;
+  rows_read: number;
+  genuine_added: number;
+  /** Reading working rows from action_runs, batch by batch. */
+  row_scan_ms: number;
+  /** Checking those rows' proposals (all of the next four, plus the verdict cache). */
+  proposal_check_ms: number;
+  runs_checked: number;
+  event_locate_ms: number;
+  events_located: number;
+  event_load_ms: number;
+  events_loaded: number;
+  event_verify_ms: number;
 }
 
 export interface RunIndexStatus {
@@ -123,13 +143,16 @@ export class RunIndex {
   private stopped = false;
   private building: Promise<void> | null = null;
   private timers: Array<ReturnType<typeof setInterval>> = [];
-  private readonly o: Required<RunIndexOptions>;
+  private readonly o: Required<Omit<RunIndexOptions, 'verdicts'>>;
+  private readonly verdicts: ProposalVerdicts;
+  private lastBuildTiming: BuildTiming | null = null;
 
   constructor(private readonly pool: Pool, opts: RunIndexOptions) {
     this.o = {
       followSpan: 20_000, followIntervalMs: 250, followBudgetMs: 400, reconcileIntervalMs: 1000, scanBatch: 2000,
       buildStepDelayMs: 0, ...opts,
     };
+    this.verdicts = opts.verdicts ?? processVerdicts;
     this.store = new IndexStore({
       warnEntries: opts.warnEntries,
       onOverLimit: (size) => {
@@ -179,6 +202,8 @@ export class RunIndex {
   /** The first build has not finished: paths also walk, and lists may be incomplete. */
   get firstBuild(): boolean { return this.state === 'building'; }
   get indexState(): IndexState { return this.state; }
+  /** The last build's timing (null until one finished). */
+  get lastBuild(): BuildTiming | null { return this.lastBuildTiming; }
 
   status(): RunIndexStatus {
     const now = performance.now();
@@ -214,11 +239,12 @@ export class RunIndex {
     const head = await this.readHead();
     let rows = 0;
     let added = 0;
+    const timing = { rowScanMs: 0, proofMs: 0, check: newCheckTiming() };
     for (const st of WORKING_STATES) {
       for (let after = NIL_UUID; ;) {
         if (this.stopped) return;
         if (this.o.buildStepDelayMs > 0) await sleep(this.o.buildStepDelayMs);
-        const batch = await this.scanStep(st, after);
+        const batch = await this.scanStep(st, after, timing);
         rows += batch.rows;
         added += batch.added;
         if (batch.last === null) break;
@@ -229,19 +255,31 @@ export class RunIndex {
     await this.withFollow(async () => { this.watermark = head; this.lastHead = head.seq; });
     this.refreshState.lastOkAt = performance.now(); // every row was just read
     this.state = 'ready';
-    logger.info({ step: 'run_index_built', mode, rows_read: rows, genuine_added: added, entries: this.store.size,
-      head_seq: head.seq, duration_ms: Math.round(performance.now() - t0) }, 'run index built');
+    const r1 = (ms: number) => Math.round(ms * 10) / 10;
+    this.lastBuildTiming = {
+      mode, duration_ms: r1(performance.now() - t0), rows_read: rows, genuine_added: added,
+      row_scan_ms: r1(timing.rowScanMs), proposal_check_ms: r1(timing.proofMs), runs_checked: timing.check.checked,
+      event_locate_ms: r1(timing.check.locateMs), events_located: timing.check.located,
+      event_load_ms: r1(timing.check.loadMs), events_loaded: timing.check.loaded, event_verify_ms: r1(timing.check.verifyMs),
+    };
+    logger.info({ step: 'run_index_built', ...this.lastBuildTiming, entries: this.store.size, head_seq: head.seq }, 'run index built');
     await this.catchUp(this.o.followBudgetMs);
   }
 
   /** One batch of working rows in `state` after `after`: adds the genuine ones. last: null at the end. */
-  private async scanStep(state: string, after: string): Promise<{ rows: number; added: number; last: string | null }> {
+  private async scanStep(state: string, after: string, timing?: { rowScanMs: number; proofMs: number; check: CheckTiming }): Promise<{ rows: number; added: number; last: string | null }> {
     const readStamp = this.store.nextStamp();
+    let t0 = performance.now();
     const { rows } = await this.pool.query<HintRow & { correlation_id: string }>(
       `SELECT ${ROW_HINT_COLUMNS}, correlation_id FROM action_runs
         WHERE current_state = $2 AND id > $1::uuid ORDER BY id LIMIT ${this.o.scanBatch}`, [after, state]);
+    if (timing) timing.rowScanMs += performance.now() - t0;
     if (rows.length === 0) return { rows: 0, added: 0, last: null };
-    const { verdict } = await checkProposals(this.pool, this.o.keys, rows, { site: 'run_index' });
+    t0 = performance.now();
+    const { verdict } = await checkProposals(this.pool, this.o.keys, rows, {
+      site: 'run_index', verdicts: this.verdicts, ...(timing ? { timing: timing.check } : {}),
+    });
+    if (timing) timing.proofMs += performance.now() - t0;
     let added = 0;
     for (const r of rows) {
       if (verdict.get(r.id) === true && this.store.addFromRead(r.id, rowHint(r), readStamp)) added++;
@@ -325,7 +363,7 @@ export class RunIndex {
     const genuine = new Set<string>();
     if (own) for (const id of proposed) genuine.add(id); // this instance wrote the run and its proposal together
     else if (proposed.length > 0) {
-      const { verdict } = await checkProposals(this.pool, this.o.keys, proposed.map(id => ({ id, correlation_id: '' })), { site: 'run_index' });
+      const { verdict } = await checkProposals(this.pool, this.o.keys, proposed.map(id => ({ id, correlation_id: '' })), { site: 'run_index', verdicts: this.verdicts });
       for (const [id, ok] of verdict) if (ok) genuine.add(id);
     }
     return applyFollowed(this.store, followed, id => genuine.has(id) || this.store.has(id));

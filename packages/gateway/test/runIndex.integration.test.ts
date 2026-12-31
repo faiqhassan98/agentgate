@@ -26,6 +26,8 @@ import { applyEventTx } from '../src/state-machine/repository';
 import { RunIndex } from '../src/runIndex';
 import { setLocalEventSink } from '../src/runIndex/localEvents';
 import type { GitHubConnector } from '../src/connectors/types';
+import { logger } from '../src/logger';
+import { ProposalVerdicts } from '../src/audit/proposals';
 import { HIDDEN_COUNT_CAP_OVER_HINTED, resetHiddenCounts_TEST_ONLY } from '../src/routes/runs';
 
 jest.setTimeout(600_000);
@@ -584,6 +586,36 @@ describe('restart', () => {
       expect([state, second.store.hint(r.id)?.state]).toEqual([state, state]);
     }
     expect(second.store.size).toBe(Object.keys(runs).length);
+    await stopIndexes();
+  });
+});
+
+// ── Build timing ────────────────────────────────────────────────────────────
+
+describe('build timing', () => {
+  it('the build logs where its time went (row scan, proposal checks, events located, loaded, verified)', async () => {
+    await freshDb();
+    const g = [await genuineRun('pending_approval'), await genuineRun('approved')];
+    const junk = await junkRuns(app, 300, { state: 'pending_approval' });
+    await junkEvents(app, junk.map(j => junkProposal(j)));
+    const spy = jest.spyOn(logger, 'info');
+    try {
+      // Its own verdict cache, as a newly started gateway has (nothing known yet).
+      const idx = await startIndex({ verdicts: new ProposalVerdicts() });
+      expect(idx.store.size).toBe(g.length);
+      const line = spy.mock.calls.map(c => c[0] as unknown as Record<string, unknown>)
+        .find(o => typeof o === 'object' && o !== null && o['step'] === 'run_index_built');
+      expect(line).toBeDefined();
+      expect(line).toMatchObject({ mode: 'building', rows_read: 302, genuine_added: 2, events_located: 302, events_loaded: 302, runs_checked: 302 });
+      for (const k of ['duration_ms', 'row_scan_ms', 'proposal_check_ms', 'event_locate_ms', 'event_load_ms', 'event_verify_ms']) {
+        expect([k, typeof line![k]]).toEqual([k, 'number']);
+        expect(line![k] as number).toBeGreaterThanOrEqual(0);
+      }
+      // Each part is within the whole.
+      expect((line!['event_locate_ms'] as number) + (line!['event_load_ms'] as number) + (line!['event_verify_ms'] as number))
+        .toBeLessThanOrEqual((line!['proposal_check_ms'] as number) + 1);
+      expect(idx.lastBuild).toMatchObject({ rows_read: 302, runs_checked: 302 });
+    } finally { spy.mockRestore(); }
     await stopIndexes();
   });
 });
