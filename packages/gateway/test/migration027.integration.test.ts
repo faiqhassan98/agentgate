@@ -8,7 +8,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { resetAndMigrate, applyMigration } from './helpers/migrate';
+import { resetAndMigrate, applyMigration, addPre032ByteSize, dropPre032ByteSize } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
 import { seedRun } from './helpers/seedRuns';
 import { join } from 'node:path';
@@ -71,6 +71,8 @@ it('upgrade from 026: existing receipts are kept; afterwards a decision can have
   await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
   const u = new URL(DB_URL);
   app = new Pool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 2 });
+  // Today's seed code reads byte_size (032): a test-only copy of that column while seeding at 026.
+  await addPre032ByteSize(admin);
 
   const seed = () => seedRun(admin, config, {
     state: 'approved', toolName: 'test_read', actionClass: 'read', riskTier: 1, actorId: 'm27-agent', idempotencyKey: `m27-${randomUUID()}`,
@@ -81,6 +83,8 @@ it('upgrade from 026: existing receipts are kept; afterwards a decision can have
   await insertReceipt(app, a.correlationId, da, 'genuine-before-027');
   // 026: the one slot is taken.
   await expect(insertReceipt(app, a.correlationId, da, 'second')).rejects.toMatchObject({ code: '23505' });
+  // Removed before the real upgrade: from here the database is the 026 schema with 026's data.
+  await dropPre032ByteSize(admin);
   // A gateway with this change refuses to start on the old schema.
   await expect(startGateway('m27-old', gatewayEnv())).rejects.toThrow(/exited during start \(1\).*migration 027/);
 
@@ -91,6 +95,8 @@ it('upgrade from 026: existing receipts are kept; afterwards a decision can have
   await applyMigration(admin, '029');
   await applyMigration(admin, '030');
   await applyMigration(admin, '031');
+  // ...and 032 (size limits: byte_size added over the rows written at 026).
+  await applyMigration(admin, '032');
   const gw = await startGateway('m27-new', gatewayEnv());
   await gw.stop('SIGTERM');
 

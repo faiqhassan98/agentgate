@@ -26,6 +26,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { KeyRing } from '../config';
 import type { Queryable } from './proof';
+import { schemaProblem } from '../db/sizeLimits';
 
 /** The registry: ids in use, ids retired (kept, marked, since migration 030), and their check values (031). */
 export interface KeyRegistry { active: string[]; retired: string[]; checkValues: Record<string, string | null> }
@@ -89,6 +90,9 @@ export function keyCheckProblem(registry: KeyRegistry, ring: KeyRing<string>): s
  * check values don't exist yet.
  */
 export async function ringProblem(db: Queryable, ring: KeyRing<string>): Promise<string | null> {
+  // Before 032 nothing these CLIs read can be loaded (every event read selects byte_size).
+  const schema = await schemaProblem(db);
+  if (schema !== null) return schema;
   const registry = await readKeyRegistry(db);
   if (registry === null) return null;
   if (registry === 'pre030' || registry === 'pre031') return 'database schema is out of date: apply migration 031 (npm run migrate)';

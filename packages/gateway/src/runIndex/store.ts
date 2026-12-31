@@ -16,6 +16,7 @@
  * to an entry whose stamp is older than the moment the read began, so it never
  * overwrites a hint changed after its read began, nor a newer read.
  */
+import { performance } from 'node:perf_hooks';
 import { logger } from '../logger';
 import { indexActionFor, type HintState, type IndexAction } from './classify';
 
@@ -126,7 +127,7 @@ export class IndexStore {
     this.ttl[s] = NaN;
     this.stamps[s] = stamp;
     if (this.slotOf.size > this.warnEntries) {
-      const now = Date.now();
+      const now = performance.now(); // a monotonic interval timer, not a time of day
       if (now - this.lastWarn >= this.warnEveryMs) {
         this.lastWarn = now;
         this.onOverLimit(this.slotOf.size);

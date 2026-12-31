@@ -43,3 +43,38 @@ export async function applyMigration(pool: Pool, number: string): Promise<void> 
   if (!file) throw new Error(`no migration ${number}`);
   await pool.query(readFileSync(join(MIGRATIONS_DIR, file), 'utf8'));
 }
+
+const PRE032_TAG = 'pactra:test-only-pre032-byte-size';
+
+/**
+ * TEST ONLY. Today's code reads audit_events.byte_size (migration 032) on every
+ * event read, so it can't write seed data on an older schema as it is. This adds
+ * that one column, exactly as 032 defines it (the statement is read from the
+ * migration file), tagged so dropPre032ByteSize can tell it from 032's own.
+ * Drop it again before applying the real upgrade, so the upgrade runs on the old
+ * schema. Refuses if the column already exists.
+ */
+export async function addPre032ByteSize(pool: Pool): Promise<void> {
+  await assertDisposableTestDb(pool);
+  const { rows } = await pool.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'audit_events' AND column_name = 'byte_size'`);
+  if (rows[0]!.n !== 0) throw new Error('audit_events.byte_size already exists: this is not a pre-032 schema');
+  const sql = readFileSync(join(MIGRATIONS_DIR, migrationFiles().find(f => f.startsWith('032_'))!), 'utf8');
+  const start = sql.indexOf('ALTER TABLE audit_events\n  ADD COLUMN byte_size');
+  const end = sql.indexOf('STORED;', start);
+  if (start < 0 || end < 0) throw new Error('migration 032: the byte_size column statement was not found');
+  await pool.query(sql.slice(start, end + 'STORED;'.length));
+  await pool.query(`COMMENT ON COLUMN public.audit_events.byte_size IS '${PRE032_TAG}'`);
+}
+
+/** TEST ONLY. Drops the column addPre032ByteSize added; refuses any other byte_size column. */
+export async function dropPre032ByteSize(pool: Pool): Promise<void> {
+  await assertDisposableTestDb(pool);
+  const { rows } = await pool.query<{ tag: string | null }>(
+    `SELECT col_description('public.audit_events'::regclass, a.attnum) AS tag
+       FROM pg_catalog.pg_attribute a
+      WHERE a.attrelid = 'public.audit_events'::regclass AND a.attname = 'byte_size' AND NOT a.attisdropped`);
+  if (rows.length !== 1 || rows[0]!.tag !== PRE032_TAG) throw new Error('audit_events.byte_size is not the test-only column');
+  await pool.query('ALTER TABLE public.audit_events DROP COLUMN byte_size');
+}

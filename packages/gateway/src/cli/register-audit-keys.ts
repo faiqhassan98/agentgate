@@ -43,7 +43,7 @@ import { pinnedConnection } from '../db/session';
 import { keyCheckValue } from '../audit/keyRegistry';
 import { chainedEventFromRow, eventHashProblem } from '../audit/chain';
 import type { EventRow } from '../audit/proof';
-import { eventColumns } from '../db/sizeLimits';
+import { eventColumns, schemaProblem } from '../db/sizeLimits';
 
 export const USAGE = 'Usage: register-audit-keys [--retire <key id>] [--override-unverified <key id>]...\n' +
   'Needs DATABASE_ADMIN_URL (the database owner) and the gateway\'s AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID.';
@@ -85,6 +85,8 @@ export interface RegisterReport {
 export async function registerAuditKeys(
   admin: Pool, ring: KeyRing<string>, opts: { retire?: string | null; overrideUnverified?: string[] } = {},
 ): Promise<RegisterReport> {
+  const schema = await schemaProblem(admin);
+  if (schema !== null) throw new Error(schema);
   const retire = opts.retire ?? null;
   const override = new Set(opts.overrideUnverified ?? []);
   if (retire !== null && retire === ring.activeKeyId) throw new Error(`${retire} is the active audit key id; it can't be retired`);

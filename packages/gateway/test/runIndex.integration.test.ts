@@ -274,7 +274,7 @@ describe('rows the login moved, in every state, behave as with the walk', () => 
     return rows.map(r => r.id);
   }
   const ours = () => [...runs.values()].map(r => r.id);
-  const PATHS: Array<{ name: string; walkState: string; where: string; idx: () => string[] }> = [
+  const PATHS: Array<{ name: string; walkState: string; where: string; idx: () => string[] | Promise<string[]> }> = [
     { name: 'executor (approved)', walkState: 'approved', where: `current_state = 'approved'`, idx: () => idx.executorCandidates().approved },
     { name: 'executor (executing)', walkState: 'executing', where: `current_state = 'executing' AND execution_claimed_at IS NULL`, idx: () => idx.executorCandidates().executing },
     { name: 'expiry sweeper', walkState: 'pending_approval', where: `current_state = 'pending_approval' AND ttl_expires_at <= clock_timestamp()`, idx: () => idx.sweepCandidates('expiry') },
@@ -309,7 +309,7 @@ describe('rows the login moved, in every state, behave as with the walk', () => 
     for (const p of PATHS) {
       const walked = await walkVerified(app, config.auditHmacKeys, p.walkState, '', [], 10_000, { site: 'test' });
       const byWalk = await sqlSelect(walked.filter(id => ours().includes(id)), p.where);
-      const byIndex = await sqlSelect(p.idx().filter(id => ours().includes(id)), p.where);
+      const byIndex = await sqlSelect((await p.idx()).filter(id => ours().includes(id)), p.where);
       expect([p.name, byIndex]).toEqual([p.name, byWalk]);
     }
   });

@@ -19,6 +19,7 @@
  * redaction token): about 3 MB, measured in test/sizeLimits. 16 MiB leaves a
  * margin of 4x.
  */
+import type { Queryable } from '../audit/proof';
 
 const MiB = 1024 * 1024;
 
@@ -104,4 +105,19 @@ export function boundedPayloadKeyId(alias = '', as = 'payload_key_id'): string {
 export function boundedExecutionResult(alias = '', as = 'execution_result'): string {
   const a = q(alias);
   return `CASE WHEN octet_length(${a}execution_result::text) <= ${SIZE_LIMITS.executionResultBytes} THEN ${a}execution_result END AS ${as}`;
+}
+
+/** What every tool on an older schema is told: the event reads above need audit_events.byte_size. */
+export const PRE_032_PROBLEM = 'database schema is out of date: apply migration 032 (npm run migrate)';
+
+/**
+ * PRE_032_PROBLEM if this database doesn't have migration 032 yet, else null. Every
+ * event read selects byte_size, so a CLI run against an older schema would otherwise
+ * fail on its first read with a bare "column does not exist".
+ */
+export async function schemaProblem(db: { query: Queryable['query'] }): Promise<string | null> {
+  const { rows } = await db.query<{ ok: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                     WHERE attrelid = to_regclass('public.audit_events') AND attname = 'byte_size' AND NOT attisdropped) AS ok`);
+  return rows[0]?.ok === true ? null : PRE_032_PROBLEM;
 }

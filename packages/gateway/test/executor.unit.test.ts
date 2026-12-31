@@ -128,6 +128,12 @@ function makeMockClient(runRow: Record<string, unknown> | null, queryLog: MockQu
       if (/SELECT clock_timestamp\(\) AS now/.test(t)) return { rows: [{ now: new Date() }], rowCount: 1 };
       const chain = runRow ? chains.get(String(runRow.id)) ?? [] : [];
       if (/FROM public\.audit_events WHERE action_run_id/.test(t)) return { rows: chain.map(eventRow), rowCount: chain.length };
+      // Bounded reads (src/audit/eventReads.ts) locate first, then load the located events by seq_no.
+      if (/FROM public\.audit_events WHERE seq_no = ANY\(\$1::bigint\[\]\)/.test(t)) {
+        const want = new Set(((values?.[0] ?? []) as Array<string | number>).map(Number));
+        const got = chain.filter(e => want.has(e.seqNo)).map(eventRow);
+        return { rows: got, rowCount: got.length };
+      }
       if (/FROM public\.audit_chain_head h/.test(t)) {
         const seqs = ((values?.[0] ?? []) as number[]).map(Number);
         const last = chain[chain.length - 1]!;
@@ -138,7 +144,8 @@ function makeMockClient(runRow: Record<string, unknown> | null, queryLog: MockQu
       // The audit writer's head lock (migration 026: a SECURITY DEFINER function).
       if (/FROM public\.audit_lock_head\(\)/.test(t)) return chainHeadLock;
       // The audit writer: DB time and the head event (none here).
-      if (/clock_timestamp\(\) AS db_now, e\.\*/.test(t)) return { rows: [{ db_now: new Date(), seq_no: null }], rowCount: 1 };
+      // (Explicit, size-bounded columns since migration 032: src/db/sizeLimits.ts eventColumns('e').)
+      if (/clock_timestamp\(\) AS db_now, e\.seq_no/.test(t)) return { rows: [{ db_now: new Date(), seq_no: null }], rowCount: 1 };
       if (/INSERT INTO audit_events/.test(t)) return auditRows;
       // recordOutcome: lock the run under this claim.
       if (/execution_claimed_at = \$2::timestamptz/.test(t)) return { rows: [{ current_state: 'executing' }], rowCount: 1 };

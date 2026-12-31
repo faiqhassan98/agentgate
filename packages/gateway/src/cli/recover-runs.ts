@@ -80,6 +80,7 @@ import { Pool, type PoolClient } from 'pg';
 import { loadAuditKeyRing, type KeyRing } from '../config';
 import { CLI_POOL_OPTIONS, withClient } from '../db/pool';
 import { pinnedConnection } from '../db/session';
+import { schemaProblem } from '../db/sizeLimits';
 import { checkProposals, ProposalVerdicts } from '../audit/proposals';
 import { readKeyRegistry, registryProblem } from '../audit/keyRegistry';
 import { eventHashProblem, chainedEventFromRow } from '../audit/chain';
@@ -234,6 +235,8 @@ const inc = (o: Record<string, number>, k: string) => { o[k] = (o[k] ?? 0) + 1; 
 export async function recoverRuns(
   admin: Pool, keys: KeyRing<string>, opts: RecoverOptions, hooks: RecoverHooks = {},
 ): Promise<RecoverReport> {
+  const schema = await schemaProblem(admin);
+  if (schema !== null) throw new RecoverRefused(schema);
   const registry = await readKeyRegistry(admin);
   if (registry === null) throw new RecoverRefused('migration 029 is not applied (no audit key registry)');
   if (registry === 'pre030' || registry === 'pre031') throw new RecoverRefused('migration 031 is not applied (npm run migrate)');

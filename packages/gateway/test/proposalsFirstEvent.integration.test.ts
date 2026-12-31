@@ -36,12 +36,24 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { await app.end(); await admin.end(); });
 
-/** A Queryable that counts the event rows returned to the gateway. */
-function counting(db: Pool): { db: Queryable; rows: () => number } {
+/**
+ * A Queryable that counts what is returned to the gateway: full event rows (they carry
+ * event_type), and locations (seq_no and byte_size only: the bounded read locates first).
+ */
+function counting(db: Pool): { db: Queryable; rows: () => number; located: () => number } {
   let n = 0;
+  let located = 0;
   return {
-    db: { query: async (text: string, params?: unknown[]) => { const r = await db.query(text, params); n += r.rows.length; return r; } } as Queryable,
+    db: { query: async (text: string, params?: unknown[]) => {
+      const r = await db.query(text, params);
+      for (const row of r.rows as Array<Record<string, unknown>>) {
+        if ('event_type' in row) n++;
+        else if ('byte_size' in row && 'seq_no' in row) located++;
+      }
+      return r;
+    } } as Queryable,
     rows: () => n,
+    located: () => located,
   };
 }
 
@@ -55,6 +67,7 @@ it('10,000 junk proposed events naming a genuine run: still genuine, and one eve
   const ms = performance.now() - t0;
   expect(verdict.get(run.id)).toBe(true);
   expect(q.rows()).toBe(1);
+  expect(q.located()).toBe(1);
   expect(ms).toBeLessThan(200);
 }, 60_000);
 

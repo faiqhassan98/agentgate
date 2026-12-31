@@ -21,7 +21,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pool } from 'pg';
-import { applyMigration, resetAndMigrate } from './helpers/migrate';
+import { addPre032ByteSize, applyMigration, dropPre032ByteSize, resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
 import { startGateway } from './helpers/gatewayProcess';
 import { loadConfig, type GatewayConfig } from '../src/config';
@@ -130,6 +130,8 @@ beforeAll(async () => {
   await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
   const u = new URL(DB_URL);
   app = new Pool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 4 });
+  // Today's seed code reads byte_size (032): a test-only copy of that column while writing at 027.
+  await addPre032ByteSize(admin);
   await createIdentity(admin, config, 'agent-seed', 'agent', tokenHash(AGENT_TOKEN));
   await createIdentity(admin, config, 'appr-a', 'approver', tokenHash(APPROVER_TOKEN));
 
@@ -173,9 +175,14 @@ beforeAll(async () => {
 
   const { rows } = await admin.query<{ id: string; signature: string }>('SELECT id, signature FROM approval_receipts ORDER BY id');
   before = rows;
+  // Removed before the real upgrade: from here the database is the 027 schema with 027's data.
+  await dropPre032ByteSize(admin);
   // A gateway with this change refuses to start on the old schema.
   await expect(startGateway('m28-old', gatewayEnv())).rejects.toThrow(/exited during start \(1\).*migration 028/);
   await applyMigration(admin, '028');
+  // The tests below run today's code at 028 (before 029-032): the test-only column again, removed
+  // before the last test applies 029-032.
+  await addPre032ByteSize(admin);
 });
 
 beforeEach(() => resetRepairMemory_TEST_ONLY());
@@ -284,10 +291,13 @@ it('action_runs: runs from before keep their keys as legacy; no new row is legac
 });
 
 it('the gateway starts on the upgraded database: legacy receipt served, legacy key still idempotent, new keys too', async () => {
-  // This gateway also needs 029 (the audit key registry; startGateway registers the ring's ids as the owner) and 030.
+  // This gateway also needs 029 (the audit key registry; startGateway registers the ring's ids as the owner),
+  // 030, 031 and 032 (size limits: byte_size added over the rows written before it).
+  await dropPre032ByteSize(admin);
   await applyMigration(admin, '029');
   await applyMigration(admin, '030');
   await applyMigration(admin, '031');
+  await applyMigration(admin, '032');
   const gw = await startGateway('m28-new', gatewayEnv());
   try {
     const call = async (method: string, path: string, token: string, body?: object) => {

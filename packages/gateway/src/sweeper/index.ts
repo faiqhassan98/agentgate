@@ -31,7 +31,7 @@ async function sweepIds(
   const idx = config.runIndex;
   if (!idx) return walk();
   await idx.freshen();
-  const c = idx.sweepCandidates(job, config.executingStaleSeconds);
+  const c = await idx.sweepCandidates(job, config.executingStaleSeconds);
   return idx.firstBuild ? [...new Set([...c, ...await walk()])] : c;
 }
 

@@ -26,6 +26,7 @@ import type { PoolClient } from 'pg';
 import { CLI_POOL_OPTIONS, isUnavailableError, withClient } from '../db/pool';
 import { pinnedConnection } from '../db/session';
 import { ringProblem } from '../audit/keyRegistry';
+import { schemaProblem } from '../db/sizeLimits';
 import type { KeyRing } from '../config';
 import { GENESIS_HASH, isoOrNull, UNREADABLE_TIME } from '../audit/chain';
 import { appendAuditEvent } from '../audit/writer';
@@ -428,7 +429,7 @@ async function main(): Promise<void> {
     await withClient(pool, async (client: PoolClient) => {
       connected = true;
       // A wrong value for a registered id would write identity events nothing can verify (migration 031).
-      const problem = keyRing === null ? null : await ringProblem(client, keyRing);
+      const problem = keyRing === null ? await schemaProblem(client) : await ringProblem(client, keyRing);
       if (problem !== null) throw new RingRefused(problem);
       switch (parsed.cmd) {
         case 'create':

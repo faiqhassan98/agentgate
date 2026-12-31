@@ -498,13 +498,15 @@ export class RunIndex {
   }
 
   /**
-   * Runs a sweeper job may act on (SQL decides, with database time). Times are
-   * compared with this machine's clock with a wide margin (CLOCK_MARGIN_MS), so a
-   * clock difference only sends a few more ids.
+   * Runs a sweeper job may act on. SQL decides, with database time; this only picks
+   * the ids to send. "Now" is the database's clock (one query), never this machine's,
+   * and SWEEP_MARGIN_MS more is sent, for hints read before a row's last change.
    */
-  sweepCandidates(job: 'expiry' | 'never_claimed' | 'stale_executing', staleSeconds = 0): string[] {
-    const nowUs = Date.now() * 1000;
-    const margin = CLOCK_MARGIN_MS * 1000;
+  async sweepCandidates(job: 'expiry' | 'never_claimed' | 'stale_executing', staleSeconds = 0): Promise<string[]> {
+    const { rows } = await this.pool.query<{ us: string }>(
+      'SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint AS us');
+    const nowUs = Number(rows[0]!.us);
+    const margin = SWEEP_MARGIN_MS * 1000;
     if (job === 'expiry') return this.store.select('pending_approval', { field: 'ttl', atMostUs: nowUs + margin });
     return this.store.select('executing', {
       claimed: job === 'stale_executing', field: 'updated', atMostUs: nowUs - staleSeconds * 1_000_000 + margin,
@@ -512,5 +514,5 @@ export class RunIndex {
   }
 }
 
-/** How far this machine's clock may be from the database's before a sweep misses a run (SQL decides). */
-export const CLOCK_MARGIN_MS = 10 * 60_000;
+/** Extra time a sweep looks ahead in the hints (SQL decides; this only sends a few more ids). */
+export const SWEEP_MARGIN_MS = 10 * 60_000;
