@@ -43,6 +43,7 @@ import { pinnedConnection } from '../db/session';
 import { keyCheckValue } from '../audit/keyRegistry';
 import { chainedEventFromRow, eventHashProblem } from '../audit/chain';
 import type { EventRow } from '../audit/proof';
+import { eventColumns } from '../db/sizeLimits';
 
 export const USAGE = 'Usage: register-audit-keys [--retire <key id>] [--override-unverified <key id>]...\n' +
   'Needs DATABASE_ADMIN_URL (the database owner) and the gateway\'s AUDIT_HMAC_KEYS / AUDIT_HMAC_ACTIVE_KEY_ID.';
@@ -116,7 +117,7 @@ export async function registerAuditKeys(
           continue;
         }
         const { rows: first } = await c.query<EventRow>(
-          'SELECT * FROM audit_events WHERE hmac_key_id = $1 ORDER BY seq_no LIMIT 1', [r.key_id]);
+          `SELECT ${eventColumns()} FROM audit_events WHERE hmac_key_id = $1 ORDER BY seq_no LIMIT 1`, [r.key_id]);
         const e = first[0];
         if (e !== undefined && eventHashProblem(chainedEventFromRow(e), ring) !== null) {
           if (!override.has(r.key_id)) {

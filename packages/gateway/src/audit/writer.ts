@@ -7,6 +7,9 @@ import { alertOnce } from './alerts';
 type EventRow = Parameters<typeof chainedEventFromRow>[0];
 import { assertJsonbSafe } from './jsonbSafe';
 import { SafeMessageError } from '../logging/safeError';
+import { eventColumns } from '../db/sizeLimits';
+import { loadEvents } from './eventReads';
+import { noteWritten } from '../runIndex/localEvents';
 
 /**
  * How far ahead of DB time a new event may be stamped to keep created_at
@@ -94,7 +97,7 @@ export async function batchFlush(
   } else {
     // Production path: DB time, read with the lock held, and the head event (if any).
     const { rows: t } = await client.query<EventRow & { db_now: Date }>(
-      `SELECT clock_timestamp() AS db_now, e.*
+      `SELECT clock_timestamp() AS db_now, ${eventColumns('e')}
          FROM (SELECT 1) one LEFT JOIN audit_events e ON e.seq_no = $1::bigint`,
       [headRow.seq_no],
     );
@@ -136,6 +139,8 @@ export async function batchFlush(
 
   // The database moves the head to the last row (trigger audit_events_append).
   await client.query(`INSERT INTO audit_events ${cols} VALUES ${ph}`, vals);
+  // The run index applies them once they are stored (src/runIndex/localEvents.ts).
+  noteWritten(events);
 
   return events;
 }
@@ -157,7 +162,8 @@ export async function appendAuditEvent(
   return events[0]!;
 }
 
+/** The whole chain, in seq order (loaded in bounded queries; for tests and small chains). */
 export async function loadChain(client: PoolClient): Promise<ChainedEvent[]> {
-  const { rows } = await client.query('SELECT * FROM audit_events ORDER BY seq_no');
+  const rows = await loadEvents<EventRow>(client, 'true', []);
   return rows.map(chainedEventFromRow);
 }

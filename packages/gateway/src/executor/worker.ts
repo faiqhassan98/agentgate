@@ -20,7 +20,9 @@ import { ReasonCode } from '@gateway/errors/codes';
 import { appendAuditEvent } from '@gateway/audit/writer';
 import { executionClaimTag } from '@gateway/audit/tags';
 import { walkVerified } from '@gateway/audit/proposals';
-import { attempt, proveExecution, RUN_ROW_COLUMNS, type ProofCheck, type RunRow } from '@gateway/audit/proof';
+import type { RunIndex } from '@gateway/runIndex';
+import { attempt, proveExecution, runRowColumns, type ProofCheck, type RunRow } from '@gateway/audit/proof';
+import { boundedCiphertext, boundedPayloadKeyId } from '@gateway/db/sizeLimits';
 
 export interface ExecutorConfig {
   payloadKeys: GatewayConfig['payloadKeys'];
@@ -34,6 +36,8 @@ export interface ExecutorConfig {
   approverId: string;
   /** An approval or auto-allow older than this (DB time from its audit event) is not executed. */
   executionWindowSecs: number;
+  /** The gateway's run index (src/runIndex): where to look for work. Without one, the walk (CLIs, tests). */
+  runIndex?: RunIndex;
 }
 
 /**
@@ -80,6 +84,21 @@ const BREAKER_ALLOW = `(cb.tool_name IS NULL OR NOT ${breakerBlocksSql('cb', 'cl
 export interface Eligible { approved: string[]; executing: string[] }
 
 export async function eligibleRuns(pool: Pool, config: ExecutorConfig, want: number): Promise<Eligible> {
+  const idx = config.runIndex;
+  if (idx) {
+    // The index's hints (this instance's own committed changes applied first). findOne
+    // still selects by the row's state, and the proof decides.
+    await idx.freshen();
+    const c = idx.executorCandidates();
+    if (!idx.firstBuild) return c;
+    // Until the first build is done: the ids found so far plus the walk.
+    const w = await walkEligible(pool, config, want);
+    return { approved: [...new Set([...c.approved, ...w.approved])], executing: [...new Set([...c.executing, ...w.executing])] };
+  }
+  return walkEligible(pool, config, want);
+}
+
+async function walkEligible(pool: Pool, config: ExecutorConfig, want: number): Promise<Eligible> {
   const keys = config.auditHmacKeys;
   const [approved, executing] = await Promise.all([
     walkVerified(pool, keys, 'approved', '', [], want, { site: 'executor' }),
@@ -98,9 +117,8 @@ async function findOne(
   resetSecs: number,
 ): Promise<LockedRow | null> {
   if (ids.length === 0) return null;
-  const cols = RUN_ROW_COLUMNS.split(', ').map(c => `ar.${c}`).join(', ');
   const { rows } = await client.query<LockedRow>(
-    `SELECT ${cols}, ar.current_state, ar.approved_by, ar.payload_encrypted, ar.payload_key_id
+    `SELECT ${runRowColumns('ar')}, ar.current_state, ar.approved_by, ${boundedCiphertext('ar')}, ${boundedPayloadKeyId('ar')}
      FROM action_runs ar
      LEFT JOIN circuit_breaker cb ON cb.tool_name = ar.tool_name
      WHERE ar.current_state = $1

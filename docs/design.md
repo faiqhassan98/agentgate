@@ -58,7 +58,11 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
     the agent's verified `proposed` event, not the row (029). The database sets a run's
     `created_at`, caps its TTL and refuses future `updated_at` (029). Runs with no verified
     `proposed` event are left out of the run lists, never claimed by the executor and never
-    swept (`src/audit/proposals.ts`). The audit key ids the gateway may use are listed in
+    swept (`src/audit/proposals.ts`). The executor, the sweeper and the pending and
+    outcome_unknown lists find genuine runs through a per-instance run index (`src/runIndex`), so
+    no number of junk rows hides them; the index is only a hint: the row's state and the full
+    proof still decide every action. The database bounds the size of what the login can write to
+    audit events and run columns, and every batched read of them is bounded by bytes (032). The audit key ids the gateway may use are listed in
     `audit_key_registry`, which only the database owner can write; the gateway refuses to start
     if a listed id is missing from its ring; retired ids stay listed, marked (030). Each listed
     id has a check value (an HMAC of a fixed text and the id, set once its earliest event
@@ -71,7 +75,7 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
     the breaker and rate tables): docs/operations.md, "If the gateway's database login is
     compromised".
 
-## 3. Data model (`migrations/`, 001–031)
+## 3. Data model (`migrations/`, 001–032)
 
 - `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
   The idempotency key is unique per (actor, key, `idem_tag`): the tag is an HMAC the gateway
@@ -79,7 +83,9 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
   028 are tagged `legacy`. Since 029 the database sets `created_at` (and the first `updated_at`)
   itself, refuses a TTL more than 7 days after `created_at`, and refuses an `updated_at` in the
   future. A partial index on `ttl_expires_at WHERE current_state = 'pending_approval'` serves the approval queue. (The `pending_approval` table was dropped in migration 015 — it was only written, never read, and could only drift.)
-- `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`.
+- `audit_events` — append-only, HMAC-chained, `seq_no` from `audit_chain_head`. `byte_size`
+  (032), stored and computed by the database: the size of the variable columns, at most 16 MiB
+  for new rows (older rows over it are kept and read without those columns, as junk).
 - `audit_key_registry` (029) — the audit HMAC key ids that are genuine. Only the database owner
   writes it (`register-audit-keys`, `npm run migrate`); an id that was never registered protects
   nothing. A retired id stays, with `retired_at` set (030). `check_value` (031): an HMAC under the
@@ -102,6 +108,10 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
 - `quorum_votes` (022) — one row per approver vote on a tier-3 run. An index only: quorum is
   counted from verified `quorum_vote` audit events.
 - Run results (024) — encrypted tool output and sanitized failure details as columns on `action_runs`.
+- Size limits (032, `NOT VALID`: rows already stored are kept) on the run and vote columns the
+  login can write: catalog version, key ids, approver id and payload hash 128 bytes, encrypted
+  payload 4 MiB, execution result 16 MiB. `repair_oversized_run_columns` (owner only) puts a
+  genuine run's oversized mutable columns back within them.
 
 GDPR: retention job deletes `action_runs` only. `audit_events` is never deleted; if erasure is legally
 required, pseudonymise `actor_id`. README states this is a technical hook, not legal compliance.
@@ -321,3 +331,8 @@ The chain-head row lock (`SELECT FOR UPDATE` on `audit_chain_head`) is the throu
 ceiling — every audit write serializes through it. Planned levers: larger flush batches
 (batch multiple events per lock acquisition), and hash_version 2 sharding (multiple chain
 heads, one per shard). Neither is implemented in v0.1.
+
+Run index (`src/runIndex`, docs/operations.md "The run index"): each instance holds the genuine
+runs in working states in memory (21.5–23.3 MB per 100k measured), built at startup and kept current
+by following the audit chain, its own committed changes and a row refresh
+(`RUN_INDEX_REFRESH_MS`). Its cost grows with genuine working runs, not with junk rows.

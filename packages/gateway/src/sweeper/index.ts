@@ -7,6 +7,7 @@ import { ReasonCode } from '../errors/codes';
 import { logger } from '../logger';
 import { repairMissingReceipts, type RepairContext } from '../receipt/repair';
 import { walkVerified } from '../audit/proposals';
+import type { RunIndex } from '../runIndex';
 
 export interface SweeperConfig {
   sweeperIntervalMs: number;
@@ -15,6 +16,23 @@ export interface SweeperConfig {
   retentionDays: number;
   /** When set (receipt signing on), each cycle also signs the receipts missing for provable decisions. */
   receiptRepair?: RepairContext;
+  /** The gateway's run index (src/runIndex): where to look for runs. Without one, the walk (tests). */
+  runIndex?: RunIndex;
+}
+
+/**
+ * The ids a sweep job looks at: the run index's hints (SQL then selects by the row's
+ * state and times, with database time), or the walk without an index. Until the
+ * index's first build is done: the ids found so far plus the walk.
+ */
+async function sweepIds(
+  config: SweeperConfig & RepoConfig, job: 'expiry' | 'never_claimed' | 'stale_executing', walk: () => Promise<string[]>,
+): Promise<string[]> {
+  const idx = config.runIndex;
+  if (!idx) return walk();
+  await idx.freshen();
+  const c = idx.sweepCandidates(job, config.executingStaleSeconds);
+  return idx.firstBuild ? [...new Set([...c, ...await walk()])] : c;
 }
 
 export interface Sweeper {
@@ -191,8 +209,8 @@ export async function sweepExpiredApprovals(
   let ids: string[] | undefined;
   return sweepRows(pool, config.sweeperBatchSize, isStopping, 'expire_run',
     async (client, failedIds) => {
-      ids ??= await walkVerified(client, config.auditHmacKeys, 'pending_approval', 'AND ttl_expires_at <= clock_timestamp()', [],
-        config.sweeperBatchSize, { site: 'expiry_sweeper' });
+      ids ??= await sweepIds(config, 'expiry', () => walkVerified(client, config.auditHmacKeys, 'pending_approval',
+        'AND ttl_expires_at <= clock_timestamp()', [], config.sweeperBatchSize, { site: 'expiry_sweeper' }));
       if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
@@ -227,9 +245,9 @@ export async function sweepNeverClaimed(
   let ids: string[] | undefined;
   return sweepRows(pool, config.sweeperBatchSize, isStopping, 'not_executed_run',
     async (client, failedIds) => {
-      ids ??= await walkVerified(client, config.auditHmacKeys, 'executing',
+      ids ??= await sweepIds(config, 'never_claimed', () => walkVerified(client, config.auditHmacKeys, 'executing',
         'AND execution_claimed_at IS NULL AND updated_at <= clock_timestamp() - make_interval(secs => $3)', [config.executingStaleSeconds],
-        config.sweeperBatchSize, { site: 'stale_sweeper' });
+        config.sweeperBatchSize, { site: 'stale_sweeper' }));
       if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs
@@ -265,9 +283,9 @@ export async function sweepStaleExecuting(
   let ids: string[] | undefined;
   return sweepRows(pool, config.sweeperBatchSize, isStopping, 'mark_stale_run',
     async (client, failedIds) => {
-      ids ??= await walkVerified(client, config.auditHmacKeys, 'executing',
+      ids ??= await sweepIds(config, 'stale_executing', () => walkVerified(client, config.auditHmacKeys, 'executing',
         'AND execution_claimed_at IS NOT NULL AND updated_at <= clock_timestamp() - make_interval(secs => $3)', [config.executingStaleSeconds],
-        config.sweeperBatchSize, { site: 'stale_sweeper' });
+        config.sweeperBatchSize, { site: 'stale_sweeper' }));
       if (ids.length === 0) return null;
       const { rows } = await client.query<{ id: string }>(
         `SELECT id FROM action_runs

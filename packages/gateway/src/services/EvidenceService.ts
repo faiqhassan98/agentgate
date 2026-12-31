@@ -16,6 +16,8 @@ import { chainedEventFromRow, eventHashProblem, isoOrNull, UNREADABLE_TIME } fro
 import { UnverifiedAlerts } from '../audit/alerts';
 import { SafeMessageError } from '../logging/safeError';
 import { ServiceUnavailableError, withClient } from '../db/pool';
+import { loadEvents } from '../audit/eventReads';
+import { boundedExecutionResult } from '../db/sizeLimits';
 
 // ---------------------------------------------------------------------------
 // Bundle types (exported for CLI and route use)
@@ -127,7 +129,7 @@ interface RunDbRow extends ViewRow {
   execution_result: unknown | null;
 }
 
-const RUN_COLUMNS = `${VIEW_ROW_COLUMNS}, execution_result`;
+const RUN_COLUMNS = `${VIEW_ROW_COLUMNS}, ${boundedExecutionResult()}`;
 
 /** SELECT * from audit_events, as node-postgres returns it. */
 type AuditEventDbRow = Parameters<typeof chainedEventFromRow>[0] & { action_run_id: string };
@@ -213,16 +215,8 @@ async function fetchAuditEvents(
   auditKeys: KeyRing<string>,
 ): Promise<Map<string, RunWindow>> {
   if (runIds.length === 0) return new Map();
-  const ph = runIds.map((_, i) => `$${i + 1}`).join(',');
-
-  // Step 1: get own events to establish per-run seq_no ranges
-  const { rows: ownRows } = await pool.query<AuditEventDbRow>(
-    `SELECT *
-     FROM audit_events
-     WHERE action_run_id = ANY(ARRAY[${ph}]::uuid[])
-     ORDER BY seq_no ASC`,
-    runIds,
-  );
+  // Step 1: get own events to establish per-run seq_no ranges (bounded reads, migration 032)
+  const ownRows = await loadEvents<AuditEventDbRow>(pool, 'action_run_id = ANY($1::uuid[])', [runIds]);
 
   const rangeByRun = new Map<string, { min: number; max: number; ownSeqNos: number[]; own: ChainedEvent[] }>();
   for (const r of ownRows) {
@@ -266,13 +260,7 @@ async function fetchAuditEvents(
     conditions.push(`(seq_no BETWEEN $${params.length - 1} AND $${params.length})`);
   }
 
-  const { rows: windowRows } = await pool.query<AuditEventDbRow>(
-    `SELECT *
-     FROM audit_events
-     WHERE ${conditions.join(' OR ')}
-     ORDER BY seq_no ASC`,
-    params,
-  );
+  const windowRows = await loadEvents<AuditEventDbRow>(pool, `(${conditions.join(' OR ')})`, params);
 
   // Reported per export: the first few one by one, the rest as one count.
   const alerts = new UnverifiedAlerts('evidence_export');

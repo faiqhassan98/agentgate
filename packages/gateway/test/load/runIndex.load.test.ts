@@ -1,0 +1,378 @@
+/**
+ * Run index load test (npm run test:load). Separate from the integration tests:
+ * it needs a disk-backed throwaway database in LOAD_DATABASE_URL (test/load/loadDb.ts)
+ * and takes a long time. Targets (docs/operations.md, "Run index load test"):
+ *
+ *   startup, 1M junk rows (and 1M junk proposed events)   <= 90 s
+ *   startup, no junk                                       <= 10 s
+ *   memory                                                 <= 25 MB per 100k entries
+ *   follow 1M junk proposed events                         <= 75 s
+ *   idle executor poll (10k indexed runs)                  <= 5 ms   (p95)
+ *   queue page 1, cold hidden count (10k indexed runs)     <= 100 ms (p95)
+ *   recover-runs dry run / apply (1M junk rows)            <= 5 min / <= 10 min
+ *   at 100k indexed runs: executor and queue reported (with the in-memory sort)
+ *
+ * LOAD_GENUINE (default 10000) and LOAD_JUNK (default 1000000) change the sizes
+ * (LOAD_SKIP_100K=1 leaves out the 100k step);
+ * LOAD_REPORT=<file> also writes the measurements as JSON.
+ */
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { Pool } from 'pg';
+import request from 'supertest';
+import { resetAndMigrate } from '../helpers/migrate';
+import { seedRunTx } from '../helpers/seedRuns';
+import { junkEvents, junkProposal, junkRuns, type JunkRun } from '../helpers/junk';
+import { assertDisposableLoadDb, loadDatabaseUrl } from './loadDb';
+import { loadConfig, type GatewayConfig } from '@gateway/config';
+import { createApp } from '@gateway/app';
+import { loadCatalog } from '@gateway/tools/catalog';
+import type { ToolCatalog } from '@gateway/tools/registry';
+import { eligibleRuns, type ExecutorConfig } from '@gateway/executor/worker';
+import { RunIndex } from '@gateway/runIndex';
+import { IndexStore } from '@gateway/runIndex/store';
+import { setLocalEventSink } from '@gateway/runIndex/localEvents';
+import { resetHiddenCounts_TEST_ONLY, type QueueTiming } from '@gateway/routes/runs';
+import { readFileSync } from 'node:fs';
+import { recoverRuns } from '@gateway/cli/recover-runs';
+import { registerAuditKeys } from '@gateway/cli/register-audit-keys';
+
+jest.setTimeout(4 * 3_600_000);
+
+const DB_URL = loadDatabaseUrl();
+const N_GENUINE = Number(process.env['LOAD_GENUINE'] ?? 10_000);
+const N_JUNK = Number(process.env['LOAD_JUNK'] ?? 1_000_000);
+const AT_100K = 100_000;
+/** LOAD_SKIP_100K=1: leave out the 100k step (a quick run of the suite itself). */
+const SKIP_100K = process.env['LOAD_SKIP_100K'] === '1';
+const APP_PW = 'load-app-pw-not-a-secret';
+const AGENT = 'load-agent';
+const APPROVER = 'load-approver';
+const APPROVER_TOKEN = 'load-approver-token-that-is-32-ch!!';
+
+const report: Record<string, unknown> = { genuine: N_GENUINE, junk: N_JUNK };
+const note = (key: string, value: unknown) => {
+  report[key] = value;
+  process.stdout.write(`[load] ${key}: ${JSON.stringify(value)}\n`);
+};
+
+let admin: Pool;
+let app: Pool;
+let config: GatewayConfig;
+let catalog: ToolCatalog;
+const indexes: RunIndex[] = [];
+
+function loadTestConfig(): GatewayConfig {
+  const saved = { ...process.env };
+  Object.assign(process.env, {
+    DATABASE_URL: DB_URL, AGENT_ID: AGENT, AGENT_TOKEN: 'load-agent-token-that-is-32-chars!!',
+    APPROVER_ID: APPROVER, APPROVER_TOKEN, AUDIT_HMAC_KEYS: 'k1:load-audit-key-that-is-32-chars-ok!',
+    AUDIT_HMAC_ACTIVE_KEY_ID: 'k1', PAYLOAD_KEYS: `k1:${'9'.repeat(64)}`, PAYLOAD_ACTIVE_KEY_ID: 'k1',
+    REDACTION_HMAC_KEY: 'load-redaction-key-that-32-chars!!', EXECUTOR_ENABLED: 'false',
+    // The per-actor throttle would answer 429 to a test polling this fast; it is not what is measured.
+    RATE_BUCKET_CAPACITY: '1000000', RATE_REFILL_PER_SEC: '1000000',
+  });
+  delete process.env['IDENTITY_TABLE_MODE'];
+  try { return { ...loadConfig(), catalogVersion: 'cat-v1' }; } finally { process.env = saved; }
+}
+
+const execConfig = (runIndex: RunIndex): ExecutorConfig => ({
+  payloadKeys: config.payloadKeys, auditHmacKeys: config.auditHmacKeys, redactionHmacKey: config.redactionHmacKey,
+  retentionDays: config.retentionDays, circuitBreakerResetSecs: config.circuitBreakerResetSecs,
+  resultRetentionHours: config.resultRetentionHours, identityMode: config.identityMode,
+  approverId: config.approverId, executionWindowSecs: config.executionWindowSecs, runIndex,
+});
+
+function newIndex(opts: Partial<ConstructorParameters<typeof RunIndex>[1]> = {}): RunIndex {
+  const idx = new RunIndex(app, { keys: config.auditHmacKeys, warnEntries: 10_000_000, refreshMs: 5000, ...opts });
+  indexes.push(idx);
+  return idx;
+}
+
+async function until(cond: () => boolean | Promise<boolean>, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise(r => setTimeout(r, 20));
+  }
+}
+
+async function stopIndexes(): Promise<void> {
+  for (const i of indexes.splice(0)) await i.stop();
+  setLocalEventSink(null);
+}
+
+/** Genuine pending runs, `n` of them, 500 per transaction (one audit append each, as the gateway writes them). */
+async function seedGenuine(n: number): Promise<void> {
+  setLocalEventSink(null);
+  const t0 = performance.now();
+  for (let done = 0; done < n;) {
+    const c = await admin.connect();
+    try {
+      await c.query('BEGIN');
+      const k = Math.min(500, n - done);
+      for (let i = 0; i < k; i++) {
+        await seedRunTx(c, config, {
+          state: 'pending_approval', toolName: 'test_read', actionClass: 'read', riskTier: 1, actorId: AGENT,
+          approvedBy: APPROVER, payload: { q: randomUUID() },
+        });
+      }
+      await c.query('COMMIT');
+      done += k;
+    } catch (err) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally { c.release(); }
+  }
+  process.stdout.write(`[load] seeded ${n} genuine runs in ${Math.round(performance.now() - t0)} ms\n`);
+}
+
+function stats(xs: number[]): { p50: number; p95: number; max: number; n: number } {
+  const s = [...xs].sort((a, b) => a - b);
+  const at = (q: number) => Math.round(s[Math.min(s.length - 1, Math.floor(q * s.length))]! * 100) / 100;
+  return { p50: at(0.5), p95: at(0.95), max: Math.round(s[s.length - 1]! * 100) / 100, n: s.length };
+}
+
+async function time<T>(fn: () => Promise<T>): Promise<[number, T]> {
+  const t0 = performance.now();
+  const v = await fn();
+  return [performance.now() - t0, v];
+}
+
+/** Idle executor polls (nothing approved): eligibleRuns as the executor calls it. */
+async function executorIdle(idx: RunIndex, n = 300): Promise<ReturnType<typeof stats>> {
+  const cfg = execConfig(idx);
+  for (let i = 0; i < 20; i++) await eligibleRuns(app, cfg, 6);
+  const xs: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const [ms, e] = await time(() => eligibleRuns(app, cfg, 6));
+    expect(e.approved.length + e.executing.length).toBe(0);
+    xs.push(ms);
+  }
+  return stats(xs);
+}
+
+type Stats = ReturnType<typeof stats>;
+interface QueueResult { total: Stats; steps: Record<keyof QueueTiming, Stats> }
+
+/**
+ * GET /runs?state=pending_approval page 1, each with a cold hidden count (the 10 s cache is
+ * cleared before every request), with the gateway's own time per step (QueueTiming).
+ */
+async function queuePolls(idx: RunIndex, n = 100): Promise<QueueResult> {
+  const timings: QueueTiming[] = [];
+  const http = createApp(config, app, catalog, undefined, undefined, undefined, { runIndex: idx, onQueueTiming: t => timings.push(t) });
+  const get = () => request(http).get('/runs?state=pending_approval&limit=25').set('Authorization', `Bearer ${APPROVER_TOKEN}`);
+  for (let i = 0; i < 5; i++) { resetHiddenCounts_TEST_ONLY(); await get(); }
+  timings.length = 0;
+  const xs: number[] = [];
+  for (let i = 0; i < n; i++) {
+    resetHiddenCounts_TEST_ONLY();
+    const [ms, res] = await time(async () => get());
+    expect(res.status).toBe(200);
+    expect(res.body.runs).toHaveLength(25);
+    expect(res.body.runs.every((r: { verified: boolean }) => r.verified)).toBe(true);
+    expect(res.body.incomplete).toBe(false);
+    xs.push(ms);
+  }
+  http.stop();
+  expect(timings).toHaveLength(n);
+  const keys = Object.keys(timings[0]!) as Array<keyof QueueTiming>;
+  const steps = Object.fromEntries(keys.map(k => [k, stats(timings.map(t => t[k]))])) as Record<keyof QueueTiming, Stats>;
+  return { total: stats(xs), steps };
+}
+
+/** When the flood of junk rows began (database time). */
+let floodStart: string | null = null;
+
+/** Whether any vacuum (auto or manual) has run on action_runs since the flood began, and whether autovacuum is on for it. */
+async function vacuumState(): Promise<{ vacuumedSinceFlood: boolean; autovacuum_enabled: boolean }> {
+  const { rows } = await admin.query<{ vacuumed: boolean; reloptions: string[] | null }>(
+    `SELECT (greatest(s.last_autovacuum, s.last_vacuum) >= $1::timestamptz) IS TRUE AS vacuumed, c.reloptions
+       FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = s.relid WHERE s.relname = 'action_runs'`, [floodStart]);
+  return { vacuumedSinceFlood: rows[0]!.vacuumed, autovacuum_enabled: !(rows[0]!.reloptions ?? []).includes('autovacuum_enabled=false') };
+}
+
+/** The in-memory part of a queue page: choosing the first page's keys among every entry. */
+function topKStats(idx: RunIndex, n = 200): ReturnType<typeof stats> {
+  const xs: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const t0 = performance.now();
+    idx.store.topK('pending_approval', 'created_at_asc', null, 31);
+    xs.push(performance.now() - t0);
+  }
+  return stats(xs);
+}
+
+beforeAll(async () => {
+  await assertDisposableLoadDb(DB_URL);
+  admin = new Pool({ connectionString: DB_URL, max: 6 });
+  config = loadTestConfig();
+  catalog = loadCatalog(join(__dirname, '..', 'fixtures', 'tools.json')).catalog;
+  await resetAndMigrate(admin);
+  await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
+  const u = new URL(DB_URL);
+  app = new Pool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 10 });
+  await seedGenuine(N_GENUINE);
+  await registerAuditKeys(admin, config.auditHmacKeys); // as migrate does: recover-runs needs it
+});
+
+afterAll(async () => {
+  await stopIndexes();
+  await app?.end().catch(() => undefined);
+  await admin?.end();
+  if (process.env['LOAD_REPORT']) writeFileSync(process.env['LOAD_REPORT'], JSON.stringify(report, null, 2));
+  process.stdout.write(`[load] report ${JSON.stringify(report)}\n`);
+});
+
+describe('run index under load', () => {
+  let main: RunIndex;
+  let junk: JunkRun[] = [];
+
+  it(`startup without junk (${N_GENUINE} genuine pending runs): <= 10 s`, async () => {
+    const idx = newIndex();
+    const t0 = performance.now();
+    idx.start();
+    await until(() => idx.indexState === 'ready', 120_000);
+    const ms = performance.now() - t0;
+    note('startup_no_junk_ms', Math.round(ms));
+    expect(idx.store.size).toBe(N_GENUINE);
+    await stopIndexes();
+    expect(ms).toBeLessThanOrEqual(10_000);
+  });
+
+  it(`follow ${N_JUNK} junk proposed events: <= 75 s`, async () => {
+    const idx = newIndex({ followIntervalMs: 3_600_000 }); // followed by hand below
+    idx.start();
+    await until(() => idx.indexState === 'ready', 120_000);
+    // The flooded rows are measured before autovacuum reaches them (queue test below), then after VACUUM.
+    await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
+    floodStart = (await admin.query<{ t: string }>('SELECT clock_timestamp()::text AS t')).rows[0]!.t;
+    // Junk rows (pending, ids the login picked to sort first) and a junk proposed event for each.
+    const t0 = performance.now();
+    for (let done = 0; done < N_JUNK; done += 100_000) {
+      const part = await junkRuns(app, Math.min(100_000, N_JUNK - done), { state: 'pending_approval', idPrefix: (1 + done / 100_000).toString(16).padStart(8, '0') });
+      await junkEvents(app, part.map(j => junkProposal(j)));
+      junk = junk.concat(part);
+    }
+    process.stdout.write(`[load] wrote ${N_JUNK} junk rows and events in ${Math.round(performance.now() - t0)} ms\n`);
+    const { rows: sz } = await admin.query<{ events: string; runs: string }>(
+      `SELECT pg_size_pretty(pg_total_relation_size('audit_events')) AS events, pg_size_pretty(pg_total_relation_size('action_runs')) AS runs`);
+    note('table_sizes', sz[0]);
+    const [ms] = await time(async () => { while (!(await idx.catchUp(10_000))) { /* next round */ } });
+    note('follow_junk_events_ms', Math.round(ms));
+    expect(idx.status().behindEvents).toBe(0);
+    expect(idx.store.size).toBe(N_GENUINE);
+    await stopIndexes();
+    expect(ms).toBeLessThanOrEqual(75_000);
+  });
+
+  it(`migration 032 at ${N_JUNK} junk events: rewrite time (reported)`, async () => {
+    // Undo 032, then apply the migration file as npm run migrate does (no gateway connected).
+    await stopIndexes();
+    await admin.query(`ALTER TABLE audit_events DROP CONSTRAINT chk_audit_events_byte_size;
+      ALTER TABLE audit_events DROP COLUMN byte_size;
+      ALTER TABLE action_runs DROP CONSTRAINT chk_action_runs_catalog_version_size, DROP CONSTRAINT chk_action_runs_key_id_size,
+        DROP CONSTRAINT chk_action_runs_payload_size, DROP CONSTRAINT chk_action_runs_execution_result_size;
+      ALTER TABLE quorum_votes DROP CONSTRAINT chk_quorum_votes_size;
+      DROP FUNCTION repair_oversized_run_columns(uuid, text);`);
+    const { rows: before } = await admin.query<{ events: string; bytes: string; n: string }>(
+      `SELECT pg_size_pretty(pg_total_relation_size('audit_events')) AS events, pg_total_relation_size('audit_events') AS bytes,
+              (SELECT count(*) FROM audit_events) AS n`);
+    const sql = readFileSync(join(__dirname, '..', '..', '..', '..', 'migrations', '032_size_limits.sql'), 'utf8');
+    const c = await admin.connect();
+    try {
+      c.on('notice', () => undefined);
+      const [ms] = await time(() => c.query(sql));
+      note('migration_032', { ms: Math.round(ms), audit_events: Number(before[0]!.n), size_before: before[0]!.events });
+    } finally { c.release(); }
+    const { rows: after } = await admin.query<{ events: string }>(`SELECT pg_size_pretty(pg_total_relation_size('audit_events')) AS events`);
+    note('migration_032_size_after', after[0]!.events);
+  });
+
+  it(`startup with ${N_JUNK} junk rows and events: <= 90 s`, async () => {
+    main = newIndex();
+    const t0 = performance.now();
+    main.start();
+    await until(() => main.indexState === 'ready', 600_000);
+    const ms = performance.now() - t0;
+    note('startup_with_junk_ms', Math.round(ms));
+    expect(main.store.size).toBe(N_GENUINE);
+    expect(ms).toBeLessThanOrEqual(90_000);
+  });
+
+  it(`idle executor poll at ${N_GENUINE} indexed runs: p95 <= 5 ms`, async () => {
+    const s = await executorIdle(main);
+    note(`executor_idle_${N_GENUINE}`, s);
+    expect(s.p95).toBeLessThanOrEqual(5);
+  });
+
+  it(`queue page 1, cold hidden count, ${N_GENUINE} indexed runs, flooded rows not yet vacuumed: p95 <= 100 ms`, async () => {
+    expect(await vacuumState()).toEqual({ vacuumedSinceFlood: false, autovacuum_enabled: false });
+    const r = await queuePolls(main);
+    note(`queue_${N_GENUINE}_unvacuumed`, r);
+    expect(await vacuumState()).toMatchObject({ vacuumedSinceFlood: false });
+    expect(r.total.p95).toBeLessThanOrEqual(100);
+  });
+
+  it(`queue page 1, cold hidden count, ${N_GENUINE} indexed runs, after VACUUM: p95 <= 100 ms`, async () => {
+    await admin.query('VACUUM (ANALYZE) action_runs');
+    await admin.query('ALTER TABLE action_runs RESET (autovacuum_enabled)');
+    expect(await vacuumState()).toEqual({ vacuumedSinceFlood: true, autovacuum_enabled: true });
+    const r = await queuePolls(main);
+    note(`queue_${N_GENUINE}_vacuumed`, r);
+    note(`queue_topk_${N_GENUINE}`, topKStats(main));
+    expect(r.total.p95).toBeLessThanOrEqual(100);
+  });
+
+  it('memory: <= 25 MB per 100k entries', async () => {
+    const gc = (global as { gc?: () => void }).gc;
+    if (!gc) throw new Error('run with node --expose-gc (npm run test:load does)');
+    const mem = () => { gc(); gc(); const m = process.memoryUsage(); return m.heapUsed + m.arrayBuffers; };
+    const before = mem();
+    const store = new IndexStore({ warnEntries: Infinity });
+    {
+      // Ids and hints as the index gets them: from node-postgres (crypto.randomUUID strings are
+      // far larger in V8, about 470 bytes each, and would measure that instead).
+      const { rows } = await app.query<{ id: string; created_us: string }>(
+        `SELECT gen_random_uuid()::text AS id, (extract(epoch FROM clock_timestamp()) * 1000000)::bigint + g AS created_us
+           FROM generate_series(1, ${AT_100K}) g`);
+      for (const r of rows) {
+        const us = Number(r.created_us);
+        store.addFromRead(r.id, { state: 'pending_approval', claimed: false, createdUs: us, updatedUs: us, ttlUs: us + 86_400_000_000 }, store.nextStamp());
+      }
+    }
+    const mb = (mem() - before) / (1024 * 1024);
+    note('memory_mb_per_100k', Math.round(mb * 10) / 10);
+    expect(store.size).toBe(AT_100K);
+    expect(mb).toBeLessThanOrEqual(25);
+  });
+
+  it(`at ${AT_100K} indexed runs: executor and queue (reported)`, async () => {
+    if (N_GENUINE >= AT_100K || SKIP_100K) return;
+    await seedGenuine(AT_100K - N_GENUINE);
+    await until(async () => { await main.catchUp(10_000); return main.store.size >= AT_100K; }, 1_800_000);
+    note(`executor_idle_${AT_100K}`, await executorIdle(main));
+    note(`queue_${AT_100K}`, await queuePolls(main));
+    note(`queue_topk_${AT_100K}`, topKStats(main));
+  });
+
+  it(`recover-runs with ${N_JUNK} junk rows: dry run <= 5 min, apply <= 10 min`, async () => {
+    await stopIndexes();
+    await app.end(); // --apply refuses while the gateway's login is connected
+    const [dryMs, dry] = await time(() => recoverRuns(admin, config.auditHmacKeys, { apply: false }));
+    note('recover_runs_dry_ms', Math.round(dryMs));
+    expect(dry.junk).toBe(N_JUNK);
+    const [applyMs] = await time(() => recoverRuns(admin, config.auditHmacKeys, {
+      // The junk proposals name key k1 and don't verify: the dry run warns, the owner confirms.
+      apply: true, expectJunk: dry.junkFingerprint, allowFailedVerification: true,
+    }));
+    note('recover_runs_apply_ms', Math.round(applyMs));
+    const { rows } = await admin.query<{ n: string }>(`SELECT count(*) AS n FROM action_runs WHERE current_state = 'pending_approval'`);
+    expect(Number(rows[0]!.n)).toBe(SKIP_100K ? N_GENUINE : Math.max(N_GENUINE, AT_100K));
+    expect(dryMs).toBeLessThanOrEqual(5 * 60_000);
+    expect(applyMs).toBeLessThanOrEqual(10 * 60_000);
+  });
+});

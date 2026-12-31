@@ -7,10 +7,14 @@ import { resolveTarget } from '../tools/target';
 import type { KeyRing } from '../config';
 import { chainedEventFromRow, type ChainedEvent } from '../audit/chain';
 import {
-  attempt, ChainProof, loadBindingCutoff, PROOF_EVENT_TYPES, reportRowMismatch, reportUnproven, viewRun, VIEW_ROW_COLUMNS,
+  attempt, ChainProof, loadBindingCutoff, PROOF_EVENT_TYPES, reportRowMismatch, reportUnproven, viewRun, viewRowColumns,
   type EventRow, type Proof, type RunView, type ViewRow,
 } from '../audit/proof';
 import { checkProposals, WALK_MAX } from '../audit/proposals';
+import { loadEvents } from '../audit/eventReads';
+import type { RunIndex } from '../runIndex';
+import { indexedPage, QUEUE_HINT_COLUMNS, QUEUE_RETRIES, type QueueRow } from '../runIndex/queue';
+import { keyCompare, type QueueKey, type QueueSort } from '../runIndex/store';
 
 const VALID_STATES = new Set([
   'proposed', 'pending_approval', 'approved', 'executing',
@@ -48,10 +52,10 @@ function encodeCursor(created_at_pg: string, id: string): string {
 async function viewPage(pool: Pool, keys: KeyRing<string>, rows: ViewRow[]): Promise<Map<string, Proof<RunView>>> {
   const out = new Map<string, Proof<RunView>>();
   if (rows.length === 0) return out;
-  const [cutoff, { rows: evRows }] = await Promise.all([
+  const [cutoff, evRows] = await Promise.all([
     loadBindingCutoff(pool),
     // Only the event types a proof reads (a run can have any number of detail_viewed events).
-    pool.query<EventRow>('SELECT * FROM audit_events WHERE action_run_id = ANY($1::uuid[]) AND event_type = ANY($2::text[]) ORDER BY seq_no',
+    loadEvents<EventRow>(pool, 'action_run_id = ANY($1::uuid[]) AND event_type = ANY($2::text[])',
       [rows.map(r => r.id), PROOF_EVENT_TYPES]),
   ]);
   const byRun = new Map<string, ChainedEvent[]>();
@@ -92,13 +96,15 @@ const PAGE_WALK_CHUNK_MAX = 20_000;
 /** The count of hidden rows per state set is kept this long (many approvers poll the same list). */
 export const HIDDEN_COUNT_TTL_MS = 10_000;
 
-interface Walked { id: string; correlation_id: string; k: string }
+interface Walked { id: string; correlation_id: string; k: string; us: string | null }
 interface HiddenCount { hidden: number; exact: boolean; at: number }
 const hiddenCounts = new Map<string, HiddenCount>();
 /** Counts being computed, shared by concurrent requests for the same states. */
 const hiddenCountsInFlight = new Map<string, Promise<HiddenCount>>();
 /** Test-only. */
-export function resetHiddenCounts_TEST_ONLY(): void { hiddenCounts.clear(); hiddenCountsInFlight.clear(); }
+export function resetHiddenCounts_TEST_ONLY(): void {
+  hiddenCounts.clear(); hiddenCountsInFlight.clear(); rowCounts.clear(); rowCountsInFlight.clear();
+}
 const countKey = (states: string[]) => [...states].sort().join(',');
 
 /**
@@ -118,8 +124,53 @@ async function walkChunk(pool: Pool, states: string[], sort: string, cursor: Run
               WHERE current_state = $${params.length} ${cur} ORDER BY ${col} ${dir}, id ${dir} LIMIT ${n})`;
   });
   const { rows } = await pool.query<Walked>(
-    `SELECT id, correlation_id, k FROM (${branches.join(' UNION ALL ')}) w ORDER BY ts ${dir}, id ${dir} LIMIT ${n}`, params);
+    `SELECT id, correlation_id, k, ${usOf('ts')} AS us FROM (${branches.join(' UNION ALL ')}) w ORDER BY ts ${dir}, id ${dir} LIMIT ${n}`, params);
   return rows;
+}
+
+const usOf = (c: string) => `CASE WHEN isfinite(${c}) THEN (extract(epoch FROM ${c}) * 1000000)::bigint END`;
+
+interface WalkPage {
+  /** Up to limit + 1 runs with a verified proposal, in list order. */
+  picked: Walked[];
+  /** The last row checked (null: none). The list is known only up to here unless reachedEnd. */
+  last: Walked | null;
+  stoppedEarly: boolean;
+  reachedEnd: boolean;
+  junkSeen: number;
+  budgetLeft: number;
+}
+
+/** Walks the list in order (ids and sort keys), keeping rows with a verified proposal. */
+async function walkPage(pool: Pool, keys: KeyRing<string>, states: string[], sort: string, cursor: RunsCursor | null, limit: number): Promise<WalkPage> {
+  let budget = RUNS_CHECK_BUDGET;
+  const picked: Walked[] = [];
+  let last: Walked | null = null;
+  let at = cursor;
+  let size = PAGE_WALK_CHUNK;
+  let junkSeen = 0;
+  let reachedEnd = false;
+  let stoppedEarly = false;
+  for (;;) {
+    const chunk = await walkChunk(pool, states, sort, at, size);
+    if (chunk.length === 0) { reachedEnd = true; break; }
+    const { verdict, checked } = await checkProposals(pool, keys, chunk, { site: 'runs_list', budget });
+    budget -= checked;
+    let i = 0;
+    for (; i < chunk.length; i++) {
+      const r = chunk[i]!;
+      const v = verdict.get(r.id);
+      if (v === undefined) { stoppedEarly = true; break; }
+      last = r;
+      if (v) picked.push(r); else junkSeen++;
+      if (picked.length > limit) break;
+    }
+    if (stoppedEarly || picked.length > limit) break;
+    if (chunk.length < size) { reachedEnd = true; break; }
+    at = { created_at: chunk[chunk.length - 1]!.k, id: chunk[chunk.length - 1]!.id };
+    size = Math.min(size * 4, PAGE_WALK_CHUNK_MAX);
+  }
+  return { picked, last, stoppedEarly, reachedEnd, junkSeen, budgetLeft: Math.max(budget, 0) };
 }
 
 /** How many rows in `states` have no verified proposal (kept HIDDEN_COUNT_TTL_MS). */
@@ -152,11 +203,94 @@ async function countHidden(pool: Pool, keys: KeyRing<string>, states: string[], 
   return out;
 }
 
-export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<string>): express.Router {
+/**
+ * The lists served from the run index (src/runIndex): one state, exactly, and
+ * without include_unverified. Every other list (History) keeps the walk.
+ */
+export const INDEXED_LISTS: ReadonlySet<string> = new Set(['pending_approval', 'outcome_unknown']);
+
+/**
+ * The queue's hidden count stops counting rows at (entries hinted to the state +
+ * this): below it the count is exact, at it the response gives the lower bound,
+ * marked inexact ("N+"). So a request's cost grows with genuine runs, not junk.
+ */
+export const HIDDEN_COUNT_CAP_OVER_HINTED = 10_000;
+
+/**
+ * Rows in a state, counted up to `cap` (index-only), kept HIDDEN_COUNT_TTL_MS like the
+ * hidden counts, with one count in flight per state shared by concurrent requests.
+ * capped: the count reached `cap` (there may be more).
+ */
+interface RowCount { n: number; capped: boolean; at: number }
+const rowCounts = new Map<string, RowCount>();
+const rowCountsInFlight = new Map<string, Promise<RowCount>>();
+async function rowsInState(pool: Pool, state: string, cap: number): Promise<RowCount> {
+  const known = rowCounts.get(state);
+  if (known && performance.now() - known.at < HIDDEN_COUNT_TTL_MS) return known;
+  const running = rowCountsInFlight.get(state);
+  if (running) return running;
+  const p = pool.query<{ n: string }>(
+    `SELECT count(*) AS n FROM (SELECT 1 FROM action_runs WHERE current_state = $1 LIMIT $2) s`, [state, cap])
+    .then(({ rows }) => {
+      const n = Number(rows[0]?.n ?? 0);
+      const out = { n, capped: n >= cap, at: performance.now() };
+      rowCounts.set(state, out);
+      return out;
+    })
+    .finally(() => rowCountsInFlight.delete(state));
+  rowCountsInFlight.set(state, p);
+  return p;
+}
+
+/** A cursor's time as exact microseconds (PostgreSQL parses its own text). */
+async function cursorUs(pool: Pool, ts: string): Promise<number> {
+  const { rows } = await pool.query<{ us: string | null }>(
+    `SELECT CASE WHEN isfinite($1::timestamptz) THEN (extract(epoch FROM $1::timestamptz) * 1000000)::bigint END AS us`, [ts]);
+  const us = rows[0]?.us;
+  if (us === null || us === undefined) throw Object.assign(new Error('cursor time is not finite'), { status: 400 });
+  return Number(us);
+}
+
+/**
+ * A cursor before every run in the list's order: an incomplete page that showed
+ * nothing still returns a next_cursor (the database sets created_at and
+ * updated_at, migration 029, so no row is earlier than 1970 or later than 9999).
+ */
+function startCursor(sort: QueueSort): string {
+  return sort === 'created_at_asc'
+    ? encodeCursor('1970-01-01 00:00:00+00', '00000000-0000-0000-0000-000000000000')
+    : encodeCursor('9999-12-31 23:59:59.999999+00', 'ffffffff-ffff-ffff-ffff-ffffffffffff');
+}
+
+export interface RunsRouterOptions {
+  runIndex?: RunIndex;
+  /** Re-reads of a queue page whose rows changed under it (QUEUE_RETRIES). */
+  queueRetries?: number;
+  /** Test hook (load suite): where an indexed list request spent its time. */
+  onQueueTiming?: (t: QueueTiming) => void;
+}
+
+/** Milliseconds per step of a list served from the run index. */
+export interface QueueTiming {
+  freshenMs: number;
+  /** Choosing the page's keys in memory (all attempts). */
+  sortMs: number;
+  /** Reading the page's rows (all attempts, and rows whose times weren't known yet). */
+  fetchMs: number;
+  /** The hidden count (cold or cached). */
+  countMs: number;
+  /** Proving the page's runs from their audit events. */
+  proofMs: number;
+  totalMs: number;
+}
+
+export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<string>, opts: RunsRouterOptions = {}): express.Router {
   const router = express.Router();
 
   router.get('/', requireRole('approver'), async (req, res, next): Promise<void> => {
     try {
+      const tRequest = performance.now();
+      let timing: QueueTiming | undefined;
       const q = req.query as Record<string, string | undefined>;
       const stateRaw  = q['state']  ?? 'pending_approval';
       const limitRaw  = q['limit'];
@@ -239,7 +373,7 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
       // The row is only the index (the state filter and the order). What the list shows
       // about a run comes from its verified audit events (viewPage); a run they don't
       // prove, or whose row disagrees with them, is marked verified: false.
-      const selectCols = `${VIEW_ROW_COLUMNS.split(', ').map(c => `ar.${c}`).join(', ')},
+      const selectCols = `${viewRowColumns('ar')},
                   ar.created_at, ar.updated_at,
                   ar.created_at::text AS created_at_pg, ar.updated_at::text AS updated_at_pg`;
 
@@ -247,7 +381,79 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
       let nextCursor: string | null;
       let hidden: HiddenCount = { hidden: 0, exact: true, at: 0 };
       let stoppedEarly = false;
-      if (includeUnverified) {
+      // The list may be missing runs (index still building, or rows changed under the page faster than the retries).
+      let incomplete = false;
+      let runIndexInfo: { state: string; behind: boolean } | undefined;
+      const runIndex = opts.runIndex;
+      if (!includeUnverified && runIndex !== undefined && states.length === 1 && INDEXED_LISTS.has(states[0]!)) {
+        // From the run index: only the first few hinted rows are read, each checked
+        // against its hint; the proof (viewPage) decides what is shown about each.
+        const state = states[0] as 'pending_approval' | 'outcome_unknown';
+        const sort = sortRaw as QueueSort;
+        timing = { freshenMs: 0, sortMs: 0, fetchMs: 0, countMs: 0, proofMs: 0, totalMs: 0 };
+        const tFreshen = performance.now();
+        await runIndex.freshen(); // this instance's own committed changes
+        timing.freshenMs = performance.now() - tFreshen;
+        const status = runIndex.status();
+        const firstBuild = runIndex.firstBuild;
+        runIndexInfo = { state: status.state, behind: status.behind };
+        const after: QueueKey | null = cursor ? { t: await cursorUs(pool, cursor.created_at), id: cursor.id.toLowerCase() } : null;
+        type IndexedRow = RunRow & QueueRow;
+        const ip = await indexedPage<IndexedRow>(pool, runIndex, state, sort, after, limitNum, selectCols,
+          opts.queueRetries ?? QUEUE_RETRIES, timing);
+        const cursorOf = (r: IndexedRow) => encodeCursor(sort === 'updated_at_desc' ? r.updated_at_pg : r.created_at_pg, r.id);
+        const keyOf = (r: IndexedRow): QueueKey | null => {
+          const t = sort === 'created_at_asc' ? r.created_us : r.updated_us;
+          return t === null ? null : { t: Number(t), id: r.id };
+        };
+        if (!firstBuild) {
+          page = ip.rows;
+          incomplete = ip.incomplete;
+          const lastRow = ip.rows[ip.rows.length - 1];
+          nextCursor = !ip.more ? null
+            : lastRow ? cursorOf(lastRow)
+            : (cursorRaw ?? startCursor(sort)); // incomplete and empty: never null
+        } else {
+          // The first build isn't done: the ids found so far plus the walk, as before
+          // the index; the list may be incomplete. Shown only up to where the walk got,
+          // so next_cursor never skips a row it hasn't checked.
+          incomplete = true;
+          const w = await walkPage(pool, auditKeys, states, sortRaw, cursor, limitNum);
+          stoppedEarly = w.stoppedEarly;
+          const have = new Set(ip.rows.map(r => r.id));
+          const extra = w.picked.filter(r => !have.has(r.id)).map(r => r.id);
+          const { rows: walkedRows } = extra.length === 0 ? { rows: [] as IndexedRow[] } : await pool.query<IndexedRow>(
+            `SELECT ${selectCols}, ${QUEUE_HINT_COLUMNS} FROM action_runs ar WHERE ar.id = ANY($1::uuid[])`, [extra]);
+          const frontier: QueueKey | null | undefined = w.reachedEnd ? undefined
+            : w.last && w.last.us !== null ? { t: Number(w.last.us), id: w.last.id } : after;
+          const merged = [...ip.rows, ...walkedRows]
+            .filter(r => r.current_state === state)
+            .map(r => ({ r, k: keyOf(r) }))
+            .filter((x): x is { r: IndexedRow; k: QueueKey } => x.k !== null
+              && (after === null || keyCompare(x.k, after, sort) > 0)
+              && (frontier === undefined || (frontier !== null && keyCompare(x.k, frontier, sort) <= 0)))
+            .sort((a, b) => keyCompare(a.k, b.k, sort));
+          const shown = merged.slice(0, limitNum).map(x => x.r);
+          page = shown;
+          const lastRow = shown[shown.length - 1];
+          if (merged.length > limitNum) nextCursor = cursorOf(lastRow!);
+          else if (!w.reachedEnd) nextCursor = w.last ? encodeCursor(w.last.k, w.last.id) : (cursorRaw ?? startCursor(sort));
+          else if (ip.more && lastRow) nextCursor = cursorOf(lastRow);
+          else nextCursor = null;
+        }
+        // Hidden: rows in the state that no entry is hinted to (never below 0). Exact
+        // only when the page is complete and the hints are fresh (built, caught up, refreshed).
+        // Rows counted up to (hinted + HIDDEN_COUNT_CAP_OVER_HINTED): at the cap, a lower bound.
+        const tCount = performance.now();
+        const hinted = runIndex.store.countInState(state);
+        const counted = await rowsInState(pool, state, hinted + HIDDEN_COUNT_CAP_OVER_HINTED);
+        timing.countMs = performance.now() - tCount;
+        hidden = {
+          hidden: Math.max(0, counted.n - hinted),
+          exact: !counted.capped && !incomplete && !firstBuild && status.fresh,
+          at: performance.now(),
+        };
+      } else if (includeUnverified) {
         // Every row, as stored; the ones the audit log doesn't prove are marked verified: false.
         let rows: RunRow[];
         if (cursor === null) {
@@ -280,32 +486,9 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
           : null;
       } else {
         // Walk the list in order (ids and sort keys), keeping rows with a verified proposal.
-        let budget = RUNS_CHECK_BUDGET;
-        const picked: Walked[] = [];
-        let last: Walked | null = null;
-        let at = cursor;
-        let size = PAGE_WALK_CHUNK;
-        let junkSeen = 0;
-        let reachedEnd = false;
-        for (;;) {
-          const chunk = await walkChunk(pool, states, sortRaw, at, size);
-          if (chunk.length === 0) { reachedEnd = true; break; }
-          const { verdict, checked } = await checkProposals(pool, auditKeys, chunk, { site: 'runs_list', budget });
-          budget -= checked;
-          let i = 0;
-          for (; i < chunk.length; i++) {
-            const r = chunk[i]!;
-            const v = verdict.get(r.id);
-            if (v === undefined) { stoppedEarly = true; break; }
-            last = r;
-            if (v) picked.push(r); else junkSeen++;
-            if (picked.length > limitNum) break;
-          }
-          if (stoppedEarly || picked.length > limitNum) break;
-          if (chunk.length < size) { reachedEnd = true; break; }
-          at = { created_at: chunk[chunk.length - 1]!.k, id: chunk[chunk.length - 1]!.id };
-          size = Math.min(size * 4, PAGE_WALK_CHUNK_MAX);
-        }
+        const w = await walkPage(pool, auditKeys, states, sortRaw, cursor, limitNum);
+        const { picked, last } = w;
+        stoppedEarly = w.stoppedEarly;
         const shown = picked.slice(0, limitNum);
         if (picked.length > limitNum) nextCursor = encodeCursor(shown[shown.length - 1]!.k, shown[shown.length - 1]!.id);
         else if (stoppedEarly) nextCursor = last ? encodeCursor(last.k, last.id) : (cursorRaw ?? null);
@@ -314,16 +497,22 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
           `SELECT ${selectCols} FROM action_runs ar WHERE ar.id = ANY($1::uuid[])`, [shown.map(r => r.id)]);
         const byId = new Map(rows.map(r => [r.id, r]));
         page = shown.flatMap(r => byId.get(r.id) ?? []);
-        if (cursor === null && reachedEnd && !stoppedEarly) {
+        if (cursor === null && w.reachedEnd && !stoppedEarly) {
           // This walk saw the whole list, every row known: its count is exact (no second walk).
-          hidden = { hidden: junkSeen, exact: true, at: performance.now() };
+          hidden = { hidden: w.junkSeen, exact: true, at: performance.now() };
           hiddenCounts.set(countKey(states), hidden);
         } else {
-          hidden = await hiddenCount(pool, auditKeys, states, Math.max(budget, 0));
+          hidden = await hiddenCount(pool, auditKeys, states, w.budgetLeft);
         }
       }
 
+      const tProof = performance.now();
       const views = await viewPage(pool, auditKeys, page);
+      if (timing) {
+        timing.proofMs = performance.now() - tProof;
+        timing.totalMs = performance.now() - tRequest;
+        opts.onQueueTiming?.(timing);
+      }
       res.status(200).json({
         runs: page.map(r => {
           const v = views.get(r.id);
@@ -369,6 +558,12 @@ export function runsRouter(pool: Pool, catalog: ToolCatalog, auditKeys: KeyRing<
         unverified_hidden_exact: hidden.exact,
         // The page stopped before it was full (RUNS_CHECK_BUDGET): next_cursor continues it.
         scan_stopped_early: stoppedEarly,
+        // The list may be missing runs: the run index is still being built, or rows
+        // changed under the page faster than it could re-read them. next_cursor is then
+        // never null (load more / poll again).
+        incomplete,
+        // Lists served from the run index: its state, and whether it is behind the audit log.
+        ...(runIndexInfo ? { run_index: runIndexInfo } : {}),
       });
     } catch (err) { next(err); }
   });

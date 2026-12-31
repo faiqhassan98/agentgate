@@ -790,9 +790,11 @@ a page is full, the page stops early (`scan_stopped_early: true`): the UI says s
 **Check more rows**, which continues from `next_cursor`, and the sidebar shows `N+`. The hidden
 count is kept for 10 seconds per instance, so many approvers polling share it.
 
-The executor and the sweeper walk the runs in each state the same way (index
-`action_runs_state_id`) and act only on runs with a verified proposal. Known junk costs one index
-row: no query of its own, no lock, no write.
+The pending queue (`?state=pending_approval`) and `?state=outcome_unknown`, the executor and the
+sweeper don't walk: they are served from the run index (below), so junk rows don't push genuine
+runs off page 1 or out of reach, however many there are. History (every other list) and
+`?include_unverified=true` work as described here. The table below was measured before the run
+index; its queue, executor and sweeper rows now hold only for History.
 
 Measured on a 4-core laptop, Postgres 16 in Docker (tmpfs), one gateway instance, built
 gateway (`dist/`). Times are wall-clock from the test client.
@@ -822,6 +824,121 @@ evidence export 18.4 s (all still succeeded). Only runs that existed while the l
 compromised can be affected; new runs are not. This is open: see
 [Open before any pilot](#open-before-any-pilot).
 
+### The run index
+
+Each gateway instance keeps the genuine runs in a working state (`proposed`, `pending_approval`,
+`approved`, `executing`, `outcome_unknown`) in memory, with hints from their rows (state, claimed,
+created/updated/TTL times to the microsecond). It serves:
+
+| Path | Before | Now |
+| --- | --- | --- |
+| Executor (approved runs, unclaimed executing runs) | walk, at most 200,000 rows per state | index |
+| Sweeper: expiry, never claimed, stale executing | walk, at most 200,000 rows | index |
+| `GET /runs?state=pending_approval`, `?state=outcome_unknown` (one state, without `include_unverified`) | page walk | index |
+| History (every other list), its hidden count | page walk | page walk (unchanged) |
+| `?include_unverified=true` | rows as stored | unchanged |
+| `recover-runs` | its own check of every row | unchanged |
+
+**Only a hint.** A path sends SQL the few ids whose hints match; SQL selects them by the row's
+`current_state` and its filters (TTL, claim, age), and each run is proved in full from its audit
+events before anything is done. A row the login moved is handled by its row state, as with the
+walk, once a row read has seen the move (at most one refresh later).
+
+**Where the entries come from.**
+
+- **Build**, at startup: the chain head is read first, then every row in a working state, by
+  state and id, in batches; the genuine ones (first `proposed` event verifies) are added. Then
+  the follower starts at that head.
+- **Follow**: audit events after the head, by `seq_no`, in bounded steps (20,000 seqs, at most
+  32 MiB of events per query, about 400 ms per round, every 250 ms). Each event's HMAC is
+  checked: a `proposed` event adds its run if genuine; `escalated`, `approved`, `executing`,
+  `execution_claimed` and `outcome_unknown` update the state hint; `executed`, `failed`,
+  `blocked`, `rejected` and `expired` remove the run (`src/runIndex/classify.ts` lists every
+  event type). A backlog of junk events is worked through a step at a time; the entries held
+  keep being served meanwhile.
+- **This instance's own changes** apply at the next poll, whatever the follower's backlog (each
+  is confirmed against the stored event first; a rolled-back one is never applied).
+- **Refresh**: every `RUN_INDEX_REFRESH_MS` (default 5 s) the rows of all entries are read again
+  (1,000 ids per query, one pass at a time), so another instance's change shows within one
+  refresh. A row read never overwrites a hint that changed after the read began. On failure the
+  hints are kept, a warning is logged, and `/ready` says `refresh_failing`.
+- **Reconcile**: a slow pass over the working rows (2,000 per second) adds genuine runs the index
+  lacks, and removes an entry only when its row no longer exists or a verified finishing event
+  for it exists, never because of the row's state.
+- **Rewind**: each follow step compares the stored hash at the follower's position. If the
+  database was restored to an earlier point, the index is rebuilt from the rows, keeping the
+  entries already held meanwhile (`state: rebuilding`).
+
+**Until the first build is done** (`state: building`), the executor and the sweeper use the ids
+found so far *plus* the walk, as before; the queue shows both merged, with `incomplete: true`, and
+the UI says the list may be incomplete. During a rebuild the old entries and the new ones are
+used together; nothing falls back to the walk.
+
+**The queue response** adds `incomplete` (the list may be missing runs: the index is still being
+built, or rows changed under the page faster than its re-reads; `next_cursor` is then never
+null) and `run_index: { state, behind }` (`behind`: the follower hasn't reached the chain head).
+`unverified_hidden` is the rows in the state minus the entries hinted to it, never below 0. The
+rows are counted only up to (entries hinted to the state + 10,000), so a request costs the same
+however many junk rows there are: at that cap the count is a lower bound (`"10000+"` in the UI).
+It is marked exact only below the cap, when the page is complete and the index is built, caught
+up and refreshed. Like History's count it is kept 10 seconds per instance, one count per state
+shared by concurrent requests.
+
+**`/ready`** stays 200 whatever the index does, and adds `run_index` (`building`, `rebuilding`,
+`ready`) and `run_index_problem` (`refresh_failing`, `over_limit`, or `null`). The UI's gateway
+status card shows them.
+
+**Settings.**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RUN_INDEX_REFRESH_MS` | `5000` (1000–3600000) | How often every entry's row is read again: the longest another instance's change takes to reach this one's hints. |
+| `RUN_INDEX_WARN_ENTRIES` | `100000` | Above this many entries the gateway logs `run_index_over_limit` (at most every 10 minutes) and `/ready` says `over_limit`. Nothing is dropped. |
+
+**Memory and time.** See [Run index load test](#run-index-load-test). Entries are genuine
+working runs only; junk rows cost nothing in memory.
+
+**Two or more instances.** Each builds and keeps its own index. A change made by one shows on the
+others within one refresh (or sooner, when their follower reaches it).
+
+### Run index load test
+
+`npm run test:load` (in `packages/gateway`) needs its own throwaway, disk-backed database in
+`LOAD_DATABASE_URL`, with the same refusals as the integration tests (name ending in `_test`,
+the throwaway marker, not the database any other URL names). It writes 10k genuine runs, 1M junk
+pending rows and 1M junk `proposed` events, then 90k more genuine runs, and takes about 45
+minutes. `LOAD_GENUINE`, `LOAD_JUNK`, `LOAD_SKIP_100K=1` and `LOAD_REPORT=<file>` change it.
+
+Measured on a 4-core laptop, PostgreSQL 16 in Docker on a volume (disk), one process. Queue
+times are wall-clock per request, each with a cold hidden count (the 10 s cache cleared).
+
+| Measure | Target | Result |
+| --- | --- | --- |
+| Startup, 10k genuine runs, no junk | ≤ 10 s | 0.74–0.78 s |
+| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s |
+| Follow 1M junk `proposed` events | ≤ 75 s | 64.4–67.1 s |
+| Memory per 100k entries | ≤ 25 MB | 21.5–23.3 MB |
+| Idle executor poll, 10k indexed | p95 ≤ 5 ms | p95 0.08–0.12 ms |
+| Queue page 1, 10k indexed, flooded rows not yet vacuumed | p95 ≤ 100 ms | p50 16.7 ms, p95 54.0 ms |
+| Queue page 1, 10k indexed, after VACUUM | p95 ≤ 100 ms | p50 13.1–14.2 ms, p95 20.9–41.4 ms |
+| `recover-runs` dry run, 1M junk rows | ≤ 5 min | 2 min 41 s – 4 min 44 s |
+| `recover-runs --apply`, 1M junk rows | ≤ 10 min | 2 min 38 s – 4 min 49 s |
+| Idle executor poll, 100k indexed | reported | p95 0.82 ms |
+| Queue page 1, 100k indexed | reported | p50 78 ms, p95 197 ms |
+
+Where a queue request's time goes (gateway's own time, p50 / p95, ms):
+
+| Step | 10k, not vacuumed | 10k, vacuumed | 100k |
+| --- | --- | --- | --- |
+| Hidden count (capped at hinted + 10,000) | 5.1 / 14.9 | 2.3 / 6.0 | 31.1 / 71.7 |
+| In-memory sort (first page among all entries) | 2.7 / 5.6 | 2.7 / 4.0 | 31.3 / 36.8 |
+| Reading the page's rows | 1.6 / 5.5 | 1.6 / 4.8 | 2.7 / 31.6 |
+| Proving the page's runs | 4.4 / 7.7 | 4.3 / 6.8 | 4.7 / 8.6 |
+| Whole request in the gateway | 14.2 / 35.0 | 11.1 / 29.0 | 74.9 / 155.5 |
+
+Before the cap, the count over every pending row took 45–80 ms after VACUUM and 200–1300 ms
+before it, and the queue missed its target (p95 169 ms at 10k).
+
 ### Open before any pilot
 
 These are known, measured, and not fixed yet. Each needs a schema change and is planned as its
@@ -835,10 +952,6 @@ own round; all of them must be closed before any pilot.
   genuine run's row is gone (purged by retention) and the agent reuses the key, or when the login
   guessed a key before the agent used it; then each request walks all of them (about 60 s per
   request at a million).
-- **The executor and the sweeper look at no more than 200,000 rows per state per poll**, in id
-  order, and the login chooses run ids: 200,001 junk rows with lower ids keep a genuine approved
-  run from being executed (or a pending one from being expired). Being fixed next (a per-instance
-  index of genuine runs).
 
 ### Runs the chain can't prove
 
@@ -861,6 +974,54 @@ row is only an index:
 
 `GET /audit` and the History list are an index of what the tables hold, not a proof: use
 `verify` and the evidence export for that.
+
+### Upgrading to migration 032
+
+Migration 032 limits the size of what the database login can write: an audit event's variable
+columns together (`audit_events.byte_size`, a stored column the database computes) to 16 MiB,
+`action_runs.catalog_version`, `payload_key_id`, `result_key_id` and `quorum_votes.approver_id`,
+`payload_hash` to 128 bytes, `payload_encrypted` to 4 MiB and `execution_result` to 16 MiB. The
+largest event a gateway writes is about 3.3 MB. The checks are `NOT VALID`: rows already stored
+are kept. The gateway reads an event over the limit without its large columns (it never verifies,
+so it counts as junk), and reads the run columns above through size checks too.
+
+**Downtime and disk.** Adding `byte_size` rewrites `audit_events` under an `ACCESS EXCLUSIVE`
+lock: nothing can read or write the table until it commits, and it needs free disk space of up to
+the table's size again (`SELECT pg_size_pretty(pg_total_relation_size('audit_events'))`). Stop
+every gateway instance first; the gateway refuses to start until 032 is applied. Measured (disk,
+4 cores): 37–41 s for 1.02M events (1.1 GB, 0.9 GB after the rewrite); expect it to grow in
+proportion to the table.
+
+1. Back up the database. Stop every gateway instance.
+2. `npm run migrate`. For each limited column it prints a line: `NOTICE` with 0 rows, or
+   `WARNING: <table>.<column>: <n> row(s) over the limit of <bytes> bytes (kept ...)`. No values
+   are printed.
+3. Start the gateways.
+
+**Rows over a limit.** Audit events over the limit are junk (no gateway writes one) and stay;
+they are skipped. A run row with `catalog_version` or `payload_encrypted` over the limit was not
+written by a gateway (those columns can't change after insert): remove it with `recover-runs`.
+A **genuine** run can have an oversized `payload_key_id`, `result_key_id` or `execution_result`
+only if the login changed it. Until it is repaired, nothing can finish it: every update of the
+row is refused by the new checks (so the executor's attempt rolls back, is logged and is retried
+at a later poll), and the connector is never called. To find and repair such runs, as the
+database owner:
+
+```sql
+-- Runs with an oversized mutable column:
+SELECT id, current_state FROM action_runs
+ WHERE octet_length(payload_key_id) > 128 OR octet_length(result_key_id) > 128
+    OR octet_length(execution_result::text) > 16777216;
+
+-- Repair one: payload_key_id is set to the id given (the PAYLOAD_ACTIVE_KEY_ID in use when the
+-- run was proposed); result_key_id with result_encrypted, and execution_result, are cleared
+-- (the agent's result is lost; the executed event's hash still records it). Returns what it fixed.
+SELECT repair_oversized_run_columns('<run id>', '<payload key id>');
+```
+
+After the repair the run continues normally (an approved run is executed). If the key id given
+is wrong, decryption fails and the executor fails the run (`PAYLOAD_HASH_MISMATCH`); the
+connector is not called.
 
 ### Upgrading to migration 031
 
@@ -915,6 +1076,11 @@ that force `DateStyle=ISO, MDY`, `IntervalStyle=postgres`, `TimeZone=UTC`,
 ... SET` and `ALTER ROLE ... SET`, including a setting the gateway's own login gives itself while
 the gateway runs. An `options` parameter in a database URL is kept, but the pins come after it
 and win; `client_encoding` / `encoding` parameters in the URL are dropped.
+
+**A direct database connection is required.** The gateway, every CLI and `migrate` send these
+startup options, and PgBouncer with default settings rejects a connection that sends `options`
+(`unsupported startup parameter: options`). Connect them straight to PostgreSQL, or to a pooler
+that passes startup options through to the server.
 
 Not pinned: `search_path` (the login can't create a schema or table to put on it, and a stored
 role-level value is removed at gateway start) and superuser-only settings such as

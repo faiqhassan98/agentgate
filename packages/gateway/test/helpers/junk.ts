@@ -39,16 +39,23 @@ export async function junkRuns(app: Pool, n: number, opts: {
   state: JunkState; actor?: string; tool?: string; createdAt?: string; ttl?: string; tag?: string;
   /** Finished states only: retention_delete_at set in the terminal transition ('none': left empty). */
   retention?: 'none' | 'year9999';
+  /**
+   * 8 hex digits: the login picks the run ids, `<prefix>-0000-4000-8000-<n>`, so they sort
+   * before random ids (the walk goes in id order). Default: random ids.
+   */
+  idPrefix?: string;
 }): Promise<JunkRun[]> {
+  if (opts.idPrefix !== undefined && !/^[0-9a-f]{8}$/.test(opts.idPrefix)) throw new Error('idPrefix: 8 hex digits');
   const batch = `junk-${randomUUID()}`;
   const c = await app.connect();
   try {
     await c.query('BEGIN');
     await c.query('SET LOCAL statement_timeout = 0');
     const { rows } = await c.query<{ id: string; correlation_id: string }>(
-      `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash,
+      `INSERT INTO action_runs (id, idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash,
                                 current_state, risk_tier, ttl_expires_at, created_at, updated_at, idem_tag)
-       SELECT $1 || '-' || g, gen_random_uuid()::text, $2, 'write', $3, repeat('c', 64), 'proposed', 2,
+       SELECT ${opts.idPrefix !== undefined ? `('${opts.idPrefix}-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid` : 'gen_random_uuid()'},
+              $1 || '-' || g, gen_random_uuid()::text, $2, 'write', $3, repeat('c', 64), 'proposed', 2,
               ${opts.ttl ?? `clock_timestamp() + interval '6 days'`}, ${opts.createdAt ?? 'clock_timestamp()'}, ${opts.createdAt ?? 'clock_timestamp()'}, $4
          FROM generate_series(1, $5::int) g
        RETURNING id, correlation_id`,

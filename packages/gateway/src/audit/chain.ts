@@ -1,6 +1,7 @@
 import { canonicalize, hmacHex } from './canonical';
 import type { KeyRing } from '../config';
 import { SafeMessageError } from '../logging/safeError';
+import { AUDIT_EVENT_MAX_BYTES } from '../db/sizeLimits';
 
 export const GENESIS_HASH = '0'.repeat(64);
 
@@ -213,8 +214,13 @@ export function chainedEventFromRow(r: {
   tool_name: string; payload_hash: string; payload_redacted: unknown; metadata: unknown;
   prev_event_hash: string; event_hash: string; hmac_key_id: string; created_at: Date | string;
   hash_version: number;
+  /** Migration 032 (eventColumns): over AUDIT_EVENT_MAX_BYTES, the variable columns were not read. */
+  byte_size?: string | number | null;
 }): ChainedEvent {
   const problems: string[] = [];
+  if (r.byte_size !== undefined && r.byte_size !== null && Number(r.byte_size) > AUDIT_EVENT_MAX_BYTES) {
+    problems.push(`the event is larger than the audit event size limit (${AUDIT_EVENT_MAX_BYTES} bytes, migration 032): not loaded`);
+  }
   const seqNo = Number(r.seq_no);
   if (!Number.isSafeInteger(seqNo)) problems.push('seq_no is outside the safe integer range');
   const createdAt = isoOrNull(r.created_at);

@@ -31,6 +31,8 @@ import { ReasonCode } from '../errors/codes';
 import { alertOnce, resetAuditAlerts_TEST_ONLY, UnverifiedAlerts } from './alerts';
 import { SafeMessageError } from '../logging/safeError';
 import type { State } from '../state-machine/machine';
+import { loadEvents, loadEventsAt, toLoc } from './eventReads';
+import { boundedText, SIZE_LIMITS } from '../db/sizeLimits';
 
 export type Queryable = Pool | PoolClient;
 
@@ -151,8 +153,10 @@ export class ChainProof {
     if (todo.length === 0) return;
     const seqs = [...new Set(todo.flatMap(e => [e.seqNo - 1, e.seqNo + 1]).filter(n => n > 0))];
     // One statement, one snapshot: an append commits its event and the head together.
-    const { rows } = await this.db.query<Record<string, unknown> & { head_seq: string; head_hash: string }>(
-      `SELECT e.*, h.seq_no AS head_seq, h.event_hash AS head_hash
+    // One statement, one snapshot for the head and where the neighbours are; the
+    // neighbours themselves are loaded in bounded queries (src/audit/eventReads.ts).
+    const { rows } = await this.db.query<{ head_seq: string; head_hash: string; seq_no: string | null; byte_size: string | null }>(
+      `SELECT h.seq_no AS head_seq, h.event_hash AS head_hash, e.seq_no, e.byte_size
          FROM public.audit_chain_head h
          LEFT JOIN public.audit_events e ON e.seq_no = ANY($1::bigint[])
         WHERE h.id = 1`,
@@ -165,9 +169,9 @@ export class ChainProof {
     }
     const head = { seqNo: Number(first.head_seq), eventHash: first.head_hash };
     const near = new Map<number, ChainedEvent>();
-    for (const r of rows) {
-      if (r['seq_no'] === null) continue;
-      const ev = chainedEventFromRow(r as unknown as EventRow);
+    const locs = rows.flatMap(r => (r.seq_no === null ? [] : [toLoc({ seq_no: r.seq_no, byte_size: r.byte_size })]));
+    for (const r of await loadEventsAt<EventRow>(this.db, locs)) {
+      const ev = chainedEventFromRow(r);
       near.set(ev.seqNo, ev);
     }
 
@@ -215,9 +219,7 @@ export async function loadBindingCutoff(db: Queryable): Promise<number> {
 
 /** All events recorded for a run, in seq order. Nothing here is trusted yet. */
 export async function loadRunEvents(db: Queryable, runId: string): Promise<ChainedEvent[]> {
-  const { rows } = await db.query<EventRow>(
-    'SELECT * FROM public.audit_events WHERE action_run_id = $1 AND event_type = ANY($2::text[]) ORDER BY seq_no',
-    [runId, PROOF_EVENT_TYPES]);
+  const rows = await loadEvents<EventRow>(db, 'action_run_id = $1 AND event_type = ANY($2::text[])', [runId, PROOF_EVENT_TYPES]);
   return rows.map(chainedEventFromRow);
 }
 
@@ -303,8 +305,21 @@ export interface RunRow {
   quorum_threshold: number;
 }
 
-export const RUN_ROW_COLUMNS =
-  'id, correlation_id, actor_id, idempotency_key, tool_name, action_class, risk_tier, catalog_version, payload_hash, ttl_expires_at, quorum_threshold';
+/**
+ * The RunRow columns of action_runs (optionally qualified by `alias`). catalog_version
+ * is the one the login can make large (on rows it inserts): an oversized value reads
+ * as OVERSIZED_TEXT, which never matches a proposal (migration 032).
+ */
+export function runRowColumns(alias = ''): string {
+  const a = alias ? `${alias}.` : '';
+  return ['id', 'correlation_id', 'actor_id', 'idempotency_key', 'tool_name', 'action_class', 'risk_tier']
+    .map(c => `${a}${c}`)
+    .concat(boundedText('catalog_version', SIZE_LIMITS.catalogVersionBytes, alias),
+      `${a}payload_hash`, `${a}ttl_expires_at`, `${a}quorum_threshold`)
+    .join(', ');
+}
+
+export const RUN_ROW_COLUMNS = runRowColumns();
 
 /** What the proposed event proves about a run. */
 export interface ProvenProposal {
@@ -400,7 +415,12 @@ export function requireCorrelation(verified: readonly ChainedEvent[], correlatio
 /** A run row as read paths load it. */
 export interface ViewRow extends RunRow { current_state: string; approved_by: string | null }
 
-export const VIEW_ROW_COLUMNS = `${RUN_ROW_COLUMNS}, current_state, approved_by`;
+export function viewRowColumns(alias = ''): string {
+  const a = alias ? `${alias}.` : '';
+  return `${runRowColumns(alias)}, ${a}current_state, ${a}approved_by`;
+}
+
+export const VIEW_ROW_COLUMNS = viewRowColumns();
 
 /** A run as its verified events describe it. Every field here is proven; the row is only the index. */
 export interface RunView {
@@ -593,11 +613,9 @@ export async function checkApproversAllowed(
   const ids = [...new Set(acts.map(a => a.id))];
   const { rows: idRows } = await db.query<{ id: string; role: string; disabled: boolean }>(
     'SELECT id, role, (disabled_at IS NOT NULL) AS disabled FROM public.identities WHERE id = ANY($1::text[])', [ids]);
-  const { rows: evRows } = await db.query<EventRow>(
-    `SELECT * FROM public.audit_events
-      WHERE action_run_id IS NULL AND event_type IN ('identity_created', 'identity_disabled')
-        AND metadata->>'identity_id' = ANY($1::text[])
-      ORDER BY seq_no`, [ids]);
+  const evRows = await loadEvents<EventRow>(db,
+    `action_run_id IS NULL AND event_type IN ('identity_created', 'identity_disabled')
+        AND metadata->>'identity_id' = ANY($1::text[])`, [ids]);
   const idEvents = chain.keepValid(evRows.map(chainedEventFromRow));
   for (const a of acts) {
     const row = idRows.find(r => r.id === a.id);

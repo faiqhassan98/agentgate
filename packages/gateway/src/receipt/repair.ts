@@ -45,6 +45,7 @@ import { withClient } from '../db/pool';
 import { receiptSlotTag } from '../audit/tags';
 import { SafeMessageError } from '../logging/safeError';
 import type { ApprovalReceipt, DecisionReceiptMarker, StoredReceipt, UnverifiedReceiptField } from './types';
+import { boundedCiphertext, boundedPayloadKeyId, boundedText, eventKeyIdColumn, SIZE_LIMITS } from '../db/sizeLimits';
 
 /** Decisions older than this are not looked at automatically (bounds the scan; covers any realistic outage). */
 export const RECEIPT_REPAIR_LOOKBACK_DAYS = 7;
@@ -486,14 +487,16 @@ export interface CandidateQuery {
  */
 export async function findCandidates(pool: Pool, q: CandidateQuery): Promise<Candidate[]> {
   const { rows } = await pool.query<Candidate>(
-    `SELECT ar.id, ar.correlation_id, ar.actor_id, ar.idempotency_key, ar.tool_name, ar.catalog_version,
-            ar.action_class, ar.risk_tier, ar.payload_hash, ar.payload_encrypted, ar.payload_key_id, ar.ttl_expires_at, ar.quorum_threshold,
+    `SELECT ar.id, ar.correlation_id, ar.actor_id, ar.idempotency_key, ar.tool_name,
+            ${boundedText('catalog_version', SIZE_LIMITS.catalogVersionBytes, 'ar')},
+            ar.action_class, ar.risk_tier, ar.payload_hash, ${boundedCiphertext('ar')}, ${boundedPayloadKeyId('ar')},
+            ar.ttl_expires_at, ar.quorum_threshold,
             ev.seq_no AS decision_seq, ev.created_at AS decision_at, ev.event_type AS decision_type, ev.event_hash AS decision_hash,
-            ev.hmac_key_id AS decision_key_id, clock_timestamp() AS db_now,
+            ${eventKeyIdColumn('ev', 'decision_key_id')}, clock_timestamp() AS db_now,
             EXISTS (SELECT 1 FROM approval_receipts r WHERE r.correlation_id = ar.correlation_id) AS has_receipt_rows
        FROM action_runs ar
        CROSS JOIN LATERAL (
-         SELECT seq_no, created_at, event_type, event_hash, hmac_key_id
+         SELECT seq_no, created_at, event_type, event_hash, hmac_key_id, byte_size
            FROM audit_events
           WHERE action_run_id = ar.id AND event_type IN ('approved', 'rejected')
             AND (event_type = 'approved' OR metadata->>'reason' = $5)

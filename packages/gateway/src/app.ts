@@ -11,7 +11,8 @@ import type { IdentityProvider } from './auth/identity';
 import { isUnavailableError } from './db/pool';
 import { actionsRouter } from './routes/actions';
 import { approvalRouter } from './routes/approval';
-import { runsRouter } from './routes/runs';
+import { runsRouter, type RunsRouterOptions } from './routes/runs';
+import type { RunIndex } from './runIndex';
 import { auditRouter, circuitBreakersRouter } from './routes/audit';
 import { catalogRouter } from './routes/catalog';
 import { receiptKeysRouter } from './routes/receiptKeys';
@@ -66,6 +67,15 @@ export function errorMiddleware(err: unknown, _req: Request, res: Response, _nex
 
 export type AppBundle = express.Application & { stop(): void };
 
+export interface AppOptions {
+  /** The run index (src/runIndex): serves the pending and outcome_unknown lists; /ready reports it. */
+  runIndex?: RunIndex;
+  /** Test hook: re-reads of a queue page whose rows changed under it. */
+  queueRetries?: number;
+  /** Test hook (load suite): per-step timing of lists served from the run index. */
+  onQueueTiming?: RunsRouterOptions['onQueueTiming'];
+}
+
 export function createApp(
   config: GatewayConfig,
   pool: Pool,
@@ -73,6 +83,7 @@ export function createApp(
   policy?: PolicyFn,
   clock?: Clock,
   idp?: IdentityProvider,
+  opts: AppOptions = {},
 ): AppBundle {
   const resolvedPolicy = policy ?? createPolicyEngine(config, catalog);
   const actionService  = createActionService(pool, config, resolvedPolicy, catalog, clock);
@@ -123,6 +134,17 @@ export function createApp(
       res.status(503).json({ ok: false, reason: 'catalog_not_loaded' });
       return;
     }
+    // The run index never makes the gateway unready (the paths walk until it is
+    // built, and it is only a hint): its state and any problem are reported.
+    if (opts.runIndex) {
+      const st = opts.runIndex.status();
+      res.json({
+        ok: true,
+        run_index: st.state,
+        run_index_problem: !st.refresh.ok ? 'refresh_failing' : st.overLimit ? 'over_limit' : null,
+      });
+      return;
+    }
     res.json({ ok: true });
   });
 
@@ -147,7 +169,11 @@ export function createApp(
 
   app.use('/actions',           actionsRouter(actionService, evidenceService, approvalService));
   app.use('/approval',          approvalRouter(approvalService));
-  app.use('/runs',              runsRouter(pool, catalog, config.auditHmacKeys));
+  app.use('/runs',              runsRouter(pool, catalog, config.auditHmacKeys, {
+    ...(opts.runIndex ? { runIndex: opts.runIndex } : {}),
+    ...(opts.queueRetries !== undefined ? { queueRetries: opts.queueRetries } : {}),
+    ...(opts.onQueueTiming ? { onQueueTiming: opts.onQueueTiming } : {}),
+  }));
   app.use('/audit',             auditRouter(pool));
   app.use('/circuit-breakers',  circuitBreakersRouter(pool, () => catalog.listAll().map(t => t.name), config.circuitBreakerResetSecs));
   app.use('/catalog',           catalogRouter(config.catalogVersion, catalog));

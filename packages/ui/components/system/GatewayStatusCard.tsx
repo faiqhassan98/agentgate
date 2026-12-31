@@ -6,7 +6,7 @@ import { LoadError } from '@/components/ui/LoadError';
 import { GhostText, Shimmer } from '@/components/ui/Shimmer';
 import { fetchJson } from '@/lib/fetchJson';
 import { formatDateTime } from '@/lib/datetime';
-import { LIVENESS_OK_DETAIL, READY_OK_DETAIL, livenessVerdict, readinessVerdict, type SystemStatus, type Verdict } from '@/lib/system';
+import { LIVENESS_OK_DETAIL, READY_OK_DETAIL, livenessVerdict, readinessVerdict, runIndexVerdict, type SystemStatus, type Verdict } from '@/lib/system';
 import { SYSTEM_REFRESH_MS, useSystemCard } from './SystemRefresh';
 
 /** Same cycle as every System health card. */
@@ -17,9 +17,9 @@ interface Checked { status: SystemStatus; receivedAt: number }
 const fetchStatus = async (url: string): Promise<Checked> =>
   ({ status: await fetchJson<SystemStatus>(url), receivedAt: Date.now() });
 
-function VerdictRow({ name, route, v }: { name: string; route: string; v: Verdict }) {
+function VerdictRow({ name, route, v, check }: { name: string; route: string; v: Verdict; check?: string }) {
   return (
-    <div data-gateway-check={route} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 py-3">
+    <div data-gateway-check={check ?? route} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 py-3">
       <div className="min-w-0">
         <p className="text-sm font-medium text-fg">{name} <code className="font-mono text-xs text-fg-muted">{route}</code></p>
         <p className="mt-0.5 text-xs text-fg-muted">{v.detail}</p>
@@ -66,6 +66,10 @@ export function GatewayStatusCard() {
         <div className="mt-2 divide-y divide-line">
           <VerdictRow name="Liveness" route="/health" v={livenessVerdict(data.status.health)} />
           <VerdictRow name="Readiness" route="/ready" v={readinessVerdict(data.status.ready)} />
+          {(() => {
+            const idx = runIndexVerdict(data.status.ready);
+            return idx ? <VerdictRow name="Run index" route="/ready" check="run-index" v={idx} /> : null;
+          })()}
         </div>
       )}
       <p className="mt-3 text-xs text-fg-muted">

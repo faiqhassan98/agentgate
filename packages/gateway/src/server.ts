@@ -5,6 +5,7 @@ import { loadConfig } from './config';
 import { createApp } from './app';
 import { loadCatalog } from './tools/catalog';
 import { createSweeper } from './sweeper';
+import { RunIndex } from './runIndex';
 import { createExecutor, type Executor } from './executor';
 import { createGitHubConnector } from './connectors/github';
 import { warnIfTrustProxy } from './warnIfTrustProxy';
@@ -135,14 +136,22 @@ export async function main(): Promise<void> {
   // Migrations 027 and 028: receipts are looked up by decision slot (several rows may name one
   // decision), idempotency keys and execution claims are per gateway tag.
   try {
-    const { rows } = await pool.query<{ ok: boolean }>(
+    const { rows } = await pool.query<{ ok: boolean; v032: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM information_schema.columns
                        WHERE table_schema = 'public' AND table_name = 'approval_receipts' AND column_name = 'slot_tag')
               AND EXISTS (SELECT 1 FROM information_schema.columns
-                       WHERE table_schema = 'public' AND table_name = 'action_runs' AND column_name = 'idem_tag') AS ok`,
+                       WHERE table_schema = 'public' AND table_name = 'action_runs' AND column_name = 'idem_tag') AS ok,
+              EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = 'public' AND table_name = 'audit_events' AND column_name = 'byte_size') AS v032`,
     );
     if (rows[0]?.ok === false) {
       logger.fatal('database schema is out of date: apply migration 027 and migration 028 (npm run migrate)');
+      process.exit(1);
+      return;
+    }
+    // Migration 032: audit_events.byte_size (every event read uses it).
+    if (rows[0]?.v032 === false) {
+      logger.fatal('database schema is out of date: apply migration 032 (npm run migrate)');
       process.exit(1);
       return;
     }
@@ -221,13 +230,21 @@ export async function main(): Promise<void> {
     logger.warn({ step: 'receipt_repair', err }, 'could not create missing approval receipts at startup; the sweeper retries');
   }
 
-  const sweeper = createSweeper(pool, { ...config, receiptRepair });
+  // The run index (src/runIndex): the genuine runs in working states, so the executor,
+  // the sweeper and the pending queue find them however many junk rows exist. Built
+  // in the background; until then those paths also walk as before.
+  const runIndex = new RunIndex(pool, {
+    keys: config.auditHmacKeys, warnEntries: config.runIndexWarnEntries, refreshMs: config.runIndexRefreshMs,
+  });
+  runIndex.start();
+
+  const sweeper = createSweeper(pool, { ...config, receiptRepair, runIndex });
   sweeper.start();
 
   let executor: Executor | undefined;
   if (config.executorEnabled) {
     executor = createExecutor(
-      pool, config, catalog.catalog,
+      pool, { ...config, runIndex }, catalog.catalog,
       createGitHubConnector(config.githubToken ?? ''),
     );
     executor.start();
@@ -249,7 +266,7 @@ export async function main(): Promise<void> {
     }
   }
 
-  const app = createApp(config, pool, catalog.catalog, undefined, undefined, idp);
+  const app = createApp(config, pool, catalog.catalog, undefined, undefined, idp, { runIndex });
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? '127.0.0.1';
 
@@ -273,6 +290,7 @@ export async function main(): Promise<void> {
       try { app.stop(); } catch { /* ignore */ }
       try { await sweeper.stop(); } catch { /* ignore */ }
       try { await executor?.stop(); } catch { /* ignore */ }
+      try { await runIndex.stop(); } catch { /* ignore */ }
       try { await pool.end(); } catch { /* ignore */ }
       process.exit(0);
     });

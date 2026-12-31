@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { AUDIT_EVENT_MAX_BYTES } from '../db/sizeLimits';
 
 export interface ReconcileRow {
   runId: string;
@@ -31,6 +32,8 @@ export async function reconcileRunsWithChain(client: PoolClient): Promise<Reconc
        FROM audit_events
        WHERE action_run_id = ar.id
          AND metadata ? 'to'
+         -- An event over the size limit (migration 032) is junk: never read.
+         AND byte_size <= ${AUDIT_EVENT_MAX_BYTES}
        ORDER BY seq_no DESC
        LIMIT 1
      ) last_ev

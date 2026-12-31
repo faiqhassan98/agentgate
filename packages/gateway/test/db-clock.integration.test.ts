@@ -91,6 +91,8 @@ const svcConfig: GatewayConfig = {
   sweeperBatchSize: 100,
   executingStaleSeconds: 300,
   retentionDays: 30,
+  runIndexWarnEntries: 100_000,
+  runIndexRefreshMs: 5000,
   trustProxyHops: 0,
   authFailBurst: 10,
   authFailPerMin: 30,

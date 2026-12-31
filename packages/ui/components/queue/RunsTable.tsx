@@ -208,6 +208,9 @@ export function RunsTable() {
   const nextCursor = pages?.[pages.length - 1]?.data.next_cursor ?? null;
   // The last page stopped before it was full: Load more continues the gateway's check.
   const stoppedEarly = pages?.[pages.length - 1]?.data.scan_stopped_early === true;
+  // A page may be missing runs (the gateway's run index is still being built, or rows changed under it).
+  const incomplete = pages?.some(p => p.data.incomplete === true) === true;
+  const building = pages?.some(p => p.data.run_index?.state === 'building') === true;
   // A page was asked for (Load more) but isn't there: still loading, or it failed.
   const morePending = pages !== undefined && pages.length > 0 && pages.length < size && nextCursor !== null;
   const loadMoreFailed = runsError !== undefined && morePending;
@@ -298,6 +301,13 @@ export function RunsTable() {
       )}
 
       <UnverifiedBanner counts={pages?.[0]?.data} where="queue" />
+      {incomplete && runsError === undefined && (
+        <p role="status" data-queue-incomplete className="mb-4 text-sm text-fg-muted">
+          {building
+            ? 'This list may be incomplete: the gateway is still indexing runs after starting. It fills in as indexing finishes.'
+            : 'This list may be incomplete: runs changed while the gateway was reading it. It refreshes automatically.'}
+        </p>
+      )}
       {stoppedEarly && runsError === undefined && (
         <p data-scan-stopped className="mb-4 text-sm text-fg-muted">
           The gateway stopped checking rows for now: many rows it can’t verify come first. Use Check more rows to continue.

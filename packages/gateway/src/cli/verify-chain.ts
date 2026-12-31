@@ -22,6 +22,8 @@ import { reconcileRunsWithChain } from '../audit/reconcile';
 import type { ChainHeadExport } from '../audit/export';
 import { canonicalize, hmacHex } from '../audit/canonical';
 import type { KeyRing } from '../config';
+import { loadEvents } from '../audit/eventReads';
+import type { EventRow } from '../audit/proof';
 
 // ---------------------------------------------------------------------------
 // Parse argv
@@ -183,21 +185,9 @@ export async function runVerify(opts: RunVerifyOpts): Promise<RunVerifyResult> {
         let pageNo = 0;
 
         while (true) {
-          const { rows } = await client.query<{
-            seq_no: string; action_run_id: string; event_type: string; actor_id: string;
-            tool_name: string; payload_hash: string; payload_redacted: unknown;
-            metadata: unknown; prev_event_hash: string; event_hash: string;
-            hmac_key_id: string; created_at: Date; hash_version: number;
-          }>(
-            `SELECT seq_no, action_run_id, event_type, actor_id, tool_name, payload_hash,
-                    payload_redacted, metadata, prev_event_hash, event_hash,
-                    hmac_key_id, created_at, hash_version
-             FROM audit_events
-             WHERE seq_no > $1::bigint
-             ORDER BY seq_no
-             LIMIT $2`,
-            [lastSeqText, batch],
-          );
+          // Located, then loaded in bounded queries: an oversized event (migration 032)
+          // is reported as unreadable, never loaded whole.
+          const rows = await loadEvents<EventRow>(client, 'seq_no > $1::bigint', [lastSeqText], { limit: batch });
           if (rows.length === 0) break;
 
           const page: ChainedEvent[] = rows.map(chainedEventFromRow);

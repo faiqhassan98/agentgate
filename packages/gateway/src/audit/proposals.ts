@@ -29,6 +29,7 @@ import type { KeyRing } from '../config';
 import { chainedEventFromRow, eventHashProblem } from './chain';
 import { alertOnce } from './alerts';
 import type { EventRow, Queryable } from './proof';
+import { loadEventsAt, toLoc } from './eventReads';
 
 export interface RunRef { id: string; correlation_id: string }
 
@@ -91,12 +92,14 @@ export async function checkProposals(
   const junk: string[] = [];
   for (let i = 0; i < todo.length; i += CHECK_CHUNK) {
     const part = todo.slice(i, i + CHECK_CHUNK);
-    const { rows } = await db.query<EventRow>(
-      `SELECT e.* FROM unnest($1::uuid[]) AS r(id)
-         CROSS JOIN LATERAL (SELECT * FROM audit_events
+    // Locate each run's first proposed event, then load them in bounded queries (src/audit/eventReads.ts).
+    const { rows: found } = await db.query<{ seq_no: string; byte_size: string | null }>(
+      `SELECT e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
+         CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events
                               WHERE action_run_id = r.id AND event_type = 'proposed'
                               ORDER BY seq_no LIMIT 1) e`,
       [part.map(r => r.id)]);
+    const rows = await loadEventsAt<EventRow>(db, found.map(toLoc));
     const ok = new Set<string>();
     const byId = new Map(part.map(r => [r.id, r]));
     for (const row of rows) {

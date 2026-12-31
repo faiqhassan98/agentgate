@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
 import { canonicalize, hmacHex } from './canonical';
 import { SafeMessageError } from '../logging/safeError';
+import { eventKeyIdColumn } from '../db/sizeLimits';
 
 export interface ChainHeadExport {
   seq_no: number;
@@ -37,7 +38,7 @@ export async function exportChainHead(
     exported_at: Date;
   }>(
     `SELECT h.seq_no, h.event_hash, clock_timestamp() AS exported_at,
-            ae.hmac_key_id
+            ${eventKeyIdColumn('ae')}
      FROM audit_chain_head h
      LEFT JOIN audit_events ae ON ae.seq_no = h.seq_no
      WHERE h.id = 1`,

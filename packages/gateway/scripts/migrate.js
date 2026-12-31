@@ -133,6 +133,9 @@ async function main() {
       const sql      = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
       const checksum = sha256(sql);
       const client   = await pool.connect();
+      // A migration's NOTICE / WARNING lines (e.g. 032's report of rows over a size limit).
+      const onNotice = (n) => console.log(`  ${n.severity === 'WARNING' ? 'WARNING' : 'note'}: ${n.message}`);
+      client.on('notice', onNotice);
       try {
         await client.query('BEGIN');
         try {
@@ -149,6 +152,7 @@ async function main() {
           throw err;
         }
       } finally {
+        client.off('notice', onNotice);
         client.release();
       }
     }

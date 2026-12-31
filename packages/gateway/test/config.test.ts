@@ -347,3 +347,35 @@ describe('RESULT_RETENTION_HOURS and PUBLIC_UI_URL', () => {
     expect(() => loadConfig()).toThrow(/PUBLIC_UI_URL/);
   });
 });
+
+describe('RUN_INDEX_WARN_ENTRIES and RUN_INDEX_REFRESH_MS', () => {
+  afterEach(() => { delete process.env['RUN_INDEX_WARN_ENTRIES']; delete process.env['RUN_INDEX_REFRESH_MS']; });
+
+  it('defaults: warn above 100000 entries, refresh every 5 s', () => {
+    setEnv({});
+    const c = loadConfig();
+    expect(c.runIndexWarnEntries).toBe(100_000);
+    expect(c.runIndexRefreshMs).toBe(5000);
+  });
+
+  it('accepts valid values', () => {
+    setEnv({ RUN_INDEX_WARN_ENTRIES: '250000', RUN_INDEX_REFRESH_MS: '1000' });
+    const c = loadConfig();
+    expect(c.runIndexWarnEntries).toBe(250_000);
+    expect(c.runIndexRefreshMs).toBe(1000);
+  });
+
+  it('rejects RUN_INDEX_WARN_ENTRIES below 1 or non-integer', () => {
+    for (const v of ['0', '-5', '1.5', 'many']) {
+      setEnv({ RUN_INDEX_WARN_ENTRIES: v });
+      expect(() => loadConfig()).toThrow(/RUN_INDEX_WARN_ENTRIES/);
+    }
+  });
+
+  it('rejects RUN_INDEX_REFRESH_MS outside [1000, 3600000] or non-integer', () => {
+    for (const v of ['999', '0', '3600001', '2500.5', 'soon']) {
+      setEnv({ RUN_INDEX_REFRESH_MS: v });
+      expect(() => loadConfig()).toThrow(/RUN_INDEX_REFRESH_MS/);
+    }
+  });
+});

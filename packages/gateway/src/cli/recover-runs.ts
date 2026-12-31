@@ -84,6 +84,7 @@ import { checkProposals, ProposalVerdicts } from '../audit/proposals';
 import { readKeyRegistry, registryProblem } from '../audit/keyRegistry';
 import { eventHashProblem, chainedEventFromRow } from '../audit/chain';
 import { loadRunView, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
+import { loadEventsAt, toLoc } from '../audit/eventReads';
 
 export const USAGE = 'Usage: recover-runs [--apply --expect-junk <fingerprint> [--allow-retired-keys] [--allow-unknown-keys] [--allow-failed-verification]]\n' +
   'Dry run unless --apply; --expect-junk is the junkFingerprint the dry run printed. Needs DATABASE_ADMIN_URL\n' +
@@ -206,10 +207,12 @@ export function junkFingerprint(runs: Array<{ id: string; state: string }>, rece
 async function firstProposed(c: PoolClient, ids: string[]): Promise<Map<string, EventRow>> {
   const out = new Map<string, EventRow>();
   if (ids.length === 0) return out;
-  const { rows } = await c.query<EventRow>(
-    `SELECT e.* FROM unnest($1::uuid[]) AS r(id)
-       CROSS JOIN LATERAL (SELECT * FROM audit_events WHERE action_run_id = r.id AND event_type = 'proposed'
+  // Located, then loaded in bounded queries: an oversized event is never loaded whole (migration 032).
+  const { rows: found } = await c.query<{ seq_no: string; byte_size: string | null }>(
+    `SELECT e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
+       CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM audit_events WHERE action_run_id = r.id AND event_type = 'proposed'
                             ORDER BY seq_no LIMIT 1) e`, [ids]);
+  const rows = await loadEventsAt<EventRow>(c, found.map(toLoc));
   for (const r of rows) out.set(String(r.action_run_id), r);
   return out;
 }

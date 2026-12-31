@@ -69,6 +69,38 @@ export function readinessVerdict(p: GatewayPart): Verdict {
 }
 
 /**
+ * The gateway's run index (docs/operations.md, "The run index"), from /ready.
+ * null when the gateway doesn't report one (older gateways, or /ready failed).
+ * /ready stays 200 whatever the index does: it is a hint, and until it is
+ * built the gateway also walks its database as before.
+ */
+export function runIndexVerdict(p: GatewayPart): Verdict | null {
+  const body = p.body as { run_index?: unknown; run_index_problem?: unknown } | null;
+  const state = body?.run_index;
+  if (typeof state !== 'string') return null;
+  const problem = typeof body?.run_index_problem === 'string' ? body.run_index_problem : null;
+  if (state === 'building') {
+    return { label: 'Building', tone: 'warning', detail: 'The gateway is indexing runs after starting. Until it finishes, it also walks its database as before, and the queue may be incomplete.' };
+  }
+  if (state === 'rebuilding') {
+    return { label: 'Rebuilding', tone: 'warning', detail: 'The audit log went back to an earlier point (database restored?), so the gateway is re-indexing runs. The runs already indexed are still used meanwhile.' };
+  }
+  if (state !== 'ready') {
+    return { label: 'Unknown state', tone: 'warning', detail: `The gateway reported a run index state this page doesn’t know (${state.slice(0, 40)}).` };
+  }
+  if (problem === 'refresh_failing') {
+    return { label: 'Refresh failing', tone: 'warning', detail: 'Re-reading the indexed runs failed; the last values are kept and the gateway retries. Changes made by other gateway instances may show late.' };
+  }
+  if (problem === 'over_limit') {
+    return { label: 'Over limit', tone: 'warning', detail: 'More runs are waiting in working states than RUN_INDEX_WARN_ENTRIES; none is dropped. Check why runs are piling up.' };
+  }
+  if (problem !== null) {
+    return { label: 'Problem', tone: 'warning', detail: `The gateway reported a run index problem this page doesn’t know (${problem.slice(0, 40)}).` };
+  }
+  return { label: 'Ready', tone: 'success', detail: 'Runs waiting for approval or execution are indexed, so the queue, executor and sweeper find them however many rows the database holds.' };
+}
+
+/**
  * One tool's circuit breaker, worded from the gateway's rule
  * (connectors/breakerRule.ts): the gateway reports `tripped` only while the
  * trip blocks calls, and `trip_ignored` for a row marked tripped that it

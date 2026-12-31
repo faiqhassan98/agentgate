@@ -26,6 +26,7 @@ import type {
   GetStatusInput, GetStatusResult,
   RejectInput, RejectResult,
 } from './types';
+import { boundedCiphertext, boundedPayloadKeyId, boundedText, SIZE_LIMITS } from '../db/sizeLimits';
 
 export type GetReceiptResult =
   | { kind: 'found'; stored: StoredReceipt }
@@ -145,7 +146,7 @@ async function getDetail(pool: Pool, config: GatewayConfig, input: GetDetailInpu
 
       // Lock the run row for the duration of the flood check + audit write.
       const { rows } = await client.query<DetailRow>(
-        `SELECT ${VIEW_ROW_COLUMNS}, payload_encrypted, payload_key_id
+        `SELECT ${VIEW_ROW_COLUMNS}, ${boundedCiphertext()}, ${boundedPayloadKeyId()}
          FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
         [input.correlationId],
       );
@@ -247,7 +248,7 @@ interface DecideRow extends ViewRow {
 /** Locks the run row (FOR UPDATE) inside the caller's transaction. */
 async function lockRun(c: PoolClient, correlationId: string): Promise<DecideRow | null> {
   const { rows } = await c.query<DecideRow>(
-    `SELECT ${VIEW_ROW_COLUMNS}, payload_encrypted, payload_key_id, clock_timestamp() AS db_now
+    `SELECT ${VIEW_ROW_COLUMNS}, ${boundedCiphertext()}, ${boundedPayloadKeyId()}, clock_timestamp() AS db_now
        FROM action_runs WHERE correlation_id = $1 FOR UPDATE`,
     [correlationId],
   );
@@ -570,7 +571,7 @@ async function getRunResult(
     result_live: boolean; result_expired: boolean; result_too_large: boolean;
   }>(
     `SELECT ${VIEW_ROW_COLUMNS},
-            result_encrypted, result_key_id, result_too_large, failure_message,
+            result_encrypted, ${boundedText('result_key_id', SIZE_LIMITS.keyIdBytes)}, result_too_large, failure_message,
             -- Expiry is checked here with DB time, so output stops being served even if the
             -- sweeper has not purged it yet.
             COALESCE(result_expires_at >  clock_timestamp(), false) AS result_live,

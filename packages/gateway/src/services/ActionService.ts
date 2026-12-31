@@ -22,6 +22,7 @@ import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } 
 import { coalesceNow, intervalSecs } from '../db/time';
 import { postPendingRun } from '../connectors/slack/notify';
 import { idempotencyTag } from '../audit/tags';
+import { loadEventsAt, locateEvents } from '../audit/eventReads';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -249,13 +250,13 @@ export async function findProposedRun(
 ): Promise<ViewRow | null | 'key_missing'> {
   const chain = new ChainProof(client, config.auditHmacKeys, { step: 'idempotent_replay' });
   for (let after = 0; ;) {
-    const { rows } = await client.query<EventRow>(
-      `SELECT * FROM audit_events
-        WHERE event_type = 'proposed' AND actor_id = $1 AND metadata->>'idempotency_key' = $2 AND seq_no > $3
-        ORDER BY seq_no LIMIT ${PROPOSED_PAGE}`,
-      [actorId, idempotencyKey, after]);
-    if (rows.length === 0) return null;
-    after = Number(rows[rows.length - 1]!.seq_no);
+    // Located, then loaded in bounded queries (src/audit/eventReads.ts, migration 032).
+    const locs = await locateEvents(client,
+      `event_type = 'proposed' AND actor_id = $1 AND metadata->>'idempotency_key' = $2 AND seq_no > $3`,
+      [actorId, idempotencyKey, after], { limit: PROPOSED_PAGE });
+    if (locs.length === 0) return null;
+    after = locs[locs.length - 1]!.seq;
+    const rows = await loadEventsAt<EventRow>(client, locs);
     const notInRing = [...new Set(rows.map(r => r.hmac_key_id).filter(id => typeof id === 'string' && !config.auditHmacKeys.keys.has(id)))];
     if (notInRing.length > 0) {
       const { rows: reg } = await client.query<{ key_id: string }>(
@@ -272,7 +273,7 @@ export async function findProposedRun(
       const { rows: run } = await client.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = $1`, [e.actionRunId]);
       if (run[0]) return run[0];
     }
-    if (rows.length < PROPOSED_PAGE) return null;
+    if (locs.length < PROPOSED_PAGE) return null;
   }
 }
 

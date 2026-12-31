@@ -130,6 +130,10 @@ export interface GatewayConfig {
   executingStaleSeconds: number;
   /** Days to retain terminal runs before purge (RETENTION_DAYS, default 30, min 1). */
   retentionDays: number;
+  /** Run index entries above which it warns (it never drops one) (RUN_INDEX_WARN_ENTRIES, default 100000, min 1). */
+  runIndexWarnEntries: number;
+  /** How often the run index re-reads its entries' rows, in ms (RUN_INDEX_REFRESH_MS, default 5000, min 1000). */
+  runIndexRefreshMs: number;
   /** Hours the encrypted tool output stays readable by the agent (RESULT_RETENTION_HOURS, default 24, min 1). */
   resultRetentionHours: number;
   /** Base URL of the approver UI, used for links in Slack cards (PUBLIC_UI_URL, optional, http/https). */
@@ -490,6 +494,18 @@ export function loadConfig(): GatewayConfig {
     throw new SafeMessageError('EXECUTING_STALE_SECONDS must be an integer >= 30');
   }
 
+  const runIndexWarnRaw = get('RUN_INDEX_WARN_ENTRIES');
+  const runIndexWarnEntries = runIndexWarnRaw ? Number(runIndexWarnRaw) : 100_000;
+  if (!Number.isSafeInteger(runIndexWarnEntries) || runIndexWarnEntries < 1) {
+    throw new SafeMessageError('RUN_INDEX_WARN_ENTRIES must be an integer >= 1');
+  }
+
+  const runIndexRefreshRaw = get('RUN_INDEX_REFRESH_MS');
+  const runIndexRefreshMs = runIndexRefreshRaw ? Number(runIndexRefreshRaw) : 5000;
+  if (!Number.isInteger(runIndexRefreshMs) || runIndexRefreshMs < 1000 || runIndexRefreshMs > 3_600_000) {
+    throw new SafeMessageError('RUN_INDEX_REFRESH_MS must be an integer in [1000, 3600000]');
+  }
+
   const retentionRaw = get('RETENTION_DAYS');
   const retentionDays = retentionRaw ? Number(retentionRaw) : 30;
   if (!Number.isInteger(retentionDays) || retentionDays < 1) {
@@ -684,6 +700,7 @@ export function loadConfig(): GatewayConfig {
     databaseUrl, defaultTtlSeconds, advisoryThreshold,
     dbPoolMax, maxInFlightPerActor, rateBucketCapacity, rateBucketRefillPerSec,
     sweeperIntervalMs, sweeperBatchSize, executingStaleSeconds, retentionDays,
+    runIndexWarnEntries, runIndexRefreshMs,
     resultRetentionHours, publicUiUrl,
     trustProxyHops, authFailBurst, authFailPerMin, hsts, redactionHmacKey,
     identityMode, tokenHmacPepper,

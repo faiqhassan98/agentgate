@@ -4,6 +4,8 @@ import { requireRole } from '../auth/middleware';
 import { breakerBlocksSql, breakerIgnoredSql } from '../connectors/breakerRule';
 import { AUDIT_EVENT_TYPES, isoOrNull } from '../audit/chain';
 import { nestsWithin } from '../audit/jsonbSafe';
+import { groupByBudget, loadEventsAt, toLoc } from '../audit/eventReads';
+import { AUDIT_EVENT_MAX_BYTES } from '../db/sizeLimits';
 
 /** Deeper stored jsonb is left out of /audit responses (the gateway writes at most 20 levels). */
 const AUDIT_JSON_MAX_DEPTH = 64;
@@ -55,9 +57,14 @@ const AUDIT_FILTERS_SQL = `
            AND ($6::varchar IS NULL OR action_run_id =
                 (SELECT id FROM action_runs WHERE correlation_id = $6))`;
 
-const AUDIT_SELECT_SQL = `SELECT seq_no, action_run_id, event_type, actor_id, tool_name,
-                payload_redacted, metadata, created_at, event_hash, prev_event_hash
+// Step 1 locates the page (seq_no and size only); step 2 loads it in bounded queries
+// (src/audit/eventReads.ts). An event over the size limit (migration 032) is listed
+// without its contents (oversized: true).
+const AUDIT_SELECT_SQL = `SELECT seq_no, byte_size
          FROM audit_events`;
+
+/** A page stops before this many bytes of events (at least one event per page). */
+export const AUDIT_PAGE_BUDGET_BYTES = 8 * 1024 * 1024;
 
 const AUDIT_QUERY: Record<AuditOrder, string> = {
   // $1 = last seq_no seen (0 = from the start)
@@ -152,18 +159,21 @@ export function auditRouter(pool: Pool): express.Router {
 
       const cursorSeqNo = order === 'asc' ? (cursor?.seq_no ?? 0) : (cursor?.seq_no ?? null);
 
-      const { rows } = await pool.query<{
-        seq_no: string; action_run_id: string; event_type: string;
-        actor_id: string; tool_name: string; payload_redacted: unknown;
-        metadata: unknown; created_at: Date; event_hash: string; prev_event_hash: string;
-      }>(
+      const { rows: found } = await pool.query<{ seq_no: string; byte_size: string | null }>(
         AUDIT_QUERY[order],
         [cursorSeqNo, toolName ?? null, actorId ?? null, eventType ?? null, limitNum + 1,
          correlationId ?? null],
       );
+      // The page: up to limitNum events, and up to AUDIT_PAGE_BUDGET_BYTES of them.
+      const want = groupByBudget(found.slice(0, limitNum).map(toLoc), AUDIT_PAGE_BUDGET_BYTES)[0] ?? [];
+      const rows = await loadEventsAt<{
+        seq_no: string; action_run_id: string; event_type: string;
+        actor_id: string; tool_name: string; payload_redacted: unknown;
+        metadata: unknown; created_at: Date; event_hash: string; prev_event_hash: string; byte_size: string | null;
+      }>(pool, want);
 
-      const hasMore = rows.length > limitNum;
-      const page    = hasMore ? rows.slice(0, limitNum) : rows;
+      const hasMore = found.length > want.length;
+      const page    = rows;
       const nextCursor = hasMore
         ? encodeCursor(Number(page[page.length - 1]!.seq_no), order)
         : null;
@@ -182,6 +192,7 @@ export function auditRouter(pool: Pool): express.Router {
           metadata:        within(r.metadata) ? r.metadata ?? null : null,
           ...(within(r.payload_redacted) ? {} : { payload_redacted_omitted: true }),
           ...(within(r.metadata) ? {} : { metadata_omitted: true }),
+          ...(Number(r.byte_size) > AUDIT_EVENT_MAX_BYTES ? { oversized: true } : {}),
           created_at:      isoOrNull(r.created_at),
           // Chain links (HMAC outputs; the key stays outside the DB).
           event_hash:      r.event_hash,

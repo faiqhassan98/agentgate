@@ -15,6 +15,13 @@ export interface RunsResponse {
   unverified_hidden_exact?: boolean;
   /** The page stopped before it was full; next_cursor continues it. */
   scan_stopped_early?: boolean;
+  /**
+   * The list may be missing runs: the gateway's run index is still being built, or rows changed
+   * under the page faster than it could re-read them. next_cursor is then never null.
+   */
+  incomplete?: boolean;
+  /** Lists served from the run index: its state, and whether it is behind the audit log. */
+  run_index?: { state: string; behind: boolean };
 }
 
 /** One page plus the timing of the request that fetched it, for that page's TTL countdowns. */
