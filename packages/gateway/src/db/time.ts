@@ -40,3 +40,24 @@ export const coalesceNow = (param: string): string =>
  */
 export const intervalSecs = (param: string): string =>
   `make_interval(secs => ${param})`;
+
+/**
+ * SQL expression for the start of a time window: now (or the injected clock) minus
+ * a number of seconds. Compare created_at with it.
+ *
+ * It is a scalar subquery on purpose. clock_timestamp() is volatile, so PostgreSQL
+ * evaluates a bare `now - interval` again for every row and can't use it as an index
+ * condition: the query then reads all the history it was meant to skip. A subquery is
+ * evaluated once, before the scan, and can be one.
+ *
+ * The planner doesn't know its value and assumes that a third of the rows are in the
+ * window, so for an agent with most of the rows a plain count still reads the whole table.
+ * A count compared with a limit therefore stops there, newest first:
+ *   SELECT count(*) FROM (SELECT FROM t WHERE ... ORDER BY created_at DESC LIMIT n) w
+ * with n the smallest count that decides. (Without statistics it may read the whole
+ * window first, never more.) See test/limitWindows.integration.test.ts.
+ * @param nowParam - a $N placeholder for the injected clock (NULL in production)
+ * @param secsParam - a $N placeholder for the window in seconds
+ */
+export const windowStart = (nowParam: string, secsParam: string): string =>
+  `(SELECT ${coalesceNow(nowParam)} - ${intervalSecs(secsParam)})`;

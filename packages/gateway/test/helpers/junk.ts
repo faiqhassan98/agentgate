@@ -79,8 +79,11 @@ export interface JunkEvent {
   metadata: Record<string, unknown>; keyId?: string; eventHash?: string;
 }
 
-/** Appends the events at the chain head, in order, in one statement (the login needs no key for this). */
-export async function junkEvents(app: Pool, events: JunkEvent[]): Promise<void> {
+/**
+ * Appends the events at the chain head, in order, in one statement (the login needs no key for
+ * this), dated `ageSeconds` ago: the login chooses created_at, up to 2 s ahead (migration 026).
+ */
+export async function junkEvents(app: Pool, events: JunkEvent[], ageSeconds = 0): Promise<void> {
   const CHUNK = 10_000;
   for (let i = 0; i < events.length; i += CHUNK) {
     const part = events.slice(i, i + CHUNK);
@@ -92,7 +95,7 @@ export async function junkEvents(app: Pool, events: JunkEvent[]): Promise<void> 
                                    prev_event_hash, event_hash, hmac_key_id, created_at, hash_version)
          SELECT h.seq_no + e.n, e.run_id, e.type, e.actor, e.tool, e.payload_hash, NULL, e.metadata,
                 CASE WHEN e.n = 1 THEN h.event_hash ELSE lag(e.event_hash) OVER (ORDER BY e.n) END,
-                e.event_hash, e.key_id, clock_timestamp(), 1
+                e.event_hash, e.key_id, clock_timestamp() - make_interval(secs => $9), 1
            FROM audit_lock_head() h,
                 unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[], $7::text[], $8::text[])
                   WITH ORDINALITY AS e(run_id, type, actor, tool, payload_hash, metadata, key_id, event_hash, n)
@@ -100,7 +103,7 @@ export async function junkEvents(app: Pool, events: JunkEvent[]): Promise<void> 
         [part.map(e => e.runId), part.map(e => e.type), part.map(e => e.actor ?? 'junk-agent'),
           part.map(e => e.tool ?? 'create_pull_request'), part.map(e => e.payloadHash ?? 'a'.repeat(64)),
           part.map(e => JSON.stringify(e.metadata)), part.map(e => e.keyId ?? 'k1'),
-          part.map(e => e.eventHash ?? randomBytes(32).toString('hex'))]);
+          part.map(e => e.eventHash ?? randomBytes(32).toString('hex')), ageSeconds]);
     } finally {
       c.release();
     }

@@ -2,7 +2,7 @@ import type { PoolClient } from 'pg';
 import { ReasonCode } from '@gateway/errors/codes';
 import type { PolicyVerdict } from '../types';
 import { ESCALATION_CAP, ESCALATION_WINDOW_MS, GRIND_CAP, GRIND_WINDOW_MS } from '../limits';
-import { coalesceNow, intervalSecs } from '@gateway/db/time';
+import { windowStart } from '@gateway/db/time';
 import type { ActionClass } from '@gateway/tools/registry';
 
 /**
@@ -12,6 +12,7 @@ import type { ActionClass } from '@gateway/tools/registry';
  *                BLOCKED_IDEMPOTENCY_GRIND. Reads are exempt (READ_RATE_CAP bounds them).
  *
  * Both run against the in-progress transaction, so the counts include the current run.
+ * Each count stops at the number that decides, and reads only the window (windowStart).
  *
  * PRECONDITION: caller MUST hold pg_advisory_xact_lock(hashtext(actorId)) before calling this
  * function, to serialise concurrent policy evaluations for the same actor. Without the lock,
@@ -27,9 +28,11 @@ export async function escalationCapRule(
   const verdicts: PolicyVerdict[] = [];
 
   const { rows: escRows } = await client.query<{ cnt: string }>(
-    `SELECT count(*) AS cnt FROM audit_events
-     WHERE actor_id = $1 AND event_type = 'escalated'
-       AND created_at > ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+    `SELECT count(*) AS cnt FROM (
+       SELECT FROM audit_events
+        WHERE actor_id = $1 AND event_type = 'escalated'
+          AND created_at > ${windowStart('$2', '$3')}
+        ORDER BY created_at DESC LIMIT ${ESCALATION_CAP}) w`,
     [actorId, clockOverride, ESCALATION_WINDOW_MS / 1000],
   );
   if (Number(escRows[0]!.cnt) >= ESCALATION_CAP) {
@@ -43,11 +46,16 @@ export async function escalationCapRule(
     return verdicts;
   }
 
+  // action_class || '': the same test, but the planner can't look the class up in its statistics.
+  // For an agent whose runs are nearly all reads it would expect never to reach the LIMIT, and
+  // could read the whole table instead of the index.
   const { rows: grindRows } = await client.query<{ cnt: string }>(
-    `SELECT count(*) AS cnt FROM action_runs
-     WHERE actor_id = $1
-       AND action_class <> 'read'
-       AND created_at > ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+    `SELECT count(*) AS cnt FROM (
+       SELECT FROM action_runs
+        WHERE actor_id = $1
+          AND (action_class || '') <> 'read'
+          AND created_at > ${windowStart('$2', '$3')}
+        ORDER BY created_at DESC LIMIT ${GRIND_CAP + 1}) w`,
     [actorId, clockOverride, GRIND_WINDOW_MS / 1000],
   );
   if (Number(grindRows[0]!.cnt) > GRIND_CAP) {

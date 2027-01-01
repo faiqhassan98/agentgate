@@ -128,7 +128,7 @@ Found by searching the gateway's source for the table and for each function that
 | `GET /audit` (`routes/audit.ts`) | A page of stored events | **No.** It shows what the table holds, junk included, and is documented as not a proof. |
 | `reconcileSummary` (`verify-chain`) | Each run's latest event with a `to` field | **No.** It runs only after the whole chain has verified, so there is no junk left to read. |
 | `register-audit-keys` | The earliest event under a key id | **No.** The question is about a key, not a run. Owner command; no index fits, so it can read the whole log once per new id. |
-| `escalationCapRule`, and the mismatch caps in `ActionService.ts` | How many events of one type an agent has in the last 10 minutes | **No.** Slots have no place for "any run of this agent". These have [a problem of their own](#other-findings-outside-the-three-items). |
+| `escalationCapRule`, and the mismatch caps in `ActionService.ts` | How many events of one type an agent has in the last 5 minutes | **No.** Slots have no place for "any run of this agent". Their own problem, reading old events, is [fixed](#other-findings-outside-the-three-items). |
 
 `verify-evidence` reads files, not the table.
 
@@ -700,11 +700,12 @@ Order:
 ## Other findings, outside the three items
 
 1. **Junk identity events naming an approver.** Now part of item 1 ([identity events](#identity-events)).
-2. **Per-agent rate limits read an agent's whole history.** Each proposal counts the agent's `escalated` events and runs of the last 10 minutes. The time condition uses `clock_timestamp()` in a form no index can use, so PostgreSQL goes through all of the agent's rows, however old [M]:
+2. **Per-agent rate limits read an agent's whole history.** Each proposal counts the agent's `escalated` events of the last 5 minutes and its runs of the last 10. The time condition used `clock_timestamp()` in a form no index can use, so PostgreSQL went through all of the agent's rows, however old [M]:
    - 100k old rows under one agent added about 45 ms to each request.
    - 300k old `escalated` events took 25 ms to count, and 0.06 ms with the time in a subquery, on a table of the same shape.
    - Genuine rows count too, so a busy agent gets slower by itself. Junk `escalated` events can't be deleted, so that part outlives a password rotation.
-   - The fix is a few lines in the queries, with no migration. **Not built: it is outside the three items and needs a decision.**
+   - **Fixed, with no migration.** The start of the window is now a scalar subquery, evaluated once and used as an index condition. That alone was not enough: for an agent with most of the rows, PostgreSQL still read the whole table once it had fresh statistics. So each count also stops at the number that decides, newest first.
+   - Junk dated inside the window still counts towards the limits, for 5 or 10 minutes ([operations.md](../operations.md#junk-and-the-per-agent-limits)).
 
 ## Appendix: how this was measured
 

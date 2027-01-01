@@ -1255,9 +1255,31 @@ Measured on a 4-core laptop, database container capped at 2 CPUs and 3 GB, data 
   a registered audit key id this gateway doesn't have. If the gateway was started before a rotation,
   restart it with the full ring. If the id is retired, the row is junk, or a genuine run whose key you
   gave up: `recover-runs` reports it under `junkUnderRetiredKey`.
-- **An agent with very many rows is slow for another reason.** Each request also counts the agent's
-  runs of the last 10 minutes, and that query goes through all its rows, however old: about 45 ms
-  for 100,000. This is open (see the design, "Other findings").
+
+### Junk and the per-agent limits
+
+Each request counts what the agent did recently: its runs (flood guard and grind cap, 10 minutes), its
+`escalated` events (escalation cap, 5 minutes) and, on a key reused with another payload, its
+`idempotency_mismatch` events (5 minutes). The counts don't check HMACs, so junk naming the agent counts too.
+
+| One agent, whole request | Before | Now |
+| --- | --- | --- |
+| No history | p50 9.9 ms | p50 9.9 ms |
+| 100,000 old runs and 300,000 old `escalated` events, a read | p50 107 ms | p50 9.8 ms |
+| The same, a write | p50 162 ms | p50 9.8 ms |
+
+Measured on a 4-core laptop, database container capped at 2 CPUs and 3 GB, data in memory. Rows read are
+checked in `test/limitWindows.integration.test.ts`.
+
+- **Old rows and events cost nothing**, genuine or junk: only the window is read, through an index.
+- **Junk dated inside a window still has an effect, and it ends by itself.** It can use up the agent's
+  limits, so the agent is refused (`429`, `BLOCKED_ESCALATION_CAP`, `BLOCKED_IDEMPOTENCY_GRIND`), and a
+  reused key is answered as over the mismatch cap. That lasts until 10 minutes after the last junk run and
+  5 minutes after the last junk event (at most 2 seconds more: the database accepts an event that far
+  ahead). Runs can't be dated by the login, and backdating an event only makes it leave sooner.
+- **Reading that junk is cheap.** Each count stops at its limit: 100,000 junk `escalated` events inside the
+  window took 0.9 ms to check (34 ms before). On a table that was never analyzed, or for the grind cap
+  when the junk runs are reads, a count can go through every row in the window, never beyond it.
 
 ### Runs the chain can't prove
 

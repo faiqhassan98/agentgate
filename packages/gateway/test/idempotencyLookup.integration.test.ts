@@ -329,7 +329,7 @@ describe('100k junk rows under one (actor, key)', () => {
     expect(await timed(times['freeAgain']!, () => look(findProposedRun, one, actor, KEY, known))).toBeNull();
     const id = await proposeNew(one, actor, KEY);
     expect(await propose(one, actor, KEY)).toMatchObject({ kind: 'idempotent', correlationId: id });
-    // The lookup, not the whole request: that also counts the agent's rows for its rate limit (about 50 ms for 100k).
+    // The lookup alone. What the whole request reads besides is limitWindows.integration.test.ts's.
     const genuineId = await rowId(id);
     for (let i = 0; i < ROUNDS; i++) expect(await timed(times['found']!, () => look(findProposedRun, one, actor, KEY, known))).toBe(genuineId);
 

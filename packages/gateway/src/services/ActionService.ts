@@ -19,7 +19,7 @@ import type { PolicyFn } from '../policy/types';
 import type { Clock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
 import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } from '../policy/limits';
-import { coalesceNow, intervalSecs } from '../db/time';
+import { coalesceNow, intervalSecs, windowStart } from '../db/time';
 import { postPendingRun } from '../connectors/slack/notify';
 import { idempotencyTag } from '../audit/tags';
 import { orderedScan } from '../db/orderedScan';
@@ -78,10 +78,13 @@ async function propose(
   // class in the last 10 minutes, reject with no writes — no run row, no audit event.
   // The in-transaction caps (grind, escalation, read rate cap) remain authoritative.
   // Uses DB time so instances with skewed JS clocks agree on the window boundary.
+  // The count stops at the number that refuses, and reads only the window (windowStart).
   const { rows: preCheckRows } = await pool.query<{ cnt: string }>(
-    `SELECT COUNT(*) AS cnt FROM action_runs
-     WHERE actor_id = $1
-       AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+    `SELECT COUNT(*) AS cnt FROM (
+       SELECT FROM action_runs
+        WHERE actor_id = $1
+          AND created_at >= ${windowStart('$2', '$3')}
+        ORDER BY created_at DESC LIMIT ${PRE_CHECK_CAP + 1}) w`,
     [actorId, clockOverride, PRE_CHECK_WINDOW_MS / 1000],
   );
   if (Number(preCheckRows[0]!.cnt) > PRE_CHECK_CAP) {
@@ -404,18 +407,22 @@ async function handleIdempotentConflict(
 
     // Count mismatch events for this actor in the current window (inside lock).
     const { rows: capRows } = await client.query<{ cnt: string }>(
-      `SELECT COUNT(*) AS cnt FROM audit_events
-       WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
-         AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+      `SELECT COUNT(*) AS cnt FROM (
+         SELECT FROM audit_events
+          WHERE actor_id = $1 AND event_type = 'idempotency_mismatch'
+            AND created_at >= ${windowStart('$2', '$3')}
+          ORDER BY created_at DESC LIMIT ${MISMATCH_CAP}) w`,
       [actorId, clockOverride, MISMATCH_WINDOW_MS / 1000],
     );
 
     if (Number(capRows[0]!.cnt) >= MISMATCH_CAP) {
       // Check if a capped event was already written in this window.
       const { rows: cappedRows } = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*) AS cnt FROM audit_events
-         WHERE actor_id = $1 AND event_type = 'idempotency_mismatch_capped'
-           AND created_at >= ${coalesceNow('$2')} - ${intervalSecs('$3')}`,
+        `SELECT COUNT(*) AS cnt FROM (
+           SELECT FROM audit_events
+            WHERE actor_id = $1 AND event_type = 'idempotency_mismatch_capped'
+              AND created_at >= ${windowStart('$2', '$3')}
+            ORDER BY created_at DESC LIMIT 1) w`,
         [actorId, clockOverride, MISMATCH_WINDOW_MS / 1000],
       );
       if (Number(cappedRows[0]!.cnt) === 0) {
