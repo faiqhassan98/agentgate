@@ -30,7 +30,7 @@ import { performance } from 'node:perf_hooks';
 import { chainedEventFromRow, eventHashProblem } from './chain';
 import { alertOnce } from './alerts';
 import type { EventRow, Queryable } from './proof';
-import { forEachEventAt, readCost, toLoc } from './eventReads';
+import { forEachEventAt, readCost, toLoc, type EventLoc } from './eventReads';
 import { orderedScan } from '../db/orderedScan';
 
 export interface RunRef { id: string; correlation_id: string }
@@ -100,6 +100,47 @@ export interface CheckOptions {
   timing?: CheckTiming;
   /** Called for each run checked here whose first proposed event does not verify (null: it has none). */
   onJunk?: (runId: string, first: { keyId: string; problem: string } | null) => void;
+  /** What locateProposals found for these runs, so it isn't looked up again. */
+  located?: LocatedProposals;
+}
+
+/** Where runs' first proposed events are (null: looked up, and the run has none). A run not in it wasn't looked up. */
+export type LocatedProposals = ReadonlyMap<string, EventLoc | null>;
+
+/** Finds the first proposed event of each run: seq_no and size, no event is loaded. */
+async function firstProposed(db: Queryable, runs: readonly RunRef[], t: CheckTiming): Promise<Array<EventLoc & { id: string }>> {
+  const t0 = performance.now();
+  const { rows } = await db.query<{ id: string; seq_no: string; byte_size: string | null }>(
+    `SELECT r.id, e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
+       CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events
+                            WHERE action_run_id = r.id AND event_type = 'proposed'
+                            ORDER BY seq_no LIMIT 1) e`,
+    [runs.map(r => r.id)]);
+  t.locateMs += performance.now() - t0;
+  t.located += rows.length;
+  return rows.map(r => ({ ...toLoc(r), id: r.id }));
+}
+
+/**
+ * The first half of checkProposals, for a caller that reads ahead (the index build): where
+ * the first proposed event of each run not yet known is. It loads no event, so it takes
+ * none of the byte budget. The runs' rows must have been read before this: a genuine run's
+ * proposal commits with its row, so it is found.
+ */
+export async function locateProposals(
+  db: Queryable, runs: readonly RunRef[], opts: { verdicts?: ProposalVerdicts; timing?: CheckTiming } = {},
+): Promise<LocatedProposals> {
+  const verdicts = opts.verdicts ?? processVerdicts;
+  const t = opts.timing ?? newCheckTiming();
+  const at = new Map<string, EventLoc | null>();
+  const todo = runs.filter(r => verdicts.get(r) === undefined);
+  for (let i = 0; i < todo.length; i += CHECK_CHUNK) {
+    const part = todo.slice(i, i + CHECK_CHUNK);
+    const found = await firstProposed(db, part, t);
+    for (const r of part) at.set(r.id, null);
+    for (const { id, ...loc } of found) at.set(id, loc);
+  }
+  return at;
 }
 
 /**
@@ -126,19 +167,14 @@ export async function checkProposals(
   let checked = 0;
   for (let i = 0; i < todo.length && bytesLeft > 0; i += CHECK_CHUNK) {
     const part = todo.slice(i, i + CHECK_CHUNK);
-    // Locate each run's first proposed event, then load them in bounded queries (src/audit/eventReads.ts).
-    let t0 = performance.now();
-    const { rows: found } = await db.query<{ id: string; seq_no: string; byte_size: string | null }>(
-      `SELECT r.id, e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
-         CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events
-                              WHERE action_run_id = r.id AND event_type = 'proposed'
-                              ORDER BY seq_no LIMIT 1) e`,
-      [part.map(r => r.id)]);
-    t.locateMs += performance.now() - t0;
-    t.located += found.length;
+    // Locate each run's first proposed event (unless it was looked up ahead), then load them in
+    // bounded queries (src/audit/eventReads.ts).
+    const ahead = part.flatMap(r => { const l = opts.located?.get(r.id); return l ? [{ ...l, id: r.id }] : []; });
+    const rest = part.filter(r => opts.located?.get(r.id) === undefined);
+    const found = rest.length > 0 ? [...ahead, ...await firstProposed(db, rest, t)] : ahead;
     // Within maxBytes: the events that fit; runs whose event doesn't stay unknown.
     const skipped = new Set<string>();
-    const locs = found.map(r => ({ ...toLoc(r), id: r.id })).filter(l => {
+    const locs = found.filter(l => {
       if (bytesLeft <= 0) { skipped.add(l.id); return false; }
       bytesLeft -= readCost(l.size);
       return true;
@@ -147,7 +183,7 @@ export async function checkProposals(
     const why = new Map<string, { keyId: string; problem: string }>();
     const byId = new Map(part.map(r => [r.id, r]));
     let verifyMs = 0;
-    t0 = performance.now();
+    const t0 = performance.now();
     await forEachEventAt<EventRow>(db, locs, rows => {
       const v0 = performance.now();
       t.loaded += rows.length;

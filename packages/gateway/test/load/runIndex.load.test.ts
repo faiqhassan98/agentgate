@@ -58,7 +58,7 @@ const AT_100K = 100_000;
  * genuine runs and the flood, and stops. 'startup' measures startup with the flood already
  * there (no reset), e.g. once after restarting the database container (cold) and once more
  * (warm); LOAD_STARTUP_LABEL names the measurement. 'queue' measures the idle executor, the
- * queue and approval-to-execution on it; LOAD_VACUUM=1 vacuums first. LOAD_LIVE_FLOOD=1 adds
+ * queue (also with its hidden-count cache left on) and approval-to-execution on it; LOAD_VACUUM=1 vacuums first. LOAD_LIVE_FLOOD=1 adds
  * approvals while junk approved runs are being written (it leaves those rows behind).
  * 'recover' runs recover-runs, dry run and --apply: last, it removes the flood.
  */
@@ -182,8 +182,9 @@ interface QueueResult { total: Stats; steps: Record<keyof QueueTiming, Stats> }
 /**
  * GET /runs?state=pending_approval page 1, each with a cold hidden count (the 10 s cache is
  * cleared before every request), with the gateway's own time per step (QueueTiming).
+ * keepCache: with the cache left on, as in the gateway (filled before the first request measured).
  */
-async function queuePolls(idx: RunIndex, n = 100): Promise<QueueResult> {
+async function queuePolls(idx: RunIndex, n = 100, keepCache = false): Promise<QueueResult> {
   const timings: QueueTiming[] = [];
   const http = createApp(config, app, catalog, undefined, undefined, undefined, { runIndex: idx, onQueueTiming: t => timings.push(t) });
   const get = () => request(http).get('/runs?state=pending_approval&limit=25').set('Authorization', `Bearer ${APPROVER_TOKEN}`);
@@ -191,7 +192,7 @@ async function queuePolls(idx: RunIndex, n = 100): Promise<QueueResult> {
   timings.length = 0;
   const xs: number[] = [];
   for (let i = 0; i < n; i++) {
-    resetHiddenCounts_TEST_ONLY();
+    if (!keepCache) resetHiddenCounts_TEST_ONLY();
     const [ms, res] = await time(async () => get());
     expect(res.status).toBe(200);
     expect(res.body.runs).toHaveLength(25);
@@ -509,6 +510,10 @@ afterAll(async () => {
     const r = await queuePolls(idx);
     note(`${label}_queue`, r);
     expect(r.total.p95).toBeLessThanOrEqual(100);
+  });
+
+  it('queue page 1, the hidden count cached as in the gateway (reported)', async () => {
+    note(`${label}_queue_cache_on`, await queuePolls(idx, 100, true));
   });
 
   it('approval to execution (reported)', async () => {

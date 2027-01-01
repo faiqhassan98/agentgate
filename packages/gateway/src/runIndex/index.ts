@@ -17,7 +17,9 @@
  *
  * Entries (src/runIndex/store.ts):
  *  - built at startup: the chain head is read first, then every row in a working
- *    state whose first proposed event verifies (src/audit/proposals.ts);
+ *    state whose first proposed event verifies (src/audit/proposals.ts), a batch at a
+ *    time; while one batch is checked, the next one's rows and where their events are
+ *    are read (never the events themselves);
  *  - followed: audit events after the head, by seq_no, in bounded batches (seq
  *    span and bytes: src/audit/eventReads.ts); a verified 'proposed' event adds
  *    its run (if genuine), other verified state changes update the hints, verified
@@ -43,7 +45,9 @@ import type { KeyRing } from '../config';
 import { orderedScan } from '../db/orderedScan';
 import { logger } from '../logger';
 import { chainedEventFromRow, eventHashProblem, type ChainedEvent } from '../audit/chain';
-import { checkProposals, newCheckTiming, processVerdicts, type CheckTiming, type ProposalVerdicts } from '../audit/proposals';
+import {
+  checkProposals, locateProposals, newCheckTiming, processVerdicts, type CheckTiming, type LocatedProposals, type ProposalVerdicts,
+} from '../audit/proposals';
 import { forEachEvent, forEachEventAt, toLoc } from '../audit/eventReads';
 import type { EventRow } from '../audit/proof';
 import { FINISHING_TYPES, indexActionFor, STATE_CHANGING_TYPES } from './classify';
@@ -69,18 +73,24 @@ export interface RunIndexOptions {
   reconcileIntervalMs?: number;
   /** Rows per reconcile step, and per build step. */
   scanBatch?: number;
-  /** Test hook: delay before each build step (ms). */
+  /** Test hook: delay before each batch of a build is read (ms). */
   buildStepDelayMs?: number;
   /** Test hook: the proposal verdict cache (default: the process's, shared with every path). */
   verdicts?: ProposalVerdicts;
 }
 
-/** What the last build or rebuild took (also logged as run_index_built). Milliseconds unless named otherwise. */
+/**
+ * What the last build or rebuild took (also logged as run_index_built). Milliseconds unless
+ * named otherwise. Rows are read and events located for one batch while the batch before it
+ * is checked, so the parts add up to more than duration_ms.
+ */
 export interface BuildTiming {
   mode: 'building' | 'rebuilding';
   duration_ms: number;
   rows_read: number;
   genuine_added: number;
+  /** Waiting for a batch's rows and event locations with nothing to check meanwhile. */
+  fetch_wait_ms: number;
   /** Reading working rows from action_runs, batch by batch. */
   row_scan_ms: number;
   /** Checking those rows' proposals (all of the next four, plus the verdict cache). */
@@ -123,6 +133,23 @@ export function rowHint(r: HintRow): RowHint {
   return { state: r.current_state, claimed: r.claimed, createdUs: num(r.created_us), updatedUs: num(r.updated_us), ttlUs: num(r.ttl_us) };
 }
 
+/** Where a scan of the working rows is: a state (its place in WORKING_STATES) and the id it has read to. */
+interface ScanPos { state: number; after: string }
+const SCAN_START: ScanPos = { state: 0, after: NIL_UUID };
+
+/** A batch of working rows, with all that its check needs before an event is loaded. */
+interface Batch {
+  rows: Array<HintRow & { correlation_id: string }>;
+  /** Where the first proposed event of each row's run is. */
+  located: LocatedProposals;
+  /** Taken before the rows were read, however long ago that was (IndexStore.addFromRead). */
+  readStamp: number;
+  /** Where the next batch starts (null: this was the last one). */
+  next: ScanPos | null;
+}
+
+interface ScanTiming { waitMs: number; rowScanMs: number; proofMs: number; check: CheckTiming }
+
 /** The chain head's seq_no. Anything else throws: following from a seq that compares with nothing would never end. */
 function headSeq(v: string): number {
   const n = Number(v);
@@ -146,12 +173,16 @@ export class RunIndex {
   private refreshing = false;
   private refreshState = { ok: true, failures: 0, lastOkAt: null as number | null, lastError: null as string | null };
   private reconciling = false;
-  private reconcileCursor = { state: 0, after: NIL_UUID };
+  private reconcileCursor = SCAN_START;
   private finishOffset = 0;
   private reconcileCycles = 0;
   private overLimit = false;
   private stopped = false;
+  /** The scan in progress, or the last one; the ones it replaced ended before it began (build). Never rejects. */
   private building: Promise<void> | null = null;
+  /** Counts the scans: a scan that is no longer the latest one stops at its next batch. */
+  private scans = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private timers: Array<ReturnType<typeof setInterval>> = [];
   private readonly o: Required<Omit<RunIndexOptions, 'verdicts'>>;
   private readonly verdicts: ProposalVerdicts;
@@ -176,10 +207,7 @@ export class RunIndex {
   /** Starts the build, then following, refreshing and reconciling. Also takes this instance's own events. */
   start(): void {
     setLocalEventSink(events => this.noteLocal(events));
-    this.building = this.scan('building').catch((err: unknown) => {
-      logger.error({ step: 'run_index_build', err }, 'run index: build failed; the paths keep walking; retrying');
-      this.retryBuild();
-    });
+    this.build('building', 'run index: build failed; the paths keep walking; retrying');
     const every = (ms: number, fn: () => Promise<unknown>) => {
       const t = setInterval(() => {
         if (this.stopped) return;
@@ -194,22 +222,36 @@ export class RunIndex {
     every(this.o.reconcileIntervalMs, () => this.reconcileStep());
   }
 
-  private retryBuild(): void {
-    if (this.stopped) return;
-    const t = setTimeout(() => {
-      this.building = this.scan(this.state === 'building' ? 'building' : 'rebuilding').catch((err: unknown) => {
-        logger.error({ step: 'run_index_build', err }, 'run index: build failed; retrying');
-        this.retryBuild();
-      });
-    }, 5000);
-    t.unref?.();
+  /**
+   * Starts a scan once the one before it has ended, with whatever that one was reading: two
+   * never run at once. A failed scan is started again after 5 s.
+   */
+  private build(mode: 'building' | 'rebuilding', ifItFails: string): void {
+    const before = this.building;
+    const no = ++this.scans;
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.building = (async () => {
+      await before;
+      if (this.over(no)) return;
+      await this.scan(mode, no);
+    })().catch((err: unknown) => {
+      logger.error({ step: 'run_index_build', err }, ifItFails);
+      if (this.over(no)) return;
+      this.retryTimer = setTimeout(() => this.build(this.state === 'building' ? 'building' : 'rebuilding', 'run index: build failed; retrying'), 5000);
+      this.retryTimer.unref?.();
+    });
   }
+
+  /** Whether scan number `no` should end: the index is stopping, or a later scan replaces it. */
+  private over(no: number): boolean { return this.stopped || no !== this.scans; }
 
   /** Ends the timers and waits for what is running: afterwards the index sends no more queries. */
   async stop(): Promise<void> {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     setLocalEventSink(null);
     await Promise.allSettled([this.building, this.followChain, this.localChain, ...this.passes]);
   }
@@ -255,32 +297,57 @@ export class RunIndex {
    * Reads the chain head, then every working row (by state, in id order), adding
    * the genuine ones; then the follower starts at that head. A rebuild keeps the
    * entries already held (hints) and adds what the database holds now.
+   *
+   * While a batch is checked (loading its events, then HMACs, on one core), the next batch
+   * is fetched: at most one ahead, and it loads no event, so the scan never asks for the
+   * byte budget while it holds some. Batches are read one after the other and added in that
+   * order. The scan ends only once the fetch it started has ended too.
    */
-  private async scan(mode: 'building' | 'rebuilding'): Promise<void> {
+  private async scan(mode: 'building' | 'rebuilding', no: number): Promise<void> {
     const t0 = performance.now();
     this.state = mode;
     const head = await this.readHead();
+    if (this.over(no)) return;
     let rows = 0;
     let added = 0;
-    const timing = { rowScanMs: 0, proofMs: 0, check: newCheckTiming() };
-    for (const st of WORKING_STATES) {
-      for (let after = NIL_UUID; ;) {
-        if (this.stopped) return;
+    const timing: ScanTiming = { waitMs: 0, rowScanMs: 0, proofMs: 0, check: newCheckTiming() };
+    const fetchAhead = (pos: ScanPos): Promise<Batch> => {
+      const batch = (async () => {
         if (this.o.buildStepDelayMs > 0) await sleep(this.o.buildStepDelayMs);
-        const batch = await this.scanStep(st, after, timing);
-        rows += batch.rows;
-        added += batch.added;
-        if (batch.last === null) break;
-        after = batch.last;
+        return this.fetchBatch(pos, timing);
+      })();
+      // If it fails, it fails where it is awaited (below), which can be a whole check later: until
+      // then it must not count as an unhandled rejection, which ends the process.
+      batch.catch(() => undefined);
+      return batch;
+    };
+    let ahead: Promise<Batch> | null = fetchAhead(SCAN_START);
+    try {
+      while (ahead !== null) {
+        const t1 = performance.now();
+        const batch: Batch = await ahead;
+        timing.waitMs += performance.now() - t1;
+        if (this.over(no)) return;
+        ahead = batch.next === null ? null : fetchAhead(batch.next);
+        rows += batch.rows.length;
+        added += await this.checkBatch(batch, timing);
       }
+    } finally {
+      await ahead?.catch(() => undefined);
     }
     // The follower starts from the head read first (events after it may repeat rows already read: harmless).
-    await this.withFollow(async () => { this.watermark = head; this.lastHead = head.seq; });
+    const built = await this.withFollow(async () => {
+      if (this.over(no)) return false;
+      this.watermark = head;
+      this.lastHead = head.seq;
+      this.state = 'ready';
+      return true;
+    });
+    if (!built) return;
     this.refreshState.lastOkAt = performance.now(); // every row was just read
-    this.state = 'ready';
     const r1 = (ms: number) => Math.round(ms * 10) / 10;
     this.lastBuildTiming = {
-      mode, duration_ms: r1(performance.now() - t0), rows_read: rows, genuine_added: added,
+      mode, duration_ms: r1(performance.now() - t0), rows_read: rows, genuine_added: added, fetch_wait_ms: r1(timing.waitMs),
       row_scan_ms: r1(timing.rowScanMs), proposal_check_ms: r1(timing.proofMs), runs_checked: timing.check.checked,
       event_locate_ms: r1(timing.check.locateMs), events_located: timing.check.located,
       event_load_ms: r1(timing.check.loadMs), events_loaded: timing.check.loaded, event_verify_ms: r1(timing.check.verifyMs),
@@ -289,25 +356,34 @@ export class RunIndex {
     await this.catchUp(this.o.followBudgetMs);
   }
 
-  /** One batch of working rows in `state` after `after`: adds the genuine ones. last: null at the end. */
-  private async scanStep(state: string, after: string, timing?: { rowScanMs: number; proofMs: number; check: CheckTiming }): Promise<{ rows: number; added: number; last: string | null }> {
+  /** Reads the batch at `pos`: its rows, then where the first proposed event of each is. Loads no event. */
+  private async fetchBatch(pos: ScanPos, timing?: ScanTiming): Promise<Batch> {
     const readStamp = this.store.nextStamp();
     let t0 = performance.now();
     const { rows } = await orderedScan<HintRow & { correlation_id: string }>(this.pool,
       `SELECT ${ROW_HINT_COLUMNS}, correlation_id FROM action_runs
-        WHERE current_state = $2 AND id > $1::uuid ORDER BY id LIMIT ${this.o.scanBatch}`, [after, state]);
+        WHERE current_state = $2 AND id > $1::uuid ORDER BY id LIMIT ${this.o.scanBatch}`, [pos.after, WORKING_STATES[pos.state]]);
     if (timing) timing.rowScanMs += performance.now() - t0;
-    if (rows.length === 0) return { rows: 0, added: 0, last: null };
     t0 = performance.now();
-    const { verdict } = await checkProposals(this.pool, this.o.keys, rows, {
-      site: 'run_index', verdicts: this.verdicts, ...(timing ? { timing: timing.check } : {}),
+    const located = await locateProposals(this.pool, rows, { verdicts: this.verdicts, ...(timing ? { timing: timing.check } : {}) });
+    if (timing) timing.proofMs += performance.now() - t0;
+    const next = rows.length >= this.o.scanBatch ? { state: pos.state, after: rows[rows.length - 1]!.id }
+      : pos.state + 1 < WORKING_STATES.length ? { state: pos.state + 1, after: NIL_UUID } : null;
+    return { rows, located, readStamp, next };
+  }
+
+  /** Checks a batch's proposals (this loads their events) and adds the genuine runs. Returns how many it added. */
+  private async checkBatch(b: Batch, timing?: ScanTiming): Promise<number> {
+    const t0 = performance.now();
+    const { verdict } = await checkProposals(this.pool, this.o.keys, b.rows, {
+      site: 'run_index', verdicts: this.verdicts, located: b.located, ...(timing ? { timing: timing.check } : {}),
     });
     if (timing) timing.proofMs += performance.now() - t0;
     let added = 0;
-    for (const r of rows) {
-      if (verdict.get(r.id) === true && this.store.addFromRead(r.id, rowHint(r), readStamp)) added++;
+    for (const r of b.rows) {
+      if (verdict.get(r.id) === true && this.store.addFromRead(r.id, rowHint(r), b.readStamp)) added++;
     }
-    return { rows: rows.length, added, last: rows.length < this.o.scanBatch ? null : rows[rows.length - 1]!.id };
+    return added;
   }
 
   // ── Follow ──────────────────────────────────────────────────────────────────
@@ -342,10 +418,7 @@ export class RunIndex {
     logger.error({ step: 'run_index_rewind', seq_no: this.watermark?.seq }, 'run index: the audit chain no longer holds the event it had followed to (database restored to an earlier point?); rebuilding, keeping the entries held meanwhile');
     this.watermark = null;
     this.state = 'rebuilding';
-    this.building = this.scan('rebuilding').catch((err: unknown) => {
-      logger.error({ step: 'run_index_build', err }, 'run index: rebuild failed; retrying');
-      this.retryBuild();
-    });
+    this.build('rebuilding', 'run index: rebuild failed; retrying');
   }
 
   private async followStep(): Promise<'caught_up' | 'progress' | 'rewind'> {
@@ -478,16 +551,10 @@ export class RunIndex {
     if (this.reconciling || this.state !== 'ready') return;
     this.reconciling = true;
     try {
-      const c = this.reconcileCursor;
-      const st = WORKING_STATES[c.state]!;
-      const r = await this.scanStep(st, c.after);
-      if (r.last === null) {
-        c.after = NIL_UUID;
-        c.state = (c.state + 1) % WORKING_STATES.length;
-        if (c.state === 0) this.reconcileCycles++;
-      } else {
-        c.after = r.last;
-      }
+      const batch = await this.fetchBatch(this.reconcileCursor);
+      await this.checkBatch(batch);
+      if (batch.next === null) this.reconcileCycles++;
+      this.reconcileCursor = batch.next ?? SCAN_START;
       await this.removeFinished();
     } finally {
       this.reconciling = false;

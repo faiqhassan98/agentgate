@@ -1,11 +1,13 @@
 /**
  * Every query that pages or counts action_runs by state or id costs what it returns,
- * whatever the planner's statistics say (src/db/orderedScan.ts). Each path below is run
- * for real, on a pool that records the plan of each action_runs query it sends
- * (test/helpers/explain.ts), under four sets of statistics:
+ * whatever the planner's statistics say (src/db/orderedScan.ts), and so does every query
+ * these paths send to audit_events (EVENT_QUERIES). Each path below is run for real, on a
+ * pool that records the plan of each query it sends to either table
+ * (test/helpers/explain.ts), under four sets of statistics on both:
  *  - none: the table was never analyzed (as after a flood with autovacuum behind);
  *  - restored: the row count is known, nothing about the columns (as after pg_restore);
- *  - stale: analyzed while every working state was rare, then flooded;
+ *  - stale: analyzed while every working state and every 'proposed' event was rare, then
+ *    flooded;
  *  - fresh: analyzed after the flood.
  */
 import { randomUUID } from 'node:crypto';
@@ -15,12 +17,14 @@ import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
 import { seedRun, type SeededRun } from './helpers/seedRuns';
-import { junkRuns } from './helpers/junk';
-import { explainingPool, type Explained } from './helpers/explain';
+import { junkEvents, junkRuns } from './helpers/junk';
+import { explainingPool, readsTable, type Explained, type ScannedTable } from './helpers/explain';
 import { loadConfig, type GatewayConfig } from '../src/config';
 import { createApp } from '../src/app';
 import { loadCatalog } from '../src/tools/catalog';
 import type { ToolCatalog } from '../src/tools/registry';
+import { chainedEventFromRow } from '../src/audit/chain';
+import { loadRunView, proveExecution, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../src/audit/proof';
 import { ProposalVerdicts, walkVerified } from '../src/audit/proposals';
 import { RunIndex, WORKING_STATES } from '../src/runIndex';
 import { computeHidden } from '../src/runIndex/hidden';
@@ -40,6 +44,14 @@ const APP_PW = 'plans-app-pw-not-a-secret';
 const APPROVER_TOKEN = 'plans-approver-token-that-is-32-ch!';
 /** Junk rows per flooded state: enough that reading a whole state is never the cheapest honest plan for a page. */
 const FLOOD = 25_000;
+/**
+ * Junk 'proposed' events, naming runs that don't exist: enough that reading the whole log is
+ * never the cheapest honest plan for the events of a few runs, or of a short range of seqs.
+ * (For 1,000 runs at once it still is: docs/operations.md, "Planner statistics".)
+ */
+const EVENT_FLOOD = 100_000;
+/** Events the index has not followed yet, where a path needs some. */
+const BEHIND = 2_000;
 
 const { pool: admin, plans: adminPlans } = explainingPool({ connectionString: DB_URL, max: 4 });
 let app: Pool;
@@ -48,6 +60,11 @@ let config: GatewayConfig;
 let catalog: ToolCatalog;
 let genuine: SeededRun[] = [];
 
+/** Junk events, each naming a run that doesn't exist. */
+const someEvents = (n: number, type: string) => Array.from({ length: n }, () => ({
+  runId: randomUUID(), type, metadata: { correlation_id: randomUUID(), idempotency_key: randomUUID() },
+}));
+
 function openApp(): void {
   const u = new URL(DB_URL);
   ({ pool: app, plans } = explainingPool({ connectionString: `postgres://agentgate_app:${APP_PW}@${u.host}${u.pathname}`, max: 6 }));
@@ -55,12 +72,15 @@ function openApp(): void {
 
 // ── The statistics ────────────────────────────────────────────────────────────
 
-const TABLE_AND_INDEXES = `(oid = 'action_runs'::regclass OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'action_runs'::regclass))`;
-const noColumnStatistics = () => admin.query(`DELETE FROM pg_catalog.pg_statistic WHERE starelid = 'public.action_runs'::regclass`);
+const SCANNED = `('public.action_runs'::regclass, 'public.audit_events'::regclass)`;
+const indexesOf = (column: string) => `${column} IN (SELECT indexrelid FROM pg_index WHERE indrelid IN ${SCANNED})`;
+const TABLE_AND_INDEXES = `(oid IN ${SCANNED} OR ${indexesOf('oid')})`;
+// An index on an expression has statistics of its own.
+const noColumnStatistics = () => admin.query(`DELETE FROM pg_catalog.pg_statistic WHERE starelid IN ${SCANNED} OR ${indexesOf('starelid')}`);
 
 const STATISTICS: Array<[string, () => Promise<unknown>]> = [
   ['stale', async () => undefined], // as beforeAll leaves it
-  ['fresh', () => admin.query('ANALYZE action_runs')],
+  ['fresh', () => admin.query('ANALYZE action_runs, audit_events')],
   ['restored', noColumnStatistics],
   ['none', async () => {
     await noColumnStatistics();
@@ -86,13 +106,16 @@ beforeAll(async () => {
   openApp();
   // Autovacuum would change the statistics under the test.
   await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
+  await admin.query('ALTER TABLE audit_events SET (autovacuum_enabled = false)');
   await junkRuns(app, 5000, { state: 'blocked', retention: 'none' });
   for (const state of ['pending_approval', 'pending_approval', 'approved', 'outcome_unknown'] as const) {
     genuine.push(await seedRun(admin, config, { state, actorId: 'plans-agent', approvedBy: 'plans-approver', ttlSeconds: 86_400 }));
   }
   await registerAuditKeys(admin, config.auditHmacKeys);
-  await admin.query('ANALYZE action_runs'); // every working state is rare
+  await junkEvents(app, someEvents(5000, 'detail_viewed'));
+  await admin.query('ANALYZE action_runs, audit_events'); // every working state is rare, and so are 'proposed' events
   for (const state of ['pending_approval', 'approved', 'executing', 'outcome_unknown'] as const) await junkRuns(app, FLOOD, { state });
+  await junkEvents(app, someEvents(EVENT_FLOOD, 'proposed'));
   // One the History list finds on its first page.
   genuine.push(await seedRun(admin, config, { state: 'approved', actorId: 'plans-agent', approvedBy: 'plans-approver', ttlSeconds: 86_400 }));
 });
@@ -151,9 +174,51 @@ const BY_STATE_UPDATED = /^action_runs_state_updated$/;
 /** An index with the id right after what the query fixes: an id is one lookup. */
 const BY_ID = /^action_runs_(pkey|state_id|executor_approved_idx)$/;
 
+const EVENTS_BY_SEQ = /^audit_events_pkey$/;
+/** An index with the run right first. */
+const EVENTS_BY_RUN = /^(audit_events_run_type_seq|idx_audit_events_run_seq)$/;
+const SEQ_RANGE = /seq_no >=? .*seq_no <=? /;
+const SEQ_LIST = /seq_no = /;
+const RUN_COND = /action_run_id = /;
+const bySeqList = { index: EVENTS_BY_SEQ, cond: SEQ_LIST };
+const bySeqRange = { index: EVENTS_BY_SEQ, cond: SEQ_RANGE };
+const byRun = { index: EVENTS_BY_RUN, cond: RUN_COND };
+
+/**
+ * Every audit_events query the paths send, by its text, with the index it must read and what
+ * that index must be asked for. The index by name: audit_events_proposed_idem (every
+ * 'proposed' event, by actor and key) takes a range of seq_no as its condition too, and is
+ * read whole for it. What these find is bounded (a span of seqs, a list of seqs or runs), so
+ * a bitmap scan of it, and sorting it, are fine.
+ */
+const EVENT_QUERIES = {
+  // The hidden count: the event at the watermark, and the proposals of the next RECENT_SPAN events.
+  hiddenCount: { sql: /^SELECT \(SELECT string_agg\(r\.id::text.* AS w_hash, .* AS recent$/, scans: [bySeqList, bySeqRange] },
+  // The follower.
+  followerWatermark: { sql: /^SELECT h\.seq_no AS head_seq, \(SELECT e\.event_hash/, scans: [bySeqList] },
+  followerRange: { sql: /WHERE seq_no > \$1::bigint AND seq_no <= \$2::bigint AND event_type = ANY/, scans: [bySeqRange] },
+  followerEnd: { sql: /^SELECT event_hash FROM public\.audit_events WHERE seq_no = \$1::bigint$/, scans: [bySeqList] },
+  ownEvents: { sql: /^SELECT h\.seq_no AS head, e\.seq_no, e\.event_hash/, scans: [bySeqList] },
+  // Proposal checks, and loading located events (every path).
+  firstProposed: { sql: /CROSS JOIN LATERAL \(SELECT seq_no, byte_size FROM public\.audit_events WHERE action_run_id = r\.id AND event_type = 'proposed' ORDER BY seq_no LIMIT 1\)/, scans: [byRun] },
+  load: { sql: /FROM public\.audit_events WHERE seq_no = ANY\(\$1::bigint\[\]\)$/, scans: [bySeqList] },
+  // Run views and proofs.
+  ofRun: { sql: /WHERE action_run_id = \$1 AND event_type = ANY\(\$2::text\[\]\) AND seq_no > \$3::bigint OFFSET 0/, scans: [byRun] },
+  ofRuns: { sql: /WHERE action_run_id = ANY\(\$1::uuid\[\]\) AND event_type = ANY\(\$2::text\[\]\) AND seq_no > \$3::bigint OFFSET 0/, scans: [byRun] },
+  neighbours: { sql: /^SELECT h\.seq_no AS head_seq, h\.event_hash AS head_hash/, scans: [bySeqList] },
+  // Exports, and the audit writer.
+  exportRuns: { sql: /WHERE action_run_id = ANY\(\$1::uuid\[\]\) AND seq_no > \$2::bigint OFFSET 0/, scans: [byRun] },
+  exportWindow: { sql: /WHERE seq_no BETWEEN \$1::bigint AND \$2::bigint AND seq_no > \$3::bigint OFFSET 0/, scans: [bySeqRange] },
+  exportKeyIds: { sql: /AS kid FROM unnest\(\$1::uuid\[\]\).* WHERE action_run_id = r\.id AND event_type = 'proposed' ORDER BY seq_no LIMIT 1\)/, scans: [byRun] },
+  writerHead: { sql: /^SELECT clock_timestamp\(\) AS db_now, .* LEFT JOIN audit_events e ON e\.seq_no = \$1::bigint$/, scans: [bySeqList] },
+} satisfies Record<string, { sql: RegExp; scans: Array<{ index: RegExp; cond: RegExp }> }>;
+type EventQuery = keyof typeof EVENT_QUERIES;
+
 interface Path {
   name: string;
   run: () => Promise<unknown>;
+  /** The audit_events queries it must send (whatever it sends must be in EVENT_QUERIES). */
+  events?: EventQuery[];
   /** The index for each kind of query the path sends (by its text). Every action_runs query must match one, every one must occur. */
   expect: Array<{ sql: RegExp; index: RegExp; /** A lookup of a bounded list of ids (the index condition names them): a bitmap scan of them, and sorting them, are fine. */ byIds?: true; /** The index gives the time order; equal times are ordered by id in an Incremental Sort. */ incremental?: true; wholeTable?: true }>;
   /** Sent on the admin pool (recover-runs). */
@@ -167,6 +232,7 @@ const PATHS: Path[] = [
     name: 'index build and reconcile',
     run: async () => { const idx = await builtIndex(); await idx.reconcileStep(); await idx.stop(); },
     expect: [{ sql: /current_state = \$2 AND id > \$1::uuid/, index: BY_STATE_ID }],
+    events: ['firstProposed', 'load', 'ofRuns'],
   },
   {
     name: 'index: reading rows by id',
@@ -192,6 +258,7 @@ const PATHS: Path[] = [
       } finally { http.stop(); await idx.stop(); }
     },
     expect: [rowsById, { sql: /string_agg/, index: BY_STATE_CREATED }],
+    events: ['hiddenCount', 'ofRuns', 'load'],
   },
   {
     name: 'hidden count of a rare state (run index)',
@@ -202,6 +269,67 @@ const PATHS: Path[] = [
       await idx.stop();
     },
     expect: [{ sql: /string_agg/, index: BY_STATE_CREATED }],
+    events: ['hiddenCount'],
+  },
+  {
+    name: 'hidden count, with proposals the index has not followed yet',
+    run: async () => {
+      const idx = await builtIndex();
+      await junkEvents(app, someEvents(BEHIND, 'proposed'));
+      plans.length = 0;
+      await computeHidden(app, idx, 'pending_approval', { keys: config.auditHmacKeys, capOverHinted: 100, verdicts: verdicts() });
+      await idx.stop();
+    },
+    expect: [{ sql: /string_agg/, index: BY_STATE_CREATED }],
+    events: ['hiddenCount'],
+  },
+  {
+    name: 'follower: the events after the watermark, this instance\'s own events, finished runs',
+    run: async () => {
+      const idx = await builtIndex();
+      await junkEvents(app, someEvents(BEHIND, 'proposed'));
+      plans.length = 0;
+      expect(await idx.catchUp(60_000)).toBe(true);
+      const { rows: [own] } = await admin.query<EventRow>('SELECT * FROM audit_events WHERE action_run_id = $1 ORDER BY seq_no LIMIT 1', [genuine[0]!.id]);
+      idx.noteLocal([chainedEventFromRow(own!)]);
+      await idx.freshen();
+      // 100 entries, not the 1,000 a pass can check: for those, without column statistics, reading a log as small as
+      // this one is the cheapest plan. It stops being that at about 200,000 events (docs/operations.md).
+      for (const id of ids(100)) idx.store.addFromRead(id, { state: 'approved', claimed: false, createdUs: 0, updatedUs: 0, ttlUs: null }, idx.store.nextStamp());
+      await idx.reconcileStep();
+      await idx.stop();
+    },
+    expect: [{ sql: /current_state = \$2 AND id > \$1::uuid/, index: BY_STATE_ID }, rowsById],
+    events: ['followerWatermark', 'followerRange', 'followerEnd', 'load', 'ownEvents', 'ofRuns'],
+  },
+  {
+    name: 'run views: a full page',
+    run: () => list('state=approved&include_unverified=true&sort=updated_at_desc&limit=100'),
+    expect: [{ sql: /payload_hash/, index: BY_STATE_UPDATED }],
+    events: ['ofRuns'],
+  },
+  {
+    name: 'run views: one run',
+    run: async () => {
+      const { rows: [row] } = await app.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = ANY($1::uuid[])`, [[genuine[2]!.id]]);
+      expect((await loadRunView(app, config.auditHmacKeys, row!, 'plans')).ok).toBe(true);
+    },
+    expect: [rowsById],
+    events: ['ofRun', 'load'],
+  },
+  {
+    name: 'run views: the executor\'s proof of one run',
+    run: async () => {
+      const c = await app.connect();
+      try {
+        await c.query('BEGIN');
+        const { rows: [row] } = await c.query<ViewRow & { now: Date }>(`SELECT ${VIEW_ROW_COLUMNS}, clock_timestamp() AS now FROM action_runs WHERE id = ANY($1::uuid[])`, [[genuine[2]!.id]]);
+        expect((await proveExecution(c, config.auditHmacKeys, execConfig(), row!, 'approved', row!.now)).authorisation.kind).toBe('approval');
+        await c.query('ROLLBACK');
+      } finally { c.release(); }
+    },
+    expect: [rowsById],
+    events: ['ofRun', 'load', 'neighbours'],
   },
   {
     name: 'queue page by walk, oldest first',
@@ -210,6 +338,7 @@ const PATHS: Path[] = [
       { sql: /UNION ALL|FROM \(\(SELECT id, correlation_id, created_at/, index: BY_STATE_CREATED },
       { sql: /LIMIT 200001/, index: BY_STATE_CREATED }, rowsById,
     ],
+    events: ['ofRuns', 'load'],
   },
   {
     name: 'History (several states), newest change first',
@@ -236,6 +365,24 @@ const PATHS: Path[] = [
       await createEvidenceService(app, config).getAgentEvidence('junk-agent', new Date(now - 86_400_000), new Date(now + 86_400_000), 'plans-approver');
     },
     expect: [{ sql: /WHERE actor_id = \$1 AND created_at >= \$2/, index: /^idx_action_runs_actor_created$/, incremental: true }],
+    events: ['exportKeyIds'],
+  },
+  {
+    name: 'evidence export: a genuine run',
+    run: async () => {
+      // A new agent each time: the export appends an event to its run, which would put the whole flood in the next one's window.
+      // One run: an export of many (from 50 to 100 on) still depends on the statistics (docs/operations.md, "Planner statistics").
+      const agent = `plans-exported-${randomUUID()}`;
+      genuine.push(await seedRun(admin, config, { state: 'executed', actorId: agent }));
+      const now = Date.now();
+      const bundle = await createEvidenceService(app, config).getAgentEvidence(agent, new Date(now - 86_400_000), new Date(now + 86_400_000), 'plans-approver');
+      expect(bundle).toMatchObject({ runs: [{}] });
+    },
+    expect: [
+      { sql: /WHERE actor_id = \$1 AND created_at >= \$2/, index: /^idx_action_runs_actor_created$/, incremental: true }, rowsById,
+      { sql: /^SELECT octet_length\(execution_result::text\) AS size FROM action_runs WHERE id = \$1$/, index: BY_ID, byIds: true },
+    ],
+    events: ['firstProposed', 'exportRuns', 'exportWindow', 'load', 'writerHead'],
   },
   {
     name: 'executor: the walk',
@@ -287,6 +434,7 @@ const PATHS: Path[] = [
       } finally { c.release(); }
     },
     expect: [{ sql: /WHERE id = \$\d/, index: BY_ID, byIds: true }],
+    events: ['writerHead'],
   },
   {
     name: 'recover-runs: dry run, then --apply up to its commit (rolled back)',
@@ -311,7 +459,8 @@ const PATHS: Path[] = [
   },
 ];
 
-const describePlan = (p: Explained) => p.scans.map(s => `${s.node}${s.index ? ` on ${s.index}` : ''}${s.sorted ? ' + Sort' : ''}${s.incremental ? ' + Incremental Sort' : ''}`).join(', ') || 'no scan';
+const scansOf = (p: Explained, table: ScannedTable) => p.scans.filter(s => s.table === table);
+const describePlan = (p: Explained, table: ScannedTable) => scansOf(p, table).map(s => `${s.node}${s.index ? ` on ${s.uses.map(u => u.index).join(' and ')}` : ''}${s.sorted ? ' + Sort' : ''}${s.incremental ? ' + Incremental Sort' : ''}`).join(', ') || 'no scan';
 const ID_COND = /\bid = (ANY )?\(?/;
 
 describe.each(STATISTICS)('statistics: %s', (_statistics, set) => {
@@ -324,17 +473,28 @@ describe.each(STATISTICS)('statistics: %s', (_statistics, set) => {
     const got = [...(path.admin ? adminPlans : plans)];
     const wrong = new Set<string>();
     const seen = new Set<RegExp>();
-    for (const p of got) {
+    for (const p of got.filter(q => readsTable(q.sql, 'action_runs'))) {
       const want = path.expect.find(e => e.sql.test(p.sql));
       if (!want) { wrong.add(`not listed: ${p.sql}`); continue; }
       seen.add(want.sql);
       if (want.wholeTable) continue;
-      const ok = p.scans.length > 0 && p.scans.every(i => i.index !== null && want.index.test(i.index) && (want.byIds
+      const scans = scansOf(p, 'action_runs');
+      const ok = scans.length > 0 && scans.every(i => i.index !== null && want.index.test(i.index) && (want.byIds
         ? ID_COND.test(i.cond)
         : ['Index Scan', 'Index Only Scan'].includes(i.node) && !i.sorted && (!i.incremental || want.incremental === true)));
-      if (!ok) wrong.add(`${describePlan(p)}   for: ${p.sql.slice(0, 160)}`);
+      if (!ok) wrong.add(`${describePlan(p, 'action_runs')}   for: ${p.sql.slice(0, 160)}`);
+    }
+    const seenEvents = new Set<string>();
+    for (const p of got.filter(q => readsTable(q.sql, 'audit_events'))) {
+      const [name, want] = Object.entries(EVENT_QUERIES).find(([, e]) => e.sql.test(p.sql)) ?? [];
+      if (name === undefined || want === undefined) { wrong.add(`not listed: ${p.sql}`); continue; }
+      seenEvents.add(name);
+      const scans = scansOf(p, 'audit_events');
+      const ok = scans.length === want.scans.length && want.scans.every(w => scans.some(i => i.uses.length > 0 && i.uses.every(u => w.index.test(u.index) && w.cond.test(u.cond))));
+      if (!ok) wrong.add(`${name}: ${describePlan(p, 'audit_events')}   for: ${p.sql.slice(0, 160)}`);
     }
     expect([...wrong]).toEqual([]);
     for (const e of path.expect) expect({ sent: e.sql.source, seen: seen.has(e.sql) }).toEqual({ sent: e.sql.source, seen: true });
+    expect([...seenEvents]).toEqual(expect.arrayContaining(path.events ?? []));
   });
 });

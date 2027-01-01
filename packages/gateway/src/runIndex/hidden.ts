@@ -113,11 +113,14 @@ export async function computeHidden(pool: Pool, index: RunIndex, state: HintStat
   const w = watermark?.seq ?? 0;
   const { rows } = await orderedScan<{ ids: string | null; head: string | null; w_hash: string | null; recent: string | null }>(pool,
     // Oldest first (index action_runs_state_created): close to the order the rows are stored in, whatever ids they have.
+    // (event_type || ''): no index can serve that condition, so the events are found by their seq_no range (audit_events_pkey).
+    // Plain event_type = 'proposed' lets audit_events_proposed_idem in, where seq_no comes last: without column statistics
+    // PostgreSQL chose it, and read every 'proposed' event there is.
     `SELECT (SELECT string_agg(r.id::text, ',') FROM (SELECT id FROM action_runs WHERE current_state = $1 ORDER BY created_at, id LIMIT $2) r) AS ids,
             (SELECT h.seq_no FROM public.audit_chain_head h WHERE h.id = 1) AS head,
             (SELECT e.event_hash FROM public.audit_events e WHERE e.seq_no = $3::bigint) AS w_hash,
             (SELECT string_agg(DISTINCT e.action_run_id::text, ',') FROM public.audit_events e
-              WHERE $5 AND e.seq_no > $3::bigint AND e.seq_no <= $4::bigint AND e.event_type = 'proposed') AS recent`,
+              WHERE $5 AND e.seq_no > $3::bigint AND e.seq_no <= $4::bigint AND (e.event_type || '') = 'proposed') AS recent`,
     [state, cap, w, w + span, watermark !== null]);
   const r = rows[0]!;
   const list = (s: string | null): string[] => (s === null ? [] : s.split(','));

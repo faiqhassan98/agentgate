@@ -44,3 +44,18 @@ it('while following: each round ends at once and the index says it is behind', a
   expect(sent() - before).toBe(1);
   await idx.stop();
 });
+
+it('stopped after a failed build: the build is not tried again', async () => {
+  jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask', 'performance'] });
+  try {
+    const { pool, sent } = stub(() => undefined);
+    const idx = new RunIndex(pool, { keys, warnEntries: 10, refreshMs: 60_000, followIntervalMs: 60_000, reconcileIntervalMs: 60_000 });
+    idx.start();
+    await jest.advanceTimersByTimeAsync(100);
+    expect(errors.mock.calls.some(c => (c[0] as { step?: string }).step === 'run_index_build')).toBe(true);
+    await idx.stop();
+    const before = sent();
+    await jest.advanceTimersByTimeAsync(20_000);
+    expect(sent()).toBe(before);
+  } finally { jest.useRealTimers(); }
+});

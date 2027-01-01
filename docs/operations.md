@@ -849,7 +849,10 @@ walk, once a row read has seen the move (at most one refresh later).
 
 - **Build**, at startup: the chain head is read first, then every row in a working state, by
   state and id, in batches; the genuine ones (first `proposed` event verifies) are added. Then
-  the follower starts at that head.
+  the follower starts at that head. While one batch is checked, the next one's rows, and where
+  their events are, are read: one batch ahead at most, on a second connection, without loading an
+  event or taking any of the [byte budget](#memory). Stopping, a failure (tried again after 5 s)
+  and a rebuild wait for that read before anything else runs.
 - **Follow**: audit events after the head, by `seq_no`, in bounded steps (20,000 seqs, loaded
   within the [byte budget](#memory), about 400 ms per round, every 250 ms). Each event's HMAC is
   checked: a `proposed` event adds its run if genuine; `escalated`, `approved`, `executing`,
@@ -923,7 +926,10 @@ others within one refresh (or sooner, when their follower reaches it).
 **Run `ANALYZE` as the owner after a restore and after a large flood** (`psql "$DATABASE_ADMIN_URL"
 -c 'ANALYZE'`; seconds, no lock that stops the gateway). A restored database has no column
 statistics, and a flood leaves the old ones behind until autovacuum gets to the table. It helps every
-query, but the gateway must not depend on it, and its queries over `action_runs` don't:
+query, but the gateway must not depend on it. The queries that page, count or look up runs
+(`action_runs`), and those that read audit events (`audit_events`) for the hidden count, the
+follower, the proposal checks, the run views and exports, don't, except for two lookups of many
+runs (below):
 
 - Queries that page or count runs by state or time (index build and reconcile, the walks, the run
   lists and their hidden counts, `recover-runs`' pass, the expired-output purge) go through
@@ -935,9 +941,27 @@ query, but the gateway must not depend on it, and its queries over `action_runs`
   old statistics PostgreSQL preferred to read the whole state through one of its indexes. The run's
   state and every other condition are still checked by the statement that locks the row, again on
   its newest version (`test/pickRaces.integration.test.ts`).
+- Audit events are found by `seq_no` (a list, or a bounded range) or by run. The hidden count looks
+  for the runs proposed in a range of `seq_no`, and names the event type in a form no index serves
+  (`(event_type || '') = 'proposed'`). With the plain condition and no column statistics (a restore,
+  or never analyzed) PostgreSQL used `audit_events_proposed_idem`, where `seq_no` comes last, and
+  read every `proposed` event there is, at every count.
 - `test/scanPlans.integration.test.ts` runs each of these paths and checks the plan of every
-  `action_runs` query it sends, with no statistics, none for the columns (a restore), stale ones
-  (from before a flood) and fresh ones. A new query that pages or counts runs belongs in it.
+  `action_runs` and `audit_events` query it sends, with no statistics, none for the columns (a
+  restore), stale ones (from before a flood) and fresh ones. A new query over either table belongs
+  in it. It exports one run and checks 100 entries for finished runs, so it doesn't cover the two
+  lookups below.
+
+**Two lookups of many runs still depend on them (open).** Measured without column statistics, with
+the log in memory:
+
+- An evidence export of many of an agent's runs (from somewhere between 50 and 100) reads the whole
+  audit log to find their events: 0.3 s at 1.2M events (700 MB without its indexes), where it takes 3 ms with statistics,
+  and more as the log grows. Looking each run up by itself, with `jit` off, takes 2–4 ms whatever the
+  statistics.
+- The run index's check for finished runs (1,000 entries a second) reads the whole log while the log
+  is small: at most 50 ms, up to about 200,000 events. Above that it uses the index by run, so a
+  flood doesn't make it slower.
 
 **Follow-up: an index on `retention_delete_at`.** The retention purge (`purgeTerminalRuns`) looks
 for finished runs by `retention_delete_at`, which no index covers, so every sweep (5 s by default)
@@ -952,14 +976,20 @@ the purge in that order.
 the throwaway marker, not the database any other URL names). It writes 10k genuine runs, 1M junk
 pending rows and 1M junk `proposed` events, then 90k more genuine runs, and takes about an hour.
 `LOAD_GENUINE`, `LOAD_JUNK`, `LOAD_SKIP_100K=1` and `LOAD_REPORT=<file>` change it.
-`LOAD_PHASE=seed` writes the data and stops; `LOAD_PHASE=startup` (with `LOAD_STARTUP_LABEL`)
-then measures startup on it without writing runs or events, e.g. once after restarting the database
-(cold) and once more (warm); `LOAD_PHASE=queue` measures the idle executor, the queue and the time
-from an approval to the connector's call (`LOAD_VACUUM=1` vacuums first, `LOAD_LIVE_FLOOD=1` adds
-approvals while junk approved runs are being written). The data has stale statistics: `action_runs`
-is analyzed with 50k finished runs (`LOAD_BACKGROUND`) and 100 pending ones, then filled with
-autovacuum off. `LOAD_ANALYZE=1` analyzes it before a phase measures.
-`LOAD_PHASE=recover` runs `recover-runs`, which removes the flood.
+One step at a time, with `LOAD_PHASE`:
+
+- `seed` writes the data and stops. It has stale statistics: `action_runs` is analyzed with 50k
+  finished runs (`LOAD_BACKGROUND`) and 100 pending ones, then filled with autovacuum off.
+  `LOAD_ANALYZE=1` analyzes it before a phase measures.
+- `startup` (with `LOAD_STARTUP_LABEL`) measures startup on that data without writing runs or events,
+  e.g. once after restarting the database (cold) and once more (warm). After a restart the system
+  still has the files in its cache; to read from the disk, drop them while the database is stopped:
+  `find <data> -type f -size +0 -exec dd if={} iflag=nocache count=0 \;`.
+- `queue` measures the idle executor, the queue, and the time from an approval to the connector's
+  call. The queue's target is for requests that each count hidden rows afresh; it is also reported
+  with the count's 10 s cache left on. `LOAD_VACUUM=1` vacuums first,
+  `LOAD_LIVE_FLOOD=1` adds approvals while junk approved runs are being written.
+- `recover` runs `recover-runs`, which removes the flood.
 
 Measured on a 4-core, 8 GB laptop, PostgreSQL 16.16 in Docker on a volume (disk), shared_buffers
 512 MB, the test process outside the container. Three database container limits: none, 2 CPUs
@@ -970,7 +1000,7 @@ request, each with a cold hidden count (the 10 s cache cleared). With 1M junk th
 | Measure | Target | No limit | 2 CPUs, 2 GB | 2 CPUs, 4 GB |
 | --- | --- | --- | --- | --- |
 | Startup, 10k genuine runs, no junk | ≤ 10 s | 0.74–0.78 s | 0.73 s | |
-| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s | **374 s (missed)** | 83–97 s cold, 76–91 s warm (**3 of 6 missed**, see below); before the scan fix, without statistics, 399 s and 391 s |
+| Startup, plus 1M junk rows and 1M junk events | ≤ 90 s | 64.6–74.8 s (before the read-ahead) | **374 s (missed)**, before the scan fix; not measured again | 65–70 s (15 of 15 met, see below); before the read-ahead 76–97 s (**3 of 6 missed**); before the scan fix, without statistics, 391 and 399 s |
 | Follow 1M junk `proposed` events | ≤ 75 s | 64.4–67.1 s | 62.1 s | |
 | Memory per 100k entries | ≤ 25 MB | 21.5–23.3 MB | 23.2 MB | |
 | Idle executor poll, 10k indexed | p95 ≤ 5 ms | p95 0.08–0.12 ms | p95 0.15 ms | |
@@ -985,44 +1015,57 @@ request, each with a cold hidden count (the 10 s cache cleared). With 1M junk th
 The 374 s at 2 GB is probably the missing statistics too, not a lack of memory: that run didn't
 record its row scan.
 
-**Startup no longer depends on the planner's statistics, but it has no margin (open).** Measured
-again after the queries were pinned to their indexes (see [Planner statistics](#planner-statistics)),
-at 2 CPUs and 4 GB, on copies of one set of data (1M junk rows and events, 50k finished rows). The
-row scan is no longer what decides it (8–16 s, was 328 s). Three of the six startups missed 90 s:
+**Startup meets its target with about 20 s to spare**, since the build reads the next batch's rows
+while it checks one (see [The run index](#the-run-index)). Measured at 2 CPUs and 4 GB, on copies of
+one set of data (1M junk rows and events, 50k finished rows), each run started with the laptop 99%
+idle and at most 52 °C:
 
-| 2 CPUs, 4 GB | Stale statistics | Stale, repeated | After `ANALYZE` |
-| --- | --- | --- | --- |
-| Startup, cold | **97.4 s (missed)** | 82.9 s | **92.0 s (missed)** |
-| Startup, warm | **91.3 s (missed)** | 75.9 s | 76.2 s |
-| of it: row scan, cold / warm | 16.1 / 11.5 s | 12.3 / 8.0 s | 11.7 / 7.9 s |
-| of it: locating events | 14.7 / 12.5 s | 9.6 / 7.0 s | 18.6 / 7.1 s |
-| of it: loading events | 21.7 / 22.1 s | 18.9 / 18.8 s | 20.5 / 18.4 s |
-| of it: checking HMACs (one CPU core) | 41.5 / 41.9 s | 39.2 / 39.2 s | 38.1 / 39.9 s |
-| Queue page 1, not vacuumed, p50 / p95 | 37 / **103 ms (missed)** | 37 / 73 ms | 37 / 49 ms |
-| Queue page 1, after VACUUM, p50 / p95 | 33 / **103 ms (missed)** | | 33 / 39 ms |
-| Idle executor poll, p95 | 0.10–0.11 ms | 0.14 ms | 0.13–0.18 ms |
-| Approval to the connector's call, p50 / p95 (the executor polls every 2 s) | 2.0 / 2.0 s | 2.0 / 2.0 s | 2.0 / 2.1 s |
-| The same while junk approved runs are being written | 2.3 / 4.1 s | | 2.1 / 3.4 s |
-| `recover-runs`, 1.05M junk rows, dry run / apply | | 95 / 109 s | |
-
-The test clears the 10 s cache, so each request counts hidden rows afresh. That reads up to 20,000 ids to tell them
-apart, so it takes 20–24 ms (p50) where the plain count took 2.3 ms after VACUUM.
-
-Where startup's time went in an earlier run, before the scan fix, with statistics (1M junk, 2 CPUs,
-4 GB; `run_index_built` log line, ms):
-
-| Step | Cold (after a database restart) | Warm (right after) |
+| Startup, three runs each | Stale statistics | After `ANALYZE` |
 | --- | --- | --- |
-| Reading 1.01M working rows (`row_scan_ms`) | 8,514 | 9,001 |
-| Locating each run's first `proposed` event (`event_locate_ms`) | 11,089 | 19,809 |
-| Loading those 1.01M events (`event_load_ms`) | 20,359 | 20,362 |
-| Checking their HMACs (`event_verify_ms`) | 35,072 | 34,075 |
-| Whole build (`duration_ms`) | 76,789 | 84,900 |
-| Database: read from the OS / its read time | 1,791 MB / 8.3 s | 1,220 MB / 17.4 s |
+| Cold: database restarted, its files dropped from the system's file cache | 68.2, 65.7, 66.5 s | 69.9, 68.7, 68.4 s |
+| Database restarted, its files still in the system's file cache | 67.9, 64.7, 65.6 s | |
+| Warm: right after another startup | 64.6, 65.1, 67.8 s | 66.8, 67.7, 65.3 s |
 
-Each startup began with no cached verdicts, as a restarted gateway does. The second run was not
-faster: the tables don't fit in shared buffers, and under the 4 GB limit the page cache didn't
-keep them either.
+Where the time goes (`run_index_built` log line):
+
+| Step | Cold (6 runs) | Warm (6 runs) |
+| --- | --- | --- |
+| Loading the 1.01M first `proposed` events (`event_load_ms`) | 23.5–24.0 s | 23.8–24.4 s |
+| Checking their HMACs (`event_verify_ms`) | 33.2–35.9 s | 32.7–35.8 s |
+| Waiting for the next batch (`fetch_wait_ms`) | 7.3–10.6 s | 6.0–6.3 s |
+| Whole build (`duration_ms`) | 65.7–69.9 s | 64.6–67.8 s |
+| During the checks: reading 1.01M working rows (`row_scan_ms`) | 37.0–40.7 s | 36.2–38.7 s |
+| During the checks: locating those events (`event_locate_ms`) | 25.3–27.4 s | 25.3–28.0 s |
+| Database: read from the system, and its read time | 1.3–1.7 GB, 2.0–5.3 s | 1.4–1.7 GB, 0.6–0.8 s |
+
+Loading, checking and waiting follow one another and make up nearly all of the build. Checking
+HMACs is work for one CPU core of the gateway, so a slower or hotter core makes startup longer. Each
+startup began with no cached verdicts, as a restarted gateway does.
+
+Before the read-ahead, as much data took 83–97 s cold and 76–91 s warm. Part of that difference is
+the laptop: those runs didn't wait for it to cool down, and the HMACs alone took 38–42 s.
+
+The queue and the executor in the same measurement:
+
+| Queue page 1, 10k indexed, p50 / p95 | Every request counts hidden rows afresh (target: p95 ≤ 100 ms) | The count's 10 s cache left on |
+| --- | --- | --- |
+| Stale statistics, not vacuumed | 35 / 58 ms | 11 / 25 ms |
+| Stale statistics, after VACUUM | 31 / 63 ms | 11 / 15 ms |
+| After `ANALYZE`, not vacuumed | 34 / 73 ms | 11 / 28 ms |
+| After `ANALYZE`, after VACUUM | 31 / 52 ms | 11 / 15 ms |
+
+- With the cache left on, it was filled before the 100 requests and outlasted them (they take about a
+  second). In the gateway the first request for a state after 10 s counts afresh, and takes as long as
+  in the first column.
+- Counting afresh reads up to 20,000 ids to tell the rows apart: 19–23 ms (p50), where the plain count
+  took 2.3 ms after VACUUM.
+- The earlier runs, which didn't wait for the laptop to cool down, had a p95 of 39–103 ms and missed the
+  target twice (103 ms, stale statistics), with nearly the same queue code. So a busy or hot machine can
+  still miss it when every request counts afresh.
+- Idle executor poll: p95 0.08–0.17 ms. Approval to the connector's call: p50 and p95 2.0 s (the
+  executor polls every 2 s); while junk approved runs are being written, p50 2.3–2.7 s, p95 3.6–3.8 s.
+- `recover-runs` with 1.05M junk rows (measured before the read-ahead, which it doesn't use): dry run
+  95 s, `--apply` 109 s.
 
 Where a queue request's time goes (gateway's own time, p50 / p95, ms):
 
