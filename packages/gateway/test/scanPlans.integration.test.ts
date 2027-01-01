@@ -25,7 +25,7 @@ import { loadCatalog } from '../src/tools/catalog';
 import type { ToolCatalog } from '../src/tools/registry';
 import { chainedEventFromRow } from '../src/audit/chain';
 import { loadRunView, proveExecution, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../src/audit/proof';
-import { ProposalVerdicts, walkVerified } from '../src/audit/proposals';
+import { checkProposals, ProposalVerdicts, walkVerified } from '../src/audit/proposals';
 import { RunIndex, WORKING_STATES } from '../src/runIndex';
 import { computeHidden } from '../src/runIndex/hidden';
 import { setLocalEventSink } from '../src/runIndex/localEvents';
@@ -34,6 +34,7 @@ import { resetHiddenCounts_TEST_ONLY } from '../src/routes/runs';
 import { claimAndRun, eligibleRuns, type ExecutorConfig } from '../src/executor/worker';
 import { purgeExpiredOutputs, purgeTerminalRuns, sweepExpiredApprovals, sweepNeverClaimed, sweepStaleExecuting } from '../src/sweeper';
 import { applyEventTx } from '../src/state-machine/repository';
+import { findProposedRun } from '../src/services/ActionService';
 import { recoverRuns } from '../src/cli/recover-runs';
 import { registerAuditKeys } from '../src/cli/register-audit-keys';
 
@@ -211,6 +212,8 @@ const RUN_COND = /action_run_id = /;
 const bySeqList = { index: EVENTS_BY_SEQ, cond: SEQ_LIST };
 const bySeqRange = { index: EVENTS_BY_SEQ, cond: SEQ_RANGE };
 const byRun = { index: EVENTS_BY_RUN, cond: RUN_COND };
+/** One step into the index, to the run's first event of a type: no other index can give that order. */
+const firstOfRun = { index: /^audit_events_run_type_seq$/, cond: /^\(ROW\(action_run_id, (event_type|\(event_type\)::text), seq_no\) > ROW\(r\.id, 'proposed'::text, / };
 
 /**
  * Every audit_events query the paths send, by its text, with the index it must read and what
@@ -228,7 +231,7 @@ const EVENT_QUERIES = {
   followerEnd: { sql: /^SELECT event_hash FROM public\.audit_events WHERE seq_no = \$1::bigint$/, scans: [bySeqList] },
   ownEvents: { sql: /^SELECT h\.seq_no AS head, e\.seq_no, e\.event_hash/, scans: [bySeqList] },
   // Proposal checks, and loading located events (every path).
-  firstProposed: { sql: /CROSS JOIN LATERAL \(SELECT seq_no, byte_size FROM public\.audit_events WHERE action_run_id = r\.id AND event_type = 'proposed' ORDER BY seq_no LIMIT 1\)/, scans: [byRun] },
+  firstProposed: { sql: /CROSS JOIN LATERAL \(SELECT action_run_id, event_type, seq_no, byte_size FROM public\.audit_events WHERE \(action_run_id, event_type, seq_no\) > \(r\.id, 'proposed', 0::bigint\) ORDER BY action_run_id, event_type, seq_no LIMIT 1\)/, scans: [firstOfRun] },
   load: { sql: /FROM public\.audit_events WHERE seq_no = ANY\(\$1::bigint\[\]\)$/, scans: [bySeqList] },
   // Run views and proofs.
   ofRun: { sql: /WHERE action_run_id = \$1 AND event_type = ANY\(\$2::text\[\]\) AND seq_no > \$3::bigint OFFSET 0/, scans: [byRun] },
@@ -253,6 +256,30 @@ interface Path {
   /** Sent on the admin pool (recover-runs). */
   admin?: true;
 }
+
+/** The idempotency lookup for one (actor, key), in a transaction as propose() runs it, remembering nothing. */
+async function lookUp(actor: string, key: string): Promise<string | null> {
+  const c = await app.connect();
+  try {
+    await c.query('BEGIN');
+    const r = await findProposedRun(c, config, actor, key, { genuine: verdicts(), junk: verdicts() });
+    await c.query('COMMIT');
+    return r === null || r === 'key_missing' ? r : r.id;
+  } finally { c.release(); }
+}
+/** Junk rows under one (actor, key), no two with the same tag: more than the lookup reads at first. */
+async function squat(actor: string, key: string, n: number): Promise<void> {
+  await seeder.query(
+    `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, current_state, risk_tier, ttl_expires_at, idem_tag)
+     SELECT $1, gen_random_uuid()::text, 'test_write', 'write', $2, repeat('c', 64), 'proposed', 2, clock_timestamp() + interval '1 hour',
+            CASE WHEN g % 2 = 0 THEN md5(random()::text) || md5(random()::text) END
+       FROM generate_series(1, $3::int) g`, [key, actor, n]);
+}
+const BY_PAIR = /^action_runs_idempotency$/;
+const pairOrdered = { sql: /AND idempotency_key = \$2 ORDER BY idem_tag LIMIT/, index: BY_PAIR };
+const byTag = { sql: /AND idempotency_key = \$2 AND idem_tag = \$3$/, index: BY_PAIR };
+const pairCursor = { sql: /^DECLARE pair_rows NO SCROLL CURSOR FOR SELECT/, index: BY_PAIR };
+const rowById = { sql: /FROM action_runs WHERE id = \$1$/, index: BY_ID, byIds: true } as const;
 
 const rowsById = { sql: /WHERE (ar\.)?id = ANY\(\$1::uuid\[\]\)/, index: BY_ID, byIds: true } as const;
 
@@ -455,6 +482,26 @@ const PATHS: Path[] = [
     ],
   },
   {
+    name: 'idempotency lookup: a genuine run, and a free key',
+    run: async () => {
+      expect(await lookUp('plans-agent', genuine[0]!.idempotencyKey)).toBe(genuine[0]!.id);
+      expect(await lookUp('plans-agent', randomUUID())).toBeNull();
+    },
+    expect: [pairOrdered, rowById],
+    events: ['firstProposed', 'load'],
+  },
+  {
+    name: 'idempotency lookup: 3,000 junk rows under the key',
+    run: async () => {
+      const actor = `plans-squatted-${randomUUID()}`;
+      await squat(actor, 'squatted', 3000);
+      plans.length = 0;
+      expect(await lookUp(actor, 'squatted')).toBeNull();
+    },
+    expect: [pairOrdered, byTag, pairCursor],
+    events: ['firstProposed'],
+  },
+  {
     name: 'one run changing state',
     run: async () => {
       const c = await app.connect();
@@ -534,5 +581,52 @@ describe.each(STATISTICS)('statistics: %s', (_statistics, set) => {
     expect([...wrong]).toEqual([]);
     for (const e of path.expect) expect({ sent: e.sql.source, seen: seen.has(e.sql) }).toEqual({ sent: e.sql.source, seen: true });
     expect([...seenEvents]).toEqual(expect.arrayContaining(path.events ?? []));
+  });
+});
+
+// ── One run owns most of the log ──────────────────────────────────────────────
+
+/**
+ * What the login can bring about in a young database: few runs, and one of them named by
+ * nearly every 'proposed' event, its genuine one far from the start of the log. PostgreSQL
+ * then expects any run's first proposal within a few events, and read the log from its
+ * start for it, with statistics that were right (and with orderedScan's settings too: the
+ * primary key gives the order of seq_no).
+ */
+describe('one run named by most events', () => {
+  const BEFORE = 20_000;
+  const ON_IT = 60_000;
+  let run: SeededRun;
+
+  beforeAll(async () => {
+    await app.end();
+    await resetAndMigrate(admin);
+    await admin.query(`ALTER ROLE agentgate_app LOGIN PASSWORD '${APP_PW}'`);
+    openApp();
+    await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
+    await admin.query('ALTER TABLE audit_events SET (autovacuum_enabled = false)');
+    await junkEvents(app, Array.from({ length: BEFORE }, () => ({ runId: null, type: 'circuit_tripped', metadata: {} })));
+    run = await seedRun(admin, config, { state: 'pending_approval', actorId: 'plans-agent', ttlSeconds: 86_400 });
+    await admin.query('ANALYZE action_runs, audit_events');
+    await junkEvents(app, Array.from({ length: ON_IT }, () => ({ runId: run.id, type: 'proposed', actor: 'plans-agent', metadata: { correlation_id: run.correlationId, idempotency_key: run.idempotencyKey } })));
+  });
+
+  describe.each(STATISTICS)('statistics: %s', (_statistics, set) => {
+    beforeAll(async () => { await set(); });
+
+    it.each([
+      ['the idempotency lookup', async () => { expect(await lookUp('plans-agent', run.idempotencyKey)).toBe(run.id); }],
+      ['a proposal check', async () => {
+        const { verdict } = await checkProposals(app, config.auditHmacKeys, [{ id: run.id, correlation_id: run.correlationId }], { site: 'plans', verdicts: verdicts() });
+        expect(verdict.get(run.id)).toBe(true);
+      }],
+    ])('%s finds the first proposal in one step', async (_name, look) => {
+      plans.length = 0;
+      await look();
+      const first = plans.filter(p => EVENT_QUERIES.firstProposed.sql.test(p.sql));
+      expect(first).toHaveLength(1);
+      expect(first[0]!.scans.map(s => ({ index: s.index, cond: firstOfRun.cond.test(s.cond), sorted: s.sorted || s.incremental })))
+        .toEqual([{ index: 'audit_events_run_type_seq', cond: true, sorted: false }]);
+    });
   });
 });

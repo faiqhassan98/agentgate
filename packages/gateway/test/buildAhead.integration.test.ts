@@ -40,7 +40,7 @@ const runs = new Map<string, SeededRun>();
 const started: Array<{ idx: RunIndex; pool: Pool }> = [];
 
 const isScan = (sql: string) => /FROM action_runs\s+WHERE current_state = \$2 AND id > \$1::uuid/.test(sql);
-const isLocate = (sql: string) => sql.includes('CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events');
+const isLocate = (sql: string) => sql.includes('CROSS JOIN LATERAL (SELECT action_run_id, event_type, seq_no, byte_size FROM public.audit_events');
 const isLoad = (sql: string) => sql.endsWith('FROM public.audit_events WHERE seq_no = ANY($1::bigint[])');
 const count = (h: HookedPool, is: (sql: string) => boolean) => h.sent.filter(is).length;
 

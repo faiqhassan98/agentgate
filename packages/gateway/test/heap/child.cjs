@@ -170,7 +170,7 @@ const PATHS = {
   },
   async replay() {
     const c = await pool.connect();
-    try { const r = await findProposedRun(c, config, F.agent, F.idempotencyKey); return { run: r === null ? null : r.id ?? r }; } finally { c.release(); }
+    try { await c.query('BEGIN'); const r = await findProposedRun(c, config, F.agent, F.idempotencyKey); await c.query('COMMIT'); return { run: r === null ? null : r.id ?? r }; } finally { c.release(); }
   },
   async append() {
     const c = await pool.connect();

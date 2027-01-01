@@ -1,6 +1,6 @@
 # Junk events and streaming evidence: design
 
-Status: proposal, not built. Base: `main` at 930e1b3.
+Status: item 2 is built. Items 1 and 3 are approved designs, not built. Base: `main` at 930e1b3.
 
 It covers the three items that block a pilot (`docs/operations.md`, "Open before any pilot"):
 
@@ -19,17 +19,27 @@ Every claim carries one of these marks:
 | Item | Recommended design | Migration | Today, with 300k junk events | Prototype |
 | --- | --- | --- | --- | --- |
 | 1 | **Keyed event slots.** Every proof event gets a tag only the audit key can compute, unique in the database. Reads ask for the tags, so junk is never read. | Yes | Status 8.7 s, approval screen 9.6 s, evidence 8.1 s [M] | Status 2.2 ms, evidence 13–17 ms [M] |
-| 2 | **Look up by run row.** Find the rows under (actor, key), then prove each one's proposal. | No | 8.3 s per request [M] | 2.9 ms [M] |
+| 2 | **Look up by run row.** Find the rows under (actor, key), then prove each one's proposal. **Built.** | No | 8.3 s per request [M] | 2.9 ms [M] |
 | 3 | **NDJSON stream.** Other runs' events appear only as chain hashes; one signature at the end. | No | 1.1M-event window: the export fails, even with a 2 GB heap [M] | 73.8 MB in 5.6 s, 103 MB of process memory [M] |
 
 Build order: **2, then 1, then 3** ([why](#how-the-three-affect-each-other-and-build-order)).
 
-Four things to know before approving:
+## Decisions
 
-- **Junk from before the upgrade stays slow.** Slots protect events written after the migration. A run that already has junk on it keeps today's cost for that junk, and no more can be added. An optional owner-run repair is described as [Design C](#design-c-owner-written-checkpoint).
-- **Slots cost writes.** One writer took about 0.7 ms more per transaction [M]. With eight writers the results were too noisy to settle it, but they don't rule out a loss of about 20% [M]. The build has a target for this.
+Made by the owner after the first version of this document:
+
+| Decision | Terms |
+| --- | --- |
+| Keyed event slots (item 1, Design A) | Approved, if writes cost at most **0.5 ms more per transaction** and **10% of throughput** |
+| Identity events | Approved: covered by [slots of their own](#identity-events) in item 1's migration |
+| Other runs' events only as hashes in v2 | Approved |
+| Junk from before the slot cutoff | Documented only. The repair command (Design C) isn't built. |
+
+What follows from them:
+
+- **The write cost is a condition, not an estimate.** The prototype measured about 0.7 ms with one writer, which is over the limit [M]. It made extra queries that the design below drops. If the build still misses either limit, it stops and reports where the time goes.
+- **Junk from before the upgrade stays slow** for the runs it names. No more can be added to that part.
 - **Auditors see less in v2.** Other runs' events become hashes. That is also a privacy gain: v1 bundles contain them in full.
-- **The same kind of damage exists in a fourth place**, outside these three items: junk identity events naming an approver ([other findings](#other-findings-outside-the-three-items)).
 
 ## Threat model
 
@@ -75,17 +85,52 @@ Two results differ from what the documentation suggests:
 - **Junk of other types isn't free.** At 300k the planner gave up the index and scanned the whole log (2.2M events) [M].
 - **The run index pays all the time, not only on request.** One run in `outcome_unknown` with 100k junk `failed` events kept an idle gateway at **83% of a CPU core** [M]. `removeFinished` re-reads them on each pass, scheduled every second, and such a run never leaves the index [R]. This also survives a password rotation.
 
-### Where the junk is read
+### Every reader of `audit_events`
 
-Fixing `loadRunEvents` alone isn't enough. All of these must change [R]:
+Found by searching the gateway's source for the table and for each function that reads it [R]. "Slots" says what the reader does after item 1.
 
-| Reader | Reads |
-| --- | --- |
-| `loadRunEvents` (`audit/proof.ts`) | proof types of one run |
-| `viewPage` (`routes/runs.ts`) | events of every run on a list page |
-| `RunIndex.removeFinished` (`runIndex/index.ts`) | finishing types of every entry |
-| `findCandidates` (`receipt/repair.ts`) | decision events |
-| `locateWindows` (`EvidenceService.ts`) | every type |
+**Readers that junk on a run or an identity slows down**
+
+| Reader | Reads today | Slots |
+| --- | --- | --- |
+| `loadRunEvents` (`audit/proof.ts`): status, result, detail, approve, reject, Slack, idempotent replay, `recover-runs`, the executor's proof, receipt repair's proof | Every event of a proof type naming the run | **Yes** |
+| `viewPage` (`routes/runs.ts`): the run lists | The same, for a page of runs | **Yes**, one query per page |
+| `RunIndex.removeFinished` (`runIndex/index.ts`) | Finishing types of every entry, every second | **Yes** |
+| `locateWindows` (`EvidenceService.ts`) | Every event naming the run, of any type | **Yes** for the proof events, then the 20 rows after the last one by `seq_no` |
+| `checkApproversAllowed` (`audit/proof.ts`) | Every `identity_created` and `identity_disabled` event naming an approver; no index fits | **Yes**, [identity slots](#identity-events) |
+| `findCandidates` (`receipt/repair.ts`) | The first decision event of each run, inside one SQL join | **Yes, after a change.** SQL can't compute a tag. Page over the runs first, then look up the `approved` and `rejected` slots of the page. |
+
+**Readers that look at one event per run**
+
+| Reader | Reads | Slots |
+| --- | --- | --- |
+| `firstProposed` (`audit/proposals.ts`): executor and sweeper walks, run lists, index build and follower, hidden count, `recover-runs`, agent export, idempotency lookup | The run's first `proposed` event | **No.** It is one index step whatever the junk, and a genuine run's first event is always its genuine proposal. It also has to judge junk runs, which have no slot, and `recover-runs` reports the key id their event names. Item 2 rewrote its query ([why](#two-planner-traps)). |
+| `underUnknownKey` (`EvidenceService.ts`): why a run was left out of an agent export | The key id of the run's first `proposed` event | **No.** It asks about runs with no verifiable proposal, so there is no key to compute a slot with. One event per run. Its query still has the form that falls into the planner trap, so **item 1 must give it `firstProposed`'s form**. |
+
+**Readers that go by position in the log**
+
+| Reader | Reads | Slots |
+| --- | --- | --- |
+| `neighbours` (`audit/proof.ts`) | The event before and after each proven one | **No.** At most two per proven event. |
+| `batchFlush` (`audit/writer.ts`) | The head event | **No.** One row. It also looks up slots for votes and strikes. |
+| Evidence window (`EvidenceService.ts`) | Every event in the window | **No.** The window is the chain. Item 3 bounds its memory. |
+| Run index follower, its watermark, and this instance's own events (`runIndex/index.ts`) | Each new event once | **No.** It has to see what was appended. Ends with the attacker. |
+| Hidden count (`runIndex/hidden.ts`) | The watermark event, and the proposals of a bounded span | **No.** Bounded. |
+| `verify-chain` | The whole chain | **No.** It checks everything by design, and will also recompute each tag. |
+| `export-head` (`audit/export.ts`), and the head in `GET /audit` | The head event | **No.** One row. |
+| `loadChain` (`audit/writer.ts`) | The whole chain | **No.** Loads all of it by design. |
+| Insert and append triggers (026), `audit_lock_head()` | Whether a new run's id or correlation id already has events; the last event | **No.** Existence checks on an index. |
+
+**Readers that aren't about one run**
+
+| Reader | Reads | Slots |
+| --- | --- | --- |
+| `GET /audit` (`routes/audit.ts`) | A page of stored events | **No.** It shows what the table holds, junk included, and is documented as not a proof. |
+| `reconcileSummary` (`verify-chain`) | Each run's latest event with a `to` field | **No.** It runs only after the whole chain has verified, so there is no junk left to read. |
+| `register-audit-keys` | The earliest event under a key id | **No.** The question is about a key, not a run. Owner command; no index fits, so it can read the whole log once per new id. |
+| `escalationCapRule`, and the mismatch caps in `ActionService.ts` | How many events of one type an agent has in the last 10 minutes | **No.** Slots have no place for "any run of this agent". These have [a problem of their own](#other-findings-outside-the-three-items). |
+
+`verify-evidence` reads files, not the table.
 
 ### Design A: keyed event slots (recommended)
 
@@ -98,7 +143,7 @@ It extends a pattern already used for receipts, execution claims and idempotency
 - `audit_events.slot_tag TEXT`, nullable, no default.
 - A unique index on `(slot_tag) WHERE slot_tag IS NOT NULL`.
 - A `CHECK … NOT VALID`, so it applies to new rows only:
-  - an event of a proof type must have a tag of 64 hex characters;
+  - an event of a proof type, and `identity_created` and `identity_disabled`, must have a tag of 64 hex characters;
   - an event of any other type must have none.
   - The pattern test needs `COALESCE(…, false)`, because a `CHECK` whose result is NULL passes.
 - A one-row table with the chain head at migration time, the *slot cutoff*. The owner writes it and the gateway only reads it, like `audit_binding_cutoff`.
@@ -110,30 +155,112 @@ HMAC-SHA256(audit key of the run's proposed event,
             "pactra:event_slot:v1\0" + length-prefixed (run id, event type, n, attempt))
 ```
 
-- `n` is 1 for types that occur once per run: the transitions and `execution_claimed`. Votes and binding-hash strikes count 1, 2, 3…
-- `attempt` is 0. It moves on only when the slot holds a row that doesn't verify, which needs a database restore first ([below](#what-an-attacker-with-the-login-can-do)).
+- `n` and `attempt` are defined [below](#numbering-and-paging).
 - All of a run's tags use the key that signed its proposal, so a key rotation during the run doesn't move its slots.
 
-**Reading**
+#### Numbering and paging
 
-1. Compute the tags for every proof type, for each key in the ring. That is 19 tags per key: 11 single types, and the first 4 votes and strikes.
-2. Fetch them in one query. Read further votes and strikes in pages of 4 while the last page is full.
-3. Check each row as today: HMAC, run id, type. The lifecycle rules don't change.
-4. A missing slot means the event was never written. Nobody can delete it or take its place.
+The first version said "read on while the last page is full". That could miss events. A run with four votes from before the cutoff would have given its next vote `n` = 5, slots 1 to 4 would have stayed empty, and the reader would have stopped after an empty first page. In a quorum approval that drops a genuine vote. For strikes it drops a strike.
 
-If a slot holds an event signed with a key that is registered but absent from this gateway's ring, the read must **refuse**. The event may be a genuine `execution_claimed`, and skipping it could allow a second execution. If no proposal slot is found, compare the key registry with the ring, and name the missing key id in the log. That takes no junk read.
+Three rules close this:
 
-**Writing**
+1. **`n` counts slots, not events.** The first vote written *after the cutoff* gets `n` = 1, however many older ones exist. Older votes are found the old way ([below](#runs-from-before-the-migration)).
+2. **Slots have no gaps.** A writer uses `n` only if slot `n` − 1 holds a verified event. It finds `n` with the reader's own function, while it holds the chain-head lock, so two writers can't pick the same one or skip one. Events are never deleted, so a gap can't appear later.
+3. **A place is free only when it has no row at all.** Places are named by (`n`, `attempt`), starting at `attempt` 0:
 
-`batchFlush` sets the tag while it holds the chain-head lock, in the same transaction as the event.
+| What the place holds | What it means |
+| --- | --- |
+| No row | Free. Slot `n` was never written, and by rule 2 nor was any later one. **Stop.** |
+| A row that verifies for this run and type | Slot `n`. Go on to `n` + 1. |
+| A row under a registered key missing from this ring | It may be genuine. **Refuse.** |
+| Any other row | Junk. Look at the same `n` with `attempt` + 1. |
 
-- Single types need no lookup: `n` is 1, and a second genuine event of the type fails on the unique index.
-- For votes and strikes, `n` comes from the run's verified events, which the caller has loaded under the run's row lock.
-- The prototype did extra queries instead, so its write cost should be an upper bound [A].
+Types that occur once per run (the transitions and `execution_claimed`) have only `n` = 1, and the same table.
 
-**Runs from before the migration**
+**Paging.** The first query asks for `attempt` 0 of every single type, and of votes and strikes 1 to 4. Afterwards, for each type:
 
-Events up to the cutoff have no tags. For a run whose proposal is at or before it, read `seq_no <= cutoff` the old way and everything later through slots. New junk can't make such a run slower.
+- ask for the next `attempt` of every `n` that held junk;
+- ask for the next four `n` if none of the four just read turned out to be free.
+
+It ends when each type has reached a free place. What decides is the free place, not how full a page is. A junk row in slot 2 therefore can't make the reader stop before a genuine vote at (2, 1) or (3, 0).
+
+**How far `attempt` can go.** A place can hold junk only if its tag was public before the gateway wrote it, and only a database restore makes that possible ([below](#what-an-attacker-with-the-login-can-do)). A tag for `attempt` 1 becomes public only once it is used, so junk at `attempt` 1 needs a second restore. The number of extra rounds is at most the number of restores [A].
+
+**Writing.** `batchFlush` sets the tag while it holds the chain-head lock, in the same transaction as the event:
+
+- **Single types** are written at `attempt` 0 with no lookup. If the unique index refuses, the transaction fails, and the retry looks the place up with the table above. A verified row there means a second genuine event, which is refused.
+- **Votes and strikes** need one lookup, as above. They are rare.
+- **The key id** comes from the caller, which has just proven the run. A caller that hasn't needs one more lookup [A].
+
+The prototype looked up every event and found the key with another query, so its cost should be an upper bound [A].
+
+If no proposal slot is found for a run that isn't a legacy one, the gateway compares the key registry with its ring, and names a missing key id in the log. That reads no junk.
+
+#### Runs from before the migration
+
+Events up to the cutoff have no tags. A *legacy run* is one whose proposal is at or before the cutoff.
+
+**Recognising one.** Read the `seq_no` of the run's first `proposed` event with `firstProposed`, one index step. In a genuine run that event is the genuine proposal (026), so junk can't change the answer:
+
+- at or before the cutoff: legacy;
+- after it: slots only. The old way is never used, even if no slot is found. The run is then unproven.
+
+The slot query goes first, so runs with a verified proposal slot skip this step.
+
+**Reading one.** Two parts, joined in `seq_no` order:
+
+1. Events up to the cutoff, by run and type.
+2. Slots, for everything after it. Their key is the one that signed the legacy proposal.
+
+Part 1 must not walk the junk after the cutoff, and both obvious queries do worse than they look. On a log of 500,000 events where one run owns 300,000, with right statistics [M]:
+
+| Query for events up to the cutoff | What PostgreSQL read | Time |
+| --- | --- | --- |
+| `run = … AND type = ANY(…) AND seq_no <= cutoff` | The whole log up to the cutoff, by primary key | 53 ms |
+| `(run, type, seq) > (…, 0) AND (run, type, seq) <= (…, cutoff)` | The run's junk after the cutoff too: PostgreSQL 16 doesn't stop at such an upper bound | 81 ms |
+| `(run, type, seq) > (…, last)` in order, a page at a time, cutoff checked outside the `LIMIT` | One page for each type | **0.24 ms** |
+
+The third is the design. It stops at the first event past the cutoff, so it reads at most one page of later junk for each type. It read the same rows with no column statistics [M]. Junk from *before* the cutoff is still read, as decided.
+
+#### Identity events
+
+With identities in the database, a decision counts only if the approver had an `identity_created` event with role `approver` before it, and no `identity_disabled` event before it [R]. `checkApproversAllowed` reads every such event naming the approver: 2.8 s with 100k junk events, and 404 ms with none on a 6.5M-event log, because no index fits [M].
+
+**Which events.** `identity_created` and `identity_disabled`. `identity_rotated` and `identity_committed` aren't read by any proof [R], so they get no slot, and the `CHECK` refuses a tag on them.
+
+**The tag**
+
+```
+HMAC-SHA256(audit key of the identity's identity_created event,
+            "pactra:identity_slot:v1\0" + length-prefixed (identity id, event type, attempt))
+```
+
+- **Numbering.** None. Each event happens at most once per identity: an id is a primary key, a row can't be deleted, and a disabled identity can't be enabled again [R]. `attempt` works as for runs.
+- **Separate domain.** An identity could be named like a run id. The different prefix keeps the two sets of tags apart.
+- **Who writes.** Only `manage-identity`, run by the owner, through the same `batchFlush` [R].
+
+**Rotation.** Both events use the key that signed `identity_created`. The reader doesn't know which that is, so it tries each key in the ring, as for runs.
+
+- If the disabling event were tagged with its own key, a gateway without that key couldn't compute the tag. It wouldn't see that the approver was disabled. With the creation key it finds the row, can't verify it, and refuses.
+- If the creation key has left the ring, `identity_created` can't be verified and the approver is refused already, as today [R]. `manage-identity disable` then uses the active key, so that disabling always works.
+
+**Legacy.** Every approver that exists today was created before the cutoff, so this path matters from the first day. Two lookups:
+
+1. Slots for both types, always. An approver created before the cutoff can be disabled after it.
+2. If there is no `identity_created` slot: events up to the cutoff, in pages from a lower bound, as for runs. This needs a small new index on `((metadata->>'identity_id'), seq_no)` for these two types only. With 100k junk events after the cutoff naming the same identity: **0.11 ms** [M, on a table of the same shape]. The index took 3.1 MB for 100k events [M].
+
+**What an attacker with the login can do**
+
+| Attempt | Result |
+| --- | --- |
+| Junk `identity_disabled` for an approver, to block their decisions | Without a tag: refused by the `CHECK`. With a made-up tag: accepted, never read [A] |
+| Junk `identity_created` with role `approver`, for an identity of the attacker's | The same. The `identities` row is also needed, and the login can only read that table [R] |
+| A copy of a genuine event's tag | Refused (unique index) [M for run events, same index] |
+| Blocking the slot of a future `identity_disabled` | Needs its tag, which is public only once the event is written [A] |
+| A tag on `identity_rotated` or `identity_committed` | Refused (`CHECK`) [A] |
+| Changing or deleting a genuine identity event | Refused (permission) [M] |
+| After a restore: junk in a slot whose tag was public | Accepted, doesn't verify; the reader and `manage-identity` go on to `attempt` 1 [M for run events, A here] |
+| Many junk identity events | Disk only. The legacy read takes at most one page of them [M] |
 
 **Evidence export**
 
@@ -177,9 +304,11 @@ Why none of this hides or removes a genuine event, object by object:
 
 One case is left: a row in such a slot that names a registered key missing from the ring makes the run refuse until the gateway has the full ring. That fails closed, and adding the key clears it [A]. Advice for `operations.md`: rotate the login as part of any restore.
 
-#### A planner trap to avoid
+#### Two planner traps
 
 The first prototype found the proposal with "first event of the run, ordered by `seq_no`, limit 1". Once statistics showed one run owning many events, PostgreSQL walked the primary key instead and discarded 2.9M rows. An approval then took 3.6 s and hit the 5 s statement timeout [M]. This is why `proposed` has a slot too and every lookup is an equality on a unique index. With that change, and 100k junk events [M]:
+
+(`orderedScan`'s settings don't prevent this, contrary to the first version of this document: the primary key gives the order of `seq_no` too [M]. What does is asking for an order only the right index has: `(run, type, seq_no) > (…)` ordered by all three columns. Item 2 rewrote `firstProposed` that way. The second trap is the upper bound on [legacy reads](#runs-from-before-the-migration).)
 
 | Statistics | Status, median (max) | Detail, median | Reject |
 | --- | --- | --- | --- |
@@ -207,7 +336,7 @@ An owner command reads each affected run once, with the full key ring, and store
 - **For:** no write cost, and it handles junk that already exists.
 - **Against:** an operator has to act after every attack. Until then reads stay slow, and junk added after the checkpoint is slow again.
 
-Not recommended as the main fix. Keep it as an optional repair for junk from before the slot cutoff, built only if a real database needs it.
+Not built. Junk from before the cutoff is documented only, by the owner's decision.
 
 ### Variants considered
 
@@ -251,6 +380,7 @@ The first page reads are slow because the index pages come from disk. Each key i
 | Add the column | 1 ms [M] | Exclusive, blocks reads |
 | Add the `CHECK`, not validated | 3 ms [M] | Exclusive, blocks reads |
 | Build the unique index | 603 ms [M] | Blocks writes, not reads |
+| Build the legacy identity index | Not measured; one more scan of the table [A] | Blocks writes, not reads |
 
 - On 6.5M events (3 GB table) after a database restart with a cold cache, a full scan took 11.2 s, and the index build straight after it took 7.8 s [M].
 - The cost is one scan of the table, because no old row has a tag. At the same disk speed, 100 GB would take about 6 minutes [A].
@@ -281,18 +411,24 @@ All with 300k junk events on one run unless stated, database capped at 2 CPUs an
 | Rows read by any lookup (`scanPlans.integration.test.ts`) | grows with junk | independent of junk |
 | Runs list page with one such run | grows with junk | 100 ms |
 | Idle gateway, one `outcome_unknown` run, 100k junk `failed` | 83% of a core | under 5% |
+| Approver check, 300k junk identity events naming the approver, created before or after the cutoff | 2.8 s with 100k | 50 ms |
+| A legacy run with 300k junk events after the cutoff | grows with junk | 50 ms |
 
 Tests that must also pass:
 
 - Every row of the attack table, run as `agentgate_app`, including the restore case.
 - A property test: for random lifecycles with junk mixed in, the slot reader returns exactly the events today's reader verifies.
 - A slot holding an event under a registered key missing from the ring refuses; the run is not executed.
-- More than 4 votes and more than 4 strikes are all found.
+- A legacy run with 4 or more votes before the cutoff and more after it: every vote is found. The same for strikes, and for 4, 5, 8 and 9 events after it.
+- A property test for paging: for any mix of verified rows and junk over (`n`, `attempt`) that the writer's rules allow, the reader returns every verified event.
+- After a restore, junk in slots 1 to 4: the next genuine votes are written and read back.
+- An identity created before the cutoff and disabled after it is refused; so is one whose disabling event is under a registered key missing from the ring.
+- `underUnknownKey` and the legacy reads, in `scanPlans`, with one run owning most events.
 - A key rotation between proposal and execution.
 - A run that crosses the cutoff, with junk on both sides.
 - An old gateway's write is refused.
 - `verify-chain` reports a verified proof event with a wrong or missing tag.
-- Write cost: median with one writer at most 0.5 ms over today, and throughput with eight writers at most 10% lower, over enough rounds to separate the two.
+- Write cost (a condition of the approval): median with one writer at most 0.5 ms over today, and throughput with eight writers at most 10% lower, over enough rounds to separate the two.
 
 ---
 
@@ -308,19 +444,23 @@ Tests that must also pass:
 
 **A worse case than the documentation describes:** one junk event is enough to block a key for good. If it names an audit key id that is registered but no longer in the ring, requests under that (actor, key) get a `409` [M]. (If a genuine run exists, this happens only when the junk event is in the same page of 1,000 as the genuine one, or earlier [R].) The event can't be deleted, so the block survives a rotation of the login. The attacker needs a retired key id, which the login can read in the registry, and has to guess or know the idempotency key.
 
-### Design A: look up by row (recommended)
+### Design A: look up by row (built)
 
-1. Read the row under (actor, key) carrying this gateway's `idem_tag`. If its first `proposed` event verifies for this actor and key, that is the run.
-2. Otherwise read all rows under (actor, key), page by page, on the existing index `action_runs_idempotency`. Check each row's first `proposed` event with the existing `checkProposals`.
-3. If none verifies, the key is free.
+1. Read the first rows under (actor, key), at most 101, on the existing index `action_runs_idempotency`. Normally there is one or none.
+2. Check each row's first `proposed` event with the existing `checkProposals`. The run proposed first is the answer.
+3. Only if there are more than 100 rows, which takes an attacker: try the row with this gateway's `idem_tag` first, then all rows, in pages.
+4. If none verifies, the key is free.
 
-The existing check finds the first event with `ORDER BY seq_no LIMIT 1` [R], the shape behind item 1's planner trap. It must run with the ordered-scan settings (`src/db/orderedScan.ts`) and get a test in `scanPlans.integration.test.ts`; I didn't see it go wrong here, and didn't try to provoke it.
+Junk events under the key are never read. The result matches today's, because an event counts today only if its run row still exists [R].
 
-Junk events without a row are never read. The result matches today's, because an event counts today only if its run row still exists [R].
+**Changed from the first version of this design:**
+
+- The tag is tried first only for large numbers of rows. That way two genuine rows under one key (possible from versions before migration 029) still give the older one on every gateway, as before.
+- The first version relied on `orderedScan` for finding a run's first event. That [doesn't work](#two-planner-traps), so `firstProposed`'s query was rewritten. All its other callers benefit.
 
 **What it trusts.** The row only says where to look; the HMAC'd event decides. It relies on the row's id, actor and key being immutable, and on rows being deletable only when finished and past retention. The database enforces both today [R]. It doesn't depend on the tag's key: if `REDACTION_HMAC_KEY` changed, step 2 still finds the run.
 
-**The `409` for a missing key** stays, but only when the first proposal of an existing *row* names a registered key missing from the ring. A junk row can still cause it, but `recover-runs` can remove a row. Don't cache this verdict.
+**The `409` for a missing key** stays, but only when the first proposal of an existing *row*, older than any that verifies, names a registered key missing from the ring. A junk row can still cause it, but `recover-runs` can remove a row. Don't cache this verdict.
 
 **What an attacker with the login can do.** No new table, column, index or checkpoint is added.
 
@@ -336,6 +476,8 @@ Junk events without a row are never read. The result matches today's, because an
 | Genuine run and 100k junk rows [M] | 2.1 ms | 1.0 ms |
 | 10k junk rows, no genuine run [M] | 439 ms | 67 ms |
 | 100k junk rows, no genuine run [M] | 3.6 s | 641 ms |
+
+These are from the prototype. The figures of the built version are in `docs/operations.md`.
 
 The last two rows remain until `recover-runs` removes the junk rows. That is damage that outlives the rotation but has an existing repair; item 2 today has none.
 
@@ -413,7 +555,8 @@ The same stream, but events that don't name an exported run appear only as their
 | `head` | version 2, kind, export time, key id, public keys |
 | `run` | one per run: window, proof event numbers, state, receipt, result |
 | `event` | an event naming an exported run, in full; `unverified: true` if its HMAC fails |
-| `links` | first sequence number and up to 1,000 hashes of consecutive other events |
+| `segment` | first and last sequence number of a stretch of the chain; overlapping windows are one segment |
+| `links` | first sequence number, the **previous hash** stored in that first event, and up to 1,000 hashes of consecutive other events |
 | `summary` | unverified counts and `excluded_runs`, known only after the walk |
 | `end` | line count, SHA-256 of everything before it, and the signature |
 
@@ -433,6 +576,27 @@ The signature is Ed25519 over `"pactra:evidence:v2\0"` plus the digest. The pref
 
 One pass, with a limit on line length. Nothing is reported as valid until the `end` signature has been checked. A file without it is `INCOMPLETE`. A gateway with no signing key writes `end` with no signature, and the verifier refuses the file unless `--allow-unsigned` is given, as for v1 [R].
 
+**Which links are checked**
+
+The prototype's `links` lines had no previous hash, so nothing tied them to the record before: only the signature did. With it, the verifier keeps the last hash and the next expected number, and checks every boundary:
+
+| Boundary | v2 verifier checks | v1 verifier checks [R] |
+| --- | --- | --- |
+| First record of a segment | Its number is the segment's first. Its previous hash can't be compared, because that event isn't in the file. Exception: at number 1 it must be the genesis value. | Nothing, not even at number 1 |
+| `event` → `event` | Number is one more; previous hash equals the last hash | The same |
+| `event` → `links` | The same, with the line's previous hash | The same (all are full events) |
+| `links` → `links` | The same | The same |
+| `links` → `event` | The same, against the line's last hash | The same |
+| Between two hashes **inside** a `links` line | **Nothing to compare.** The gateway checked each stored previous hash before it put the two on one line, and signs for it. | Previous hash equals the last hash |
+| Last record of a segment | Its number is the segment's last | Nothing: the window has no stated end |
+| Segment → segment | The next one starts later, and doesn't touch or overlap | Not applicable: each run carries its own window |
+| A run's proof events | Each one is an `event` line inside the run's window, naming that run, and not marked `unverified` | The run's own numbers appear in its window |
+| End of file | Line count, digest, signature | Signature over the whole document |
+
+Only the row in the middle is weaker than v1. There v1 compares two values that both come from the same gateway and the same signature, so it can only catch a fault in the stored chain, not a dishonest gateway. v2 keeps that ability in another way:
+
+**A fault in the stored chain is shown, not hidden.** If a stored previous hash doesn't match, or a number is missing, the gateway ends the line there and starts a new one with the stored values. The verifier then reports `CHAIN_BREAK` or `CHAIN_GAP`, as it does for v1. The gateway doesn't refuse the export.
+
 **What it trusts.** The gateway's signing key, as in v1. Two differences to document:
 
 - The auditor can't see what the other events were, only that they exist and in what order.
@@ -442,7 +606,7 @@ One pass, with a limit on line length. Nothing is reported as valid until the `e
 
 - **Add events during a run:** the bundle grows by about 67 bytes for each event not naming the run [M]. Time grows too; memory doesn't.
 - **Add events naming the run during its window:** each has to be read and checked. 100k of them gave 54 MB in 3.6 s in the prototype, which had no content limit [M]. With the 1 MiB limit it would be about 8 MB [A].
-- **Hide or remove an event:** not possible. The chain would have a gap, and the gateway refuses to sign. Proof event numbers come from item 1's slots and must all be present.
+- **Hide or remove an event:** not possible. The login can't delete events, and a gap would show as `CHAIN_GAP`. Proof event numbers come from item 1's slots and must all be present.
 - **Change a bundle:** the login has no signing key.
 
 ### Designs considered and rejected
@@ -473,6 +637,8 @@ Altered copies were all refused [M]:
 | Actor changed on an event | `BUNDLE_SIG_INVALID` |
 | File cut short | `INCOMPLETE` |
 | A line added after the end | refused, data after the end |
+
+In the prototype, the replaced hash was caught by the signature only. With the previous hash on each line, the verifier reports `CHAIN_BREAK` when it is the last hash on a line; inside a line the signature still catches it. The extra field adds about 80 bytes for each 1,000 events [A].
 
 Not measured: 16 MiB events in the window, a 500-run agent export, and slow clients.
 
@@ -507,6 +673,8 @@ Not measured: 16 MiB events in the window, a 500-run agent export, and slow clie
 Tests that must also pass:
 
 - Every change in the table above is refused, and so is every possible cut of a small file.
+- For each boundary in the table of links: a file with a wrong previous hash there, **signed correctly**, is refused with `CHAIN_BREAK`; one with a wrong number with `CHAIN_GAP`.
+- A stored chain with a broken link inside what would be one `links` line: the export succeeds and the verifier reports `CHAIN_BREAK` at that event.
 - v1 fixture bundles verify exactly as before.
 - No file is produced if `evidence_exported` can't be recorded.
 - A stalled client doesn't delay the executor, and is dropped.
@@ -525,25 +693,18 @@ Tests that must also pass:
 
 Order:
 
-1. **Item 2.** Smallest, no migration, can be rolled back freely, and it removes the one-event permanent block.
-2. **Item 1.** The largest gain. It has a migration and touches the executor's check, so it should be a round of its own with a full review.
+1. **Item 2 (built).** Smallest, no migration, can be rolled back freely, and it removes the one-event permanent block.
+2. **Item 1**, with the identity slots. The largest gain. It has a migration and touches the executor's check, so it should be a round of its own with a full review.
 3. **Item 3.** Uses item 1's slots, and is the only one that changes what outsiders receive.
-
-If only one can be done before a pilot, do item 1: its damage reaches approvals and execution.
 
 ## Other findings, outside the three items
 
-These came up while measuring. None is part of the designs above, and each needs a decision.
-
-1. **Junk identity events naming an approver.** With identities stored in the database, `checkApproversAllowed` reads every `identity_created` and `identity_disabled` event naming the approver [R]. 100k junk events made that check take **2.8 s** [M]. It runs whenever a decision by that person is proven [R], and the cost stays after a rotation. Even with no junk for the approver it took 404 ms on a 6.5M-event log [M], because no index covers it [R]. Slots could cover identity events too. I recommend closing this before a pilot, as an addition to item 1's migration.
-2. **Documentation to correct.** `operations.md` describes junk under an idempotency key only as a slowdown; the retired-key case is a permanent refusal. It should also mention the idle CPU cost in the run index.
-
-## Decisions needed
-
-1. Approve slots (item 1, Design A), including the write cost and its target?
-2. Should identity events be covered in the same migration?
-3. Is it acceptable that v2 shows other runs' events only as hashes?
-4. Should junk from before the cutoff get the optional repair (Design C), or only be documented?
+1. **Junk identity events naming an approver.** Now part of item 1 ([identity events](#identity-events)).
+2. **Per-agent rate limits read an agent's whole history.** Each proposal counts the agent's `escalated` events and runs of the last 10 minutes. The time condition uses `clock_timestamp()` in a form no index can use, so PostgreSQL goes through all of the agent's rows, however old [M]:
+   - 100k old rows under one agent added about 45 ms to each request.
+   - 300k old `escalated` events took 25 ms to count, and 0.06 ms with the time in a subquery, on a table of the same shape.
+   - Genuine rows count too, so a busy agent gets slower by itself. Junk `escalated` events can't be deleted, so that part outlives a password rotation.
+   - The fix is a few lines in the queries, with no migration. **Not built: it is outside the three items and needs a decision.**
 
 ## Appendix: how this was measured
 
@@ -551,6 +712,7 @@ These came up while measuring. None is part of the designs above, and each needs
 - **Host:** 4-core laptop with 8 GB. The gateway code ran outside the container, built from 930e1b3.
 - **Data:** 2.2M events at the start (936 MB table, 600 MB of indexes), growing to 6.5M.
 - **Junk:** small events, added in bulk by the owner skipping the append checks for speed. The attack table was run through the real login, with the checks on.
+- **Plan probes** for legacy reads, identities and rate limits ran later, on small tables with the same columns and indexes (300k to 500k rows), in a second container with the same limits.
 - **Timings** are medians of 3 to 30 calls to the service functions, without HTTP.
 - **Variance:** the laptop was in use and the disk shared. Single maxima and the eight-writer results are noisy.
 

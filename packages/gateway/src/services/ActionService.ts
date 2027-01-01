@@ -13,9 +13,8 @@ import { applyEventTx } from '../state-machine/repository';
 import type { ToolCatalog } from '../tools/registry';
 import { ReasonCode } from '../errors/codes';
 import { TERMINAL_STATES, type State } from '../state-machine/machine';
-import { loadRunView, metaOf, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type EventRow, type ViewRow } from '../audit/proof';
-import { chainedEventFromRow, eventHashProblem } from '../audit/chain';
-import { UnverifiedAlerts } from '../audit/alerts';
+import { loadRunView, reportRowMismatch, reportUnproven, VIEW_ROW_COLUMNS, type ViewRow } from '../audit/proof';
+import { checkProposals, locateProposals, processVerdicts, ProposalVerdicts, type RunRef } from '../audit/proposals';
 import type { PolicyFn } from '../policy/types';
 import type { Clock } from '../clock';
 import type { ProposeInput, ProposeResult } from './types';
@@ -23,7 +22,7 @@ import { PRE_CHECK_CAP, PRE_CHECK_WINDOW_MS, MISMATCH_CAP, MISMATCH_WINDOW_MS } 
 import { coalesceNow, intervalSecs } from '../db/time';
 import { postPendingRun } from '../connectors/slack/notify';
 import { idempotencyTag } from '../audit/tags';
-import { forEachEventAt, locateEvents } from '../audit/eventReads';
+import { orderedScan } from '../db/orderedScan';
 
 export interface ActionService {
   propose(input: ProposeInput): Promise<ProposeResult>;
@@ -98,7 +97,7 @@ async function propose(
       // then finds the first one's run. Without this, instances with different
       // REDACTION_HMAC_KEYs (different idem_tags) could both insert.
       await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [IDEM_KEY_LOCK_NS, idemLockKey(actorId, idempotencyKey)]);
-      // The agent's earlier run under this key, from its verified 'proposed' event: this
+      // The agent's earlier run under this key, proven by its verified 'proposed' event: this
       // doesn't depend on any key staying unchanged (the audit key ids are registered,
       // migration 029). Rows and events the database login added under the key don't count.
       const earlier = await findProposedRun(client, config, actorId, idempotencyKey);
@@ -231,68 +230,124 @@ export function idemLockKey(actorId: string, idempotencyKey: string): string {
   return `${actorId.length}:${actorId}:${idempotencyKey}`;
 }
 
-/** Proposed events looked at per query (all of them are looked at: no row cap decides the result). */
-const PROPOSED_PAGE = 1000;
+/** More run rows than this under one (actor, key): only the database login writes so many. A genuine pair has one. */
+const PAIR_FEW = 100;
+/** Rows read per query when there are more. */
+const PAIR_PAGE = 1000;
 
 /**
- * The run the gateway recorded under (actor, key): the oldest verified
- * 'proposed' event by this actor under this key (index audit_events_proposed_idem)
- * whose run row still exists. A run deleted by retention frees its key, as
- * before. Junk events under the key are skipped and reported (capped per read).
+ * Rows this lookup found not to be the gateway's, per process. Apart from processVerdicts:
+ * there, a run whose audit key is missing from this ring counts as junk too, and here that
+ * must refuse the request.
+ */
+const junkUnderPair = new ProposalVerdicts();
+
+/** What findProposedRun remembers between calls. */
+export interface PairVerdicts { genuine: ProposalVerdicts; junk: ProposalVerdicts }
+
+/**
+ * The run the gateway recorded under (actor, key). The rows under the pair only say where
+ * to look: a row counts if the run's first 'proposed' event verifies (checkProposals). Junk
+ * events under the pair are never read, whether or not they name a run; a junk row costs one
+ * check per process until recover-runs removes it. A run deleted by retention frees its key.
  *
- * 'key_missing': an event under the key is signed with an audit key id that is
- * registered (migration 029) but not in this instance's ring (an instance
- * started before a rotation registered it). It can't be checked here, so the
- * request is refused rather than risk a second run. A key id that was never
- * registered is junk.
+ * This finds what a walk of the events would: an event only counts while its run's row
+ * exists, a row's id, actor and key can't change, and the login can't delete a genuine row
+ * before its retention ends. It doesn't depend on any key staying unchanged: the tag is only
+ * a short cut when there are more than PAIR_FEW rows.
+ *
+ * 'key_missing': a row's first 'proposed' event, older than any that verifies, names an audit
+ * key id that is registered (migration 029) but not in this instance's ring (an instance
+ * started before a rotation registered it). It can't be checked here, so the request is
+ * refused rather than risk a second run. A key id that was never registered is junk.
+ *
+ * `client` must be in a transaction that holds the pair's advisory lock: no gateway then
+ * adds a run under the pair meanwhile.
  */
 export async function findProposedRun(
   client: PoolClient, config: GatewayConfig, actorId: string, idempotencyKey: string,
+  known: PairVerdicts = { genuine: processVerdicts, junk: junkUnderPair },
 ): Promise<ViewRow | null | 'key_missing'> {
-  for (let after = 0; ;) {
-    // Located, then loaded in bounded queries (src/audit/eventReads.ts, migration 032).
-    const locs = await locateEvents(client,
-      `event_type = 'proposed' AND actor_id = $1 AND metadata->>'idempotency_key' = $2 AND seq_no > $3`,
-      [actorId, idempotencyKey, after], PROPOSED_PAGE);
-    if (locs.length === 0) return null;
-    after = locs[locs.length - 1]!.seq;
-    // Verified group by group; only the key ids and the runs of matching verified events are kept.
-    const otherKeys = new Set<string>();
-    const runs: string[] = [];
-    const alerts = new UnverifiedAlerts('idempotent_replay');
-    await forEachEventAt<EventRow>(client, locs, page => {
-      for (const r of page) {
-        const kid = r.hmac_key_id;
-        // A registered key id has at most 32 characters (migration 029).
-        if (typeof kid === 'string' && kid.length <= 32 && !config.auditHmacKeys.keys.has(kid)) otherKeys.add(kid);
-        const e = chainedEventFromRow(r);
-        const why = eventHashProblem(e, config.auditHmacKeys);
-        if (why !== null) { alerts.add(e, why); continue; }
-        if (e.actorId === actorId && metaOf(e)['idempotency_key'] === idempotencyKey && e.actionRunId !== null) runs.push(e.actionRunId);
-      }
-    });
-    alerts.finish();
-    const notInRing = [...otherKeys];
-    if (notInRing.length > 0) {
-      const { rows: reg } = await client.query<{ key_id: string }>(
-        'SELECT key_id FROM audit_key_registry WHERE key_id = ANY($1::text[])', [notInRing]);
-      if (reg.length > 0) {
-        logger.error({ step: 'audit_key_missing', keyIds: reg.map(r => r.key_id) },
-          'an audit key id registered in the database is not in this instance\'s AUDIT_HMAC_KEYS; idempotent request refused. Restart the instance with the full ring');
-        return 'key_missing';
-      }
+  const missing = new Set<string>();
+  const oldest = (rows: RunRef[]) => oldestRun(client, config, rows, known, missing);
+  const pair = [actorId, idempotencyKey];
+
+  // The order is the index's (action_runs_idempotency), so no other one is read, whatever the statistics say.
+  const { rows: few } = await orderedScan<RunRef>(client,
+    `SELECT id, correlation_id FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2
+      ORDER BY idem_tag LIMIT ${PAIR_FEW + 1}`, pair);
+  if (few.length <= PAIR_FEW) {
+    const run = await oldest(few);
+    if (run) return run;
+  } else {
+    // This gateway's own row first, then all of them.
+    const { rows: tagged } = await client.query<RunRef>(
+      'SELECT id, correlation_id FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2 AND idem_tag = $3',
+      [...pair, idempotencyTag(config.redactionHmacKey, actorId, idempotencyKey)]);
+    const own = await oldest(tagged);
+    if (own) return own;
+    // A cursor, because rows with no tag have no order to page by. An error ends it with the caller's transaction.
+    await client.query('DECLARE pair_rows NO SCROLL CURSOR FOR SELECT id, correlation_id FROM action_runs WHERE actor_id = $1 AND idempotency_key = $2', pair);
+    for (let more = true; more;) {
+      const { rows } = await client.query<RunRef>(`FETCH ${PAIR_PAGE} FROM pair_rows`);
+      const run = await oldest(rows);
+      more = rows.length === PAIR_PAGE && run === null;
+      if (!more) await client.query('CLOSE pair_rows');
+      if (run) return run;
     }
-    for (const id of runs) {
-      const { rows: run } = await client.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = $1`, [id]);
-      if (run[0]) return run[0];
-    }
-    if (locs.length < PROPOSED_PAGE) return null;
   }
+  if (missing.size === 0) return null;
+  logger.error({ step: 'audit_key_missing', keyIds: [...missing] },
+    'an audit key id registered in the database is not in this instance\'s AUDIT_HMAC_KEYS; idempotent request refused. Restart the instance with the full ring');
+  return 'key_missing';
+}
+
+/**
+ * Of `rows`, the run the gateway proposed first. Null if there is none, or if an older one
+ * may be genuine but can't be checked: its audit key id (registered, not in the ring) is then
+ * added to `missing`. (The gateway writes one run per pair. Versions before migration 029
+ * could write two, if REDACTION_HMAC_KEY changed.)
+ */
+async function oldestRun(
+  client: PoolClient, config: GatewayConfig, rows: readonly RunRef[], known: PairVerdicts, missing: Set<string>,
+): Promise<ViewRow | null> {
+  const candidates = rows.filter(r => known.genuine.get(r) === true);
+  const todo = rows.filter(r => known.genuine.get(r) !== true && known.junk.get(r) === undefined);
+  const otherKey = new Map<string, string>();
+  if (todo.length > 0) {
+    const { verdict } = await checkProposals(client, config.auditHmacKeys, todo, {
+      site: 'idempotent_replay',
+      verdicts: new ProposalVerdicts(2 * PAIR_PAGE),
+      onJunk: (id, first) => { if (first !== null && !config.auditHmacKeys.keys.has(first.keyId)) otherKey.set(id, first.keyId); },
+    });
+    const registered = new Set<string>();
+    if (otherKey.size > 0) {
+      const { rows: reg } = await client.query<{ key_id: string }>(
+        'SELECT key_id FROM audit_key_registry WHERE key_id = ANY($1::text[])', [[...new Set(otherKey.values())]]);
+      for (const r of reg) registered.add(r.key_id);
+    }
+    for (const r of todo) {
+      if (verdict.get(r.id) === true) { known.genuine.set(r, true); candidates.push(r); }
+      else if (registered.has(otherKey.get(r.id) ?? '')) candidates.push(r); // not remembered: it isn't known to be junk
+      else { known.junk.set(r, false); otherKey.delete(r.id); }
+    }
+  }
+  if (candidates.length > 1) {
+    const at = await locateProposals(client, candidates, { verdicts: new ProposalVerdicts(2) });
+    candidates.sort((a, b) => at.get(a.id)!.seq - at.get(b.id)!.seq);
+  }
+  for (const r of candidates) {
+    const kid = otherKey.get(r.id);
+    if (kid !== undefined) { missing.add(kid); return null; }
+    const { rows: [row] } = await client.query<ViewRow>(`SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = $1`, [r.id]);
+    if (row) return row; // none: retention deleted it just now
+  }
+  return null;
 }
 
 /**
  * Called when the agent already has a run under (actor_id, idempotency_key):
- * `row` is the run its verified proposed event names (findProposedRun).
+ * `row` is the run findProposedRun found.
  *
  * Uses the SAME `client` throughout: after ROLLBACK the connection returns to
  * autocommit mode and we start a fresh BEGIN for the audit write.  This means

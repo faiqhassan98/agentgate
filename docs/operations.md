@@ -717,7 +717,8 @@ same writes. None of them can cause an execution or a valid receipt.
 
 | Left behind | Effect | Clear it (as the owner) |
 |---|---|---|
-| A run inserted under an agent's future idempotency key | Nothing (migration 029): the gateway finds an agent's earlier run from its verified `proposed` event, not from the row, so junk rows and junk events under the key are never the answer. This doesn't depend on any key staying unchanged. | `recover-runs` removes it, in any state. |
+| Runs inserted under an agent's future idempotency key | Never the answer: a row counts only if its run's first `proposed` event verifies. Each junk row costs one check per gateway process ([figures](#junk-under-an-idempotency-key)). One whose `proposed` event names a *registered* audit key id that isn't in the ring (a retired one) makes that key answer `409 AUDIT_PROOF_FAILED` (`audit_key_missing`), unless an older run under the key verifies. | `recover-runs` removes them, in any state (`--allow-retired-keys` for one that names a retired id). |
+| Junk `proposed` events under an agent's idempotency key, with no run row | Nothing: they are never read. Before the lookup went by run row, each request under the key read all of them, and **one** naming a retired audit key id made the key answer `409` for good. Events can't be deleted, so neither ended with a password rotation. | Nothing to do (disk only). |
 | A run row with no genuine proposal (any state), however many, with any `created_at` or TTL | The database sets `created_at` itself and refuses a TTL more than 7 days ahead or an `updated_at` in the future (029). The queue and History hide such rows and say how many there are (`unverified_hidden`; see [Junk rows in the run lists](#junk-rows-in-the-run-lists)). The executor and the sweeper skip them and write nothing for them (logged once per instance as `run_unverified_skipped`). Status, result, detail and evidence answer `409 AUDIT_PROOF_FAILED`; deciding it is refused. In a finished state with no retention date (or the year 9999) retention never removes it, and it counts towards an agent's 500-run evidence export limit. | `recover-runs` (every state, since this change). |
 | Genuine runs moved to another state, or `execution_result` / `failure_message` rewritten | Nothing executes or is decided on the row's word. Status, results, the runs list and evidence take the state from the chain (logged as `run_row_mismatch`). A rewritten failure message is replaced by a notice; a rewritten `execution_result` is left out of evidence (`execution_result_unverified`). A genuine pending run moved this way can't be decided any more (`409 AUDIT_PROOF_FAILED`) until its TTL ends it. | Re-propose under a new key. The audit chain holds the true lifecycle. |
 | A junk `execution_claimed` event for a genuine run | Since migration 028, ignored and logged (`audit_event_unverified`): only a claim that verifies makes a later claim a replay, and the one-claim index is per (run, gateway claim tag). The run executes once. | Nothing to do. |
@@ -742,7 +743,7 @@ take before the gateway (migration 028; attacked in
 | `approval_receipts` | `(decision_seq_no, slot_tag)` (unique) | — | Holds the gateway's receipt. The tag is an HMAC the login can't compute; copies of the genuine row can't reuse it. |
 | `approval_receipts_id_seq` | the one sequence in the schema | No privilege (USAGE, SELECT, UPDATE all off) | Same, checked by test: `nextval`, `setval` and `ALTER SEQUENCE` are refused. |
 | `action_runs` | `id`, `correlation_id` | Random v4 UUIDs chosen by the gateway at insert time: the login can't predict them. The insert trigger (026) refuses a run id that already has events or a correlation ID already used. | Unchanged. |
-| `action_runs` | `(actor_id, idempotency_key)` | A row on an agent's next key made that key fail (`409`) for good. After 028, a gateway with another `REDACTION_HMAC_KEY` created a second run for the same key. | The earlier run is found from its verified `proposed` event (029, index `audit_events_proposed_idem`), and requests for one (actor, key) are serialised by a transaction lock on every instance. The tag (`idem_tag`, an HMAC under `REDACTION_HMAC_KEY`) is kept only for uniqueness: a row with the gateway's tag but no verified proposal is refused (`idempotency_tag_taken`). |
+| `action_runs` | `(actor_id, idempotency_key)` | A row on an agent's next key made that key fail (`409`) for good. After 028, a gateway with another `REDACTION_HMAC_KEY` created a second run for the same key. | The earlier run is found among the rows under the pair, whatever their tag, and counts only if its first `proposed` event verifies ([Junk under an idempotency key](#junk-under-an-idempotency-key)). Requests for one (actor, key) are serialised by a transaction lock on every instance. The tag (`idem_tag`, an HMAC under `REDACTION_HMAC_KEY`) keeps rows unique, and is a short cut when there are more than 100 rows: a row with the gateway's tag but no verified proposal is refused (`idempotency_tag_taken`). |
 | `action_runs` | `created_at`, `updated_at`, `ttl_expires_at` | Any value: rows dated 1970 sorted first in the queue, 3000 topped History and kept an agent over its per-10-minute run limit for good, TTLs ran for years. | The database sets `created_at` (029), refuses `updated_at` ahead of its clock and a TTL more than 7 days ahead. |
 | `audit_events` | `seq_no` | Append only at head + 1 (026); nothing to pre-occupy. | Unchanged. |
 | `audit_events` | one `execution_claimed` per run (partial unique index) | A junk claim made the genuine claim fail; the run failed, not executed. | One per (run, `claim_tag`), the tag an HMAC under the audit key of the run's proposal. Only a verified claim counts as a replay. |
@@ -946,6 +947,13 @@ index while the log is small (below):
   (`(event_type || '') = 'proposed'`). With the plain condition and no column statistics (a restore,
   or never analyzed) PostgreSQL used `audit_events_proposed_idem`, where `seq_no` comes last, and
   read every `proposed` event there is, at every count.
+- A run's first `proposed` event is found by asking for the next entry after (run, type, 0), in the
+  order of all three columns, which only `audit_events_run_type_seq` has. Asked for in the order of
+  `seq_no` alone, PostgreSQL read the log from its start once one run had most of the `proposed`
+  events, with statistics that were right. The settings above don't prevent that: the primary key
+  gives that order too.
+- The idempotency lookup reads the rows under (actor, key) in the order of `action_runs_idempotency`,
+  through `src/db/orderedScan.ts`. No query uses the index `audit_events_proposed_idem` (029) any more.
 - An evidence export finds its runs' events with one lookup per run, kept apart (`OFFSET 0`) and with
   `jit` off. Merged into a join, or as one list of runs, PostgreSQL read the whole log for 100 runs
   when it had no column statistics: 317 ms at 1.2M events, where the separate lookups take 1 ms.
@@ -1126,7 +1134,7 @@ it sits near the limit without the path needing that much.
 | `verify-chain` | 365 MB | 36 s |
 | Every event loaded and verified | 362 MB | 60 s |
 | `register-audit-keys` | 352 MB | 4 s |
-| Idempotent replay | 365 MB | 8 s |
+| Idempotent replay (measured while it still read junk events) | 365 MB | 8 s |
 | Audit append after a 16 MiB event | 60 MB | 0.3 s |
 | Receipt repair | 298 MB | 18 s |
 | Agent evidence export | 364 MB | 81 s |
@@ -1217,12 +1225,39 @@ round.
   events on one run make its reads take 5.5 s and its evidence export 18 s. With 2 GiB of
   worst-case junk events aimed at genuine runs and 14 requests at once, the slowest list took
   **7 minutes** and the slowest export **13.5 minutes** ([Memory](#memory)). They finish, with the
-  right answer, but later than a browser or proxy usually waits.
-- **Junk under an agent's (actor, idempotency key).** The idempotency lookup walks every junk
-  `proposed` event under the pair until it reaches the genuine one. That only costs time when the
-  genuine run's row is gone (purged by retention) and the agent reuses the key, or when the login
-  guessed a key before the agent used it; then each request walks all of them (about 60 s per
-  request at a million).
+  right answer, but later than a browser or proxy usually waits. The same goes for junk
+  `identity_created` and `identity_disabled` events naming an approver (`IDENTITY_TABLE_MODE=db`):
+  100,000 of them make each check of that approver's decisions take 2.8 s. Both get the same fix.
+
+The designs are in [docs/design/junk-and-e2.md](design/junk-and-e2.md). The third item, junk under an
+idempotency key, is fixed:
+
+### Junk under an idempotency key
+
+The gateway looks for an agent's earlier run among the run rows under (actor, key), then checks each
+run's first `proposed` event. Events without a row are never read.
+
+| Under one (actor, key) | Before | Now |
+| --- | --- | --- |
+| 300,000 junk events, a new proposal | 15.7 s | p50 10.5 ms, p95 15.0 ms |
+| 300,000 junk events, a repeat of a genuine request | 15.8 s | p50 4.3 ms, p95 5.1 ms |
+| One junk event naming a retired audit key id | `409` for good | no effect |
+| 100,000 junk rows and a genuine run, the lookup alone | 5.3 s | p50 2.3 ms, p95 2.6 ms |
+| 100,000 junk rows, no genuine run, the lookup alone | 5.8 s, then 5.4 s each time | 6.9 s the first time, then 0.35 s |
+| After `recover-runs --apply`, a new proposal | 5.3 s (the events stay) | p50 15.7 ms, p95 16.7 ms |
+
+Measured on a 4-core laptop, database container capped at 2 CPUs and 3 GB, data in memory
+(`test/idempotencyLookup.integration.test.ts`).
+
+- **Junk rows cost time until they are removed.** The first lookup after a restart checks each one,
+  later ones remember the answer. `recover-runs --apply` removes them.
+- **`409 AUDIT_PROOF_FAILED` with `audit_key_missing` in the log** means that a row under the key names
+  a registered audit key id this gateway doesn't have. If the gateway was started before a rotation,
+  restart it with the full ring. If the id is retired, the row is junk, or a genuine run whose key you
+  gave up: `recover-runs` reports it under `junkUnderRetiredKey`.
+- **An agent with very many rows is slow for another reason.** Each request also counts the agent's
+  runs of the last 10 minutes, and that query goes through all its rows, however old: about 45 ms
+  for 100,000. This is open (see the design, "Other findings").
 
 ### Runs the chain can't prove
 
@@ -1437,7 +1472,7 @@ remove it from the ring on every instance. A retired id stays in the registry, m
 `recover-runs --apply` refuses to remove a run whose `proposed` event names it unless
 `--allow-retired-keys`. A retired id stays retired, and can't be made active. An instance whose
 ring lacks a registered id in use refuses to start. An instance still running from before the id
-was registered refuses an idempotent request whose earlier run it can't check
+was registered refuses a request under an idempotency key whose earlier run it can't check
 (`409 AUDIT_PROOF_FAILED`, logged as `audit_key_missing`) rather than create a second run.
 
 `REDACTION_HMAC_KEY` can change without affecting idempotency (since 029).

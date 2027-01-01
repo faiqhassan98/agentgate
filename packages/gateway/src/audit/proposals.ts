@@ -107,14 +107,23 @@ export interface CheckOptions {
 /** Where runs' first proposed events are (null: looked up, and the run has none). A run not in it wasn't looked up. */
 export type LocatedProposals = ReadonlyMap<string, EventLoc | null>;
 
-/** Finds the first proposed event of each run: seq_no and size, no event is loaded. */
+/**
+ * Finds the first proposed event of each run: seq_no and size, no event is loaded.
+ * One step into audit_events_run_type_seq per run, for any statistics: no other index gives
+ * the order of the three columns. With the plain form (action_run_id = ... AND event_type =
+ * ... ORDER BY seq_no) PostgreSQL reads the log from its start once one run has most of the
+ * 'proposed' events, which the database login can bring about; orderedScan's settings don't
+ * prevent that, because the primary key gives that order too. The step lands on the next
+ * entry of the index, whatever it is, so the run and type are checked outside the LIMIT.
+ */
 async function firstProposed(db: Queryable, runs: readonly RunRef[], t: CheckTiming): Promise<Array<EventLoc & { id: string }>> {
   const t0 = performance.now();
   const { rows } = await db.query<{ id: string; seq_no: string; byte_size: string | null }>(
     `SELECT r.id, e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
-       CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events
-                            WHERE action_run_id = r.id AND event_type = 'proposed'
-                            ORDER BY seq_no LIMIT 1) e`,
+       CROSS JOIN LATERAL (SELECT action_run_id, event_type, seq_no, byte_size FROM public.audit_events
+                            WHERE (action_run_id, event_type, seq_no) > (r.id, 'proposed', 0::bigint)
+                            ORDER BY action_run_id, event_type, seq_no LIMIT 1) e
+      WHERE e.action_run_id = r.id AND e.event_type = 'proposed'`,
     [runs.map(r => r.id)]);
   t.locateMs += performance.now() - t0;
   t.located += rows.length;

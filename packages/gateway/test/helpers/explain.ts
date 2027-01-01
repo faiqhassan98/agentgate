@@ -50,7 +50,7 @@ export function explainingPool(config: PoolConfig): { pool: Pool; plans: Explain
       const [text, values] = args as [unknown, unknown];
       const real = super.query.bind(this) as unknown as (...a: unknown[]) => unknown;
       if (typeof text !== 'string' || !(readsTable(text, 'action_runs') || readsTable(text, 'audit_events'))
-        || !/^\s*(SELECT|WITH|UPDATE|DELETE)\b/i.test(text)) return real(...args);
+        || !/^\s*(SELECT|WITH|UPDATE|DELETE|DECLARE)\b/i.test(text)) return real(...args);
       const params = Array.isArray(values) ? values : [];
       const cb = args.find(a => typeof a === 'function') as Callback | undefined;
       const run = async (): Promise<unknown> => {
