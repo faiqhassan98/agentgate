@@ -122,20 +122,19 @@ it('a junk event naming a run long after it ended is counted, but does not stret
   await finish(r);
   const { rows: [end] } = await db.query<{ s: string }>('SELECT max(seq_no) AS s FROM audit_events WHERE action_run_id = $1', [r.id]);
   const last = Number(end!.s);
-  // Unrelated events up to the reach, then one naming the run at the edge of it, and one past it.
-  await junkEvents(db, Array.from({ length: UNVERIFIED_REACH - 1 }, () => ({ runId: null, type: 'circuit_tripped', metadata: {} })));
-  const b1 = (await single(r)).body as EvidenceBundle; // its own export adds an evidence_exported event naming the run
+  // Unrelated events and an export up to the reach, then one naming the run at the edge of it, and one past it.
+  await junkEvents(db, Array.from({ length: UNVERIFIED_REACH - 2 }, () => ({ runId: null, type: 'circuit_tripped', metadata: {} })));
+  const b1 = (await single(r)).body as EvidenceBundle; // adds an evidence_exported event naming the run (last + REACH - 1), which doesn't move the reach
   expect(b1.runs[0]!.audit_events[b1.runs[0]!.audit_events.length - 1]!.seq_no).toBe(last);
   const { rows: [exp] } = await db.query<{ s: string }>('SELECT max(seq_no) AS s FROM audit_events WHERE action_run_id = $1', [r.id]);
-  const from = Number(exp!.s);
-  await junkEvents(db, Array.from({ length: UNVERIFIED_REACH - 1 }, () => ({ runId: null, type: 'circuit_tripped', metadata: {} })));
-  await junkEvents(db, [junk(r), junk(r)]); // from + REACH, from + REACH + 1
+  expect(Number(exp!.s)).toBe(last + UNVERIFIED_REACH - 1);
+  await junkEvents(db, [junk(r), junk(r)]); // last + REACH, last + REACH + 1
   const b2 = (await single(r)).body as EvidenceBundle;
   const got = b2.runs[0]!;
-  expect(got.audit_events[got.audit_events.length - 1]!.seq_no).toBe(from + UNVERIFIED_REACH);
-  expect(got.run_seq_nos).toContain(from + UNVERIFIED_REACH);
-  expect(got.run_seq_nos).not.toContain(from + UNVERIFIED_REACH + 1);
-  expect(got.unverified_events).toEqual({ count: 2, unknown_key_id: 0, seq_nos: [from + UNVERIFIED_REACH, from + UNVERIFIED_REACH + 1] });
+  expect(got.audit_events[got.audit_events.length - 1]!.seq_no).toBe(last + UNVERIFIED_REACH);
+  expect(got.run_seq_nos).toContain(last + UNVERIFIED_REACH);
+  expect(got.run_seq_nos).not.toContain(last + UNVERIFIED_REACH + 1);
+  expect(got.unverified_events).toEqual({ count: 2, unknown_key_id: 0, seq_nos: [last + UNVERIFIED_REACH, last + UNVERIFIED_REACH + 1] });
   expect(verify(b2)).toMatchObject({ exitCode: 0 });
 });
 

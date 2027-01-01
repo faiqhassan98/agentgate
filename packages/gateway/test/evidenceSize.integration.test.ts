@@ -37,7 +37,7 @@ async function reject(r: SeededRun): Promise<void> {
     await c.query('COMMIT');
   } finally { c.release(); }
 }
-/** What the windows hold, from the table: per run, from the event before its first to its last. */
+/** What the windows hold, from the table: per run, from the event before its first to its last (here all within the reach of its last proof event). */
 async function copies(agent: string): Promise<number> {
   const { rows } = await admin.query<{ n: number }>(
     `SELECT sum(hi - lo + 1)::int AS n FROM (SELECT greatest(1, min(e.seq_no) - 1) AS lo, max(e.seq_no) AS hi
@@ -108,6 +108,6 @@ it('one run over the limit by itself: exported, as an agent export and alone', a
   expect(typeof bundle === 'object' && 'runs' in bundle && bundle.runs.map(r => r.audit_events.length)).toEqual([size]);
   const { rows } = await admin.query<{ id: string }>(`SELECT correlation_id AS id FROM action_runs WHERE actor_id = 'agent-large'`);
   const alone = await svc.getRunEvidence(rows[0]!.id, 'size-approver');
-  // Longer than before: it now reaches to the agent export's own evidence_exported event.
+  // Longer than before by a few: the agent export's own evidence_exported event is within the reach.
   expect(typeof alone === 'object' && alone !== null && 'runs' in alone && alone.runs[0]!.audit_events.length).toBeGreaterThan(size);
 });

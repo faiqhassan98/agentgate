@@ -1155,10 +1155,14 @@ Junk never refuses an export, and nothing is dropped silently:
 
 - **Events naming a run that don't verify** are counted in that run's `unverified_events`:
   `count`, `unknown_key_id` (under an audit key id this gateway doesn't hold, so they may be
-  genuine events whose key is missing from `AUDIT_HMAC_KEYS`) and the first 20 `seq_nos`. A run's
-  window ends at its last verified event, or at an unverified one naming it up to 20 seqs later;
-  those further on are counted, but not in `audit_events`: one junk event naming an old run
-  would otherwise make its bundle span the whole chain since.
+  genuine events whose key is missing from `AUDIT_HMAC_KEYS`) and the first 20 `seq_nos`. Those
+  past the run's window are counted, but not in `audit_events`.
+- **A run's window** (`audit_events`) starts one event before its first verified event. It ends at
+  its last verified *proof* event: a state change, a quorum vote, a binding-hash mismatch on
+  approval, or an execution claim. Any other event naming the run, verified or not (a detail view, a
+  failed receipt write, the record of an export, junk), is in the window only up to 20 seqs after
+  that one. One such event on an old run would otherwise make its bundle span the whole chain since.
+  Bundles from before this rule, whose windows can be longer, verify as before.
 - **Unverified events inside a window** stay in it, marked `unverified`, so the chain links can be
   checked offline. Their `meta` is carried up to 1 MiB per bundle; after that it is left out, with
   `meta_omitted: true` and `meta_omitted_reason: "unverified_budget"`.
@@ -1179,17 +1183,20 @@ bundle, so verify with the current version.
 The bundle itself is still built in memory and holds every event of each run's window and every
 verified result, so its size grows with them (see E2 below).
 
-**Size limit of an agent export.** Each run carries every event between its first and last one, so
+**Size limit of an agent export.** Each run carries every event in its window, other runs' included, so
 events inside several runs' windows are repeated. An export of more than one run whose windows hold
 more than 100,000 events together is refused with `400 EXPORT_TOO_LARGE`, before any of them is
 loaded, and no `evidence_exported` event is written. Narrow the time window or export the runs one by
 one (`GET /actions/<correlation id>/evidence`): a single run is never refused for its size.
 
-An export is itself recorded, as an `evidence_exported` event on every run in it, and that event is
-then the run's last one. So **exporting the same many runs again makes a much larger bundle**: their
-windows now all reach to the first export. Measured: 270 blocked runs held 809 events the first time
-and would have held 110,024 the second, which is refused. Keep the first bundle, and export again in
-smaller time windows. The same happens to runs that were open during a flood of junk events.
+The runs that can still reach the limit are those that were open for long while much else happened,
+or during a flood of junk events: their windows hold all of it, and several such runs repeat it.
+Exporting runs again adds at most the 20 events after each run's last proof event.
+
+**Later records of a run.** Every export is recorded as an `evidence_exported` event on each run in
+it. Those records stay in the audit log (`GET /audit`), but a later bundle of the run doesn't carry
+them, except the ones within 20 seqs of its last proof event. The same goes for other events that
+name a run long after it ended, such as an `idempotency_mismatch` when an agent reuses an old key.
 
 ### Open before any pilot
 
@@ -1197,7 +1204,7 @@ These are known and not fixed yet. All of them must be closed before any pilot, 
 round.
 
 - **Streaming evidence format (v2, "E2").** Format v1 must contain every event between a run's
-  first and last one, because it is verified by following the chain links, and it is one JSON
+  first and last proof event, because it is verified by following the chain links, and it is one JSON
   document signed as a whole. An attacker who appends events while a run is open makes that run's
   bundle larger for good (about 0.5 kB per junk event), and the gateway holds it all while it
   signs. v2 has to be written and verified as a stream, with a bounded amount in memory. Until

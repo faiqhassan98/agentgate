@@ -99,9 +99,10 @@ export interface EvidenceRun {
    * event (or the event predates result hashes): it is left out (execution_result is null).
    */
   execution_result_unverified?: true;
-  /** Full global chain window: all events in [max(1, first_own_seq−1) .. last_own_seq], including events from
-   *  other concurrent runs interleaved in the global sequence. The run's verified events decide it; events
-   *  naming the run that don't verify extend it only up to UNVERIFIED_REACH past the last verified one. */
+  /** Full global chain window: all events in [max(1, first_own_seq−1) .. last_proof_seq], including events from
+   *  other concurrent runs interleaved in the global sequence. Its end is the run's last verified proof event
+   *  (PROOF_EVENT_TYPES); other events naming the run, verified or not (views, records of earlier exports, late
+   *  idempotency mismatches, junk), extend it only up to UNVERIFIED_REACH past that one. */
   audit_events: BundleAuditEvent[];
   /** seq_nos in audit_events of the events naming THIS run (ordered ascending), including those marked
    *  unverified there. Used by the verifier to confirm the run's own events appear as a subsequence of
@@ -156,9 +157,11 @@ export const UNVERIFIED_META_BUDGET_BYTES = 1024 * 1024;
 /** Seq_nos and correlation ids listed; the rest are counted. */
 export const UNVERIFIED_LISTED = 20;
 /**
- * A run's window reaches over unverified events naming it up to this many seqs after its last
- * verified event. Bounded: one junk event naming an old run must not make its bundle span the
- * whole chain since then. Those further away are counted and listed in unverified_events only.
+ * A run's window reaches over other events naming it up to this many seqs after its last
+ * verified proof event. Bounded: one junk event naming an old run, a late idempotency mismatch
+ * or the record of an earlier export must not make its bundle span the whole chain since then.
+ * Verified ones further away stay in the audit log only; unverified ones are also counted and
+ * listed in unverified_events.
  */
 export const UNVERIFIED_REACH = 20;
 
@@ -289,9 +292,10 @@ function firstAt(events: readonly BundleAuditEvent[], seq: number): number {
 
 /**
  * Each run's own events, and with them where its chain window is, read page by page
- * (src/audit/eventReads.ts). Only verified events decide what is said about a run, and its
- * window (up to UNVERIFIED_REACH past them); events naming a run that don't verify are
- * counted (UnverifiedEvents). The window's events are loaded apart (loadWindows).
+ * (src/audit/eventReads.ts). Only verified events decide what is said about a run. The
+ * window starts one event before the first of them and ends at the last one of a proof type,
+ * or at any event naming the run up to UNVERIFIED_REACH past it. Events naming a run that
+ * don't verify are counted (UnverifiedEvents). The window's events are loaded apart (loadWindows).
  * `alerts`: the export's, so the first few unverified events are reported one by one and
  * the rest as one count; the caller finishes it.
  */
@@ -303,28 +307,31 @@ async function locateWindows(
 ): Promise<Map<string, RunWindow>> {
   const result = new Map<string, RunWindow>(runIds.map(id => [id, { range: null, window: [], ownSeqNos: [], own: [], unverified: null }]));
   if (runIds.length === 0) return result;
-  // The runs' own events (ascending), and with them each window [max(1, first−1) .. last].
+  // The runs' own events (ascending), and with them each window [max(1, first−1) .. last proof event, and a little further].
   const proofTypes = new Set(PROOF_EVENT_TYPES);
-  const lastVerified = new Map<string, number>();
+  const lastProof = new Map<string, number>();
   await forEachEventOfRuns<AuditEventDbRow>(pool, runIds, page => {
     for (const r of page) {
       const w = result.get(r.action_run_id);
       if (!w) continue;
       const e = chainedEventFromRow(r);
       const why = eventHashProblem(e, auditKeys);
-      if (why === null) {
-        (w.range ??= { min: Math.max(1, e.seqNo - 1), max: e.seqNo }).max = e.seqNo;
-        lastVerified.set(r.action_run_id, e.seqNo);
-        if (proofTypes.has(e.eventType)) w.own.push({ ...e, payloadRedacted: undefined });
+      if (why === null) w.range ??= { min: Math.max(1, e.seqNo - 1), max: e.seqNo };
+      if (why === null && proofTypes.has(e.eventType)) {
+        w.range!.max = e.seqNo;
+        lastProof.set(r.action_run_id, e.seqNo);
+        w.own.push({ ...e, payloadRedacted: undefined });
         continue;
       }
+      // Anything else naming the run, verified or not: in the window only close to its last proof event.
+      const last = lastProof.get(r.action_run_id);
+      if (w.range && last !== undefined && e.seqNo - last <= UNVERIFIED_REACH) w.range.max = e.seqNo;
+      if (why === null) continue;
       alerts.add(e, why);
       const u = (w.unverified ??= { count: 0, unknown_key_id: 0, seq_nos: [] });
       u.count++;
       if (typeof e.hmacKeyId === 'string' && !auditKeys.keys.has(e.hmacKeyId)) u.unknown_key_id++;
       if (u.seq_nos.length < UNVERIFIED_LISTED) u.seq_nos.push(e.seqNo);
-      const last = lastVerified.get(r.action_run_id);
-      if (w.range && last !== undefined && e.seqNo - last <= UNVERIFIED_REACH) w.range.max = e.seqNo;
     }
   });
   return result;
