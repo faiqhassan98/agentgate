@@ -31,6 +31,7 @@ import { performance } from 'node:perf_hooks';
 import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
 import { orderedScan } from '../db/orderedScan';
+import { shielded } from '../db/readAbort';
 import { checkProposals, processVerdicts, type ProposalVerdicts } from '../audit/proposals';
 import type { RunIndex } from './index';
 import type { HintState } from './classify';
@@ -147,7 +148,7 @@ export async function computeHidden(pool: Pool, index: RunIndex, state: HintStat
   };
 }
 
-/** Finished answers per index and state, kept `ttlMs`; one computation in flight per state. */
+/** Finished answers per index and state, kept `ttlMs`; one computation in flight per state, whichever of its callers leave. */
 export class HiddenCache {
   private readonly done = new Map<HintState, { answer: HiddenAnswer; at: number }>();
   private readonly running = new Map<HintState, Promise<HiddenAnswer>>();
@@ -158,7 +159,7 @@ export class HiddenCache {
     if (d && performance.now() - d.at < this.ttlMs) return Promise.resolve(d.answer);
     const r = this.running.get(state);
     if (r) return r;
-    const p = compute()
+    const p = shielded(compute)
       .then(answer => { this.done.set(state, { answer, at: performance.now() }); return answer; })
       .finally(() => this.running.delete(state));
     this.running.set(state, p);

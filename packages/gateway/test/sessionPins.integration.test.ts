@@ -18,6 +18,7 @@ import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
 import { seedRun } from './helpers/seedRuns';
 import { startGateway } from './helpers/gatewayProcess';
+import { PgProxy } from './helpers/pgProxy';
 import { loadConfig, makeKeyRing, type GatewayConfig } from '../src/config';
 import { pinnedConnection, PINNED_SETTINGS } from '../src/db/session';
 import { recoverRuns } from '../src/cli/recover-runs';
@@ -142,7 +143,10 @@ describe('the running gateway', () => {
   it('reads and writes events the same when the database\'s and its login\'s settings change (before start and while it runs)', async () => {
     const before = await Promise.all([0, 1].map(() => seedRun(admin, config, { state: 'pending_approval', toolName: 'create_pull_request', payload: { n: 'é' } })));
     await setDatabase(HOSTILE_DB); // set before start: the gateway's start-up clean-up only touches its login's settings
-    const gw = await startGateway('pins', gatewayEnv());
+    const proxy = new PgProxy({ host: u.hostname, port: Number(u.port || 5432) });
+    proxy.passServerClose = true;
+    await proxy.start();
+    const gw = await startGateway('pins', { ...gatewayEnv(), DATABASE_URL: proxy.url(APP_URL) });
     try {
       // Changed while it runs, by its own login (as an attacker with it could): the pool's next connections get it.
       const app = new Client({ connectionString: APP_URL });
@@ -150,7 +154,12 @@ describe('the running gateway', () => {
       try {
         for (const [name, value] of Object.entries(HOSTILE_ROLE)) await app.query(`ALTER ROLE agentgate_app SET ${name} = '${value}'`);
       } finally { await app.end(); }
-      await admin.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'agentgate_app' AND pid <> pg_backend_pid()`);
+      // pg_terminate_backend returns before the connections end. Until the gateway has noticed, a request can be given
+      // one of them, and answers 503 (rightly: docs/operations.md, "Database outages").
+      const { rows: ended } = await admin.query<{ pid: number }>(
+        `SELECT pid, pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'agentgate_app' AND pid <> pg_backend_pid()`);
+      expect(ended.length).toBeGreaterThan(0);
+      await proxy.noticed(ended.map(r => r.pid));
 
       const call = async (method: string, path: string, token: string, body?: object) => {
         const res = await fetch(gw.base + path, {
@@ -174,6 +183,7 @@ describe('the running gateway', () => {
       expect(body.runs.every(r => r.verified)).toBe(true);
     } finally {
       await gw.stop();
+      await proxy.close();
     }
 
     // Read back by the owner with pinned settings: every run is genuine (nothing written wrongly).

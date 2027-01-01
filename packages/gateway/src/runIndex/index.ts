@@ -43,6 +43,7 @@ import { performance } from 'node:perf_hooks';
 import type { Pool } from 'pg';
 import type { KeyRing } from '../config';
 import { orderedScan } from '../db/orderedScan';
+import { shielded } from '../db/readAbort';
 import { logger } from '../logger';
 import { chainedEventFromRow, eventHashProblem, type ChainedEvent } from '../audit/chain';
 import {
@@ -390,7 +391,9 @@ export class RunIndex {
 
   /** Runs fn after every follow step already queued (one at a time). */
   private withFollow<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.followChain.then(fn, fn);
+    // A request can start a step (GET /runs on a restored database): its client leaving doesn't end it.
+    const step = (): Promise<T> => shielded(fn);
+    const p = this.followChain.then(step, step);
     this.followChain = p.catch(() => undefined);
     return p;
   }
@@ -479,7 +482,7 @@ export class RunIndex {
    */
   freshen(): Promise<void> {
     if (this.pendingLocal.length === 0) return Promise.resolve();
-    const p = this.localChain.then(() => this.applyLocal());
+    const p = this.localChain.then(() => shielded(() => this.applyLocal()));
     this.localChain = p.catch(() => undefined);
     return p;
   }

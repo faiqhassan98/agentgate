@@ -16,6 +16,7 @@
  */
 import type { Queryable } from './proof';
 import { withinBudget } from '../db/byteBudget';
+import { withoutJit } from '../db/orderedScan';
 import { AUDIT_EVENT_MAX_BYTES, EVENT_READ_BUDGET_BYTES, EVENT_READ_MAX_ROWS, EVENT_ROW_OVERHEAD_BYTES, eventColumns } from '../db/sizeLimits';
 
 /** seqText: the stored seq_no exactly (a junk value past 2^53 doesn't survive Number()). */
@@ -83,14 +84,39 @@ export async function forEachEventAt<R>(db: Queryable, locs: readonly EventLoc[]
  * and one page of locations are held. Events are append-only, so locating in
  * several queries can only add events appended meanwhile.
  */
-export async function forEachEvent<R>(db: Queryable, where: string, params: unknown[], onPage: (rows: R[]) => void): Promise<void> {
-  for (let after = '0'; ;) {
+export function forEachEvent<R>(db: Queryable, where: string, params: unknown[], onPage: (rows: R[]) => void): Promise<void> {
+  return forEachPage(db, after =>
     // OFFSET 0: the planner must not see the ORDER BY ... LIMIT while choosing how to find the
     // events (it would walk the whole log in seq order for a run that has few).
-    const { rows } = await db.query<{ seq_no: string; byte_size: string | null }>(
+    db.query<LocRow>(
       `SELECT seq_no, byte_size FROM (SELECT seq_no, byte_size FROM public.audit_events WHERE ${where} AND seq_no > $${params.length + 1}::bigint OFFSET 0) e
         ORDER BY seq_no LIMIT ${LOCATE_PAGE}`,
-      [...params, after]);
+      [...params, after]), onPage);
+}
+
+/**
+ * Every event naming one of these runs, as forEachEvent gives them, for a caller that may
+ * ask for hundreds of runs at once (evidence export): one lookup per run. With all of them in
+ * one condition (action_run_id = ANY) and no column statistics, PostgreSQL expects each run to
+ * have 0.5% of the log, and from about 100 runs on reads all of it instead.
+ * OFFSET 0 keeps each lookup apart: without it the subquery is merged into the join, which
+ * reads the whole log again.
+ */
+export function forEachEventOfRuns<R>(db: Queryable, runIds: readonly string[], onPage: (rows: R[]) => void): Promise<void> {
+  return forEachPage(db, after =>
+    withoutJit<LocRow>(db,
+      `SELECT e.seq_no, e.byte_size FROM unnest($1::uuid[]) AS r(id)
+         CROSS JOIN LATERAL (SELECT seq_no, byte_size FROM public.audit_events WHERE action_run_id = r.id AND seq_no > $2::bigint OFFSET 0) e
+        ORDER BY e.seq_no LIMIT ${LOCATE_PAGE}`,
+      [runIds, after]), onPage);
+}
+
+interface LocRow { seq_no: string; byte_size: string | null }
+
+/** Locates with `locate` (the next LOCATE_PAGE after a seq_no), and loads, page by page. */
+async function forEachPage<R>(db: Queryable, locate: (after: string) => Promise<{ rows: LocRow[] }>, onPage: (rows: R[]) => void): Promise<void> {
+  for (let after = '0'; ;) {
+    const { rows } = await locate(after);
     await forEachEventAt(db, rows.map(toLoc), onPage);
     if (rows.length < LOCATE_PAGE) return;
     after = String(rows[rows.length - 1]!.seq_no);

@@ -18,8 +18,9 @@ import { SafeMessageError } from '../logging/safeError';
 import { ServiceUnavailableError, withClient } from '../db/pool';
 import { bundleBytes } from './bundleBytes';
 import { checkProposals } from '../audit/proposals';
-import { forEachEvent, readCost } from '../audit/eventReads';
+import { forEachEvent, forEachEventOfRuns, readCost } from '../audit/eventReads';
 import { withinBudget } from '../db/byteBudget';
+import { throwIfAbandoned } from '../db/readAbort';
 import { boundedExecutionResult, eventKeyIdColumn } from '../db/sizeLimits';
 
 // ---------------------------------------------------------------------------
@@ -143,6 +144,12 @@ export interface EvidenceBundle {
 /** Runs in one agent export (runs with a verified proposal). */
 const MAX_AGENT_RUNS = 500;
 const AGENT_WALK_PAGE = 1000;
+/**
+ * Events in one agent export, counted once per run window they are in (the bundle holds each
+ * window in full, so overlapping ones repeat events). Above it an export of more than one run is
+ * refused before any window event is loaded. One run is never refused.
+ */
+export const MAX_AGENT_WINDOW_COPIES = 100_000;
 
 /** Metadata of unverified events carried per bundle, in total (counted once per run window it is in). */
 export const UNVERIFIED_META_BUDGET_BYTES = 1024 * 1024;
@@ -190,7 +197,8 @@ export interface NoProvenRuns { excluded_runs: ExcludedRuns }
 export interface EvidenceService {
   /** 'unverified': the run can't be proven from its HMAC-verified audit events (AUDIT_PROOF_FAILED). */
   getRunEvidence(correlationId: string, exporterId: string): Promise<EvidenceBundle | null | 'not_terminal' | 'unverified'>;
-  getAgentEvidence(actorId: string, from: Date, to: Date, exporterId: string): Promise<EvidenceBundle | 'no_runs' | 'too_many_runs' | NoProvenRuns>;
+  /** 'too_large': more than one run, and their windows hold over MAX_AGENT_WINDOW_COPIES events. Nothing is exported or recorded. */
+  getAgentEvidence(actorId: string, from: Date, to: Date, exporterId: string): Promise<EvidenceBundle | 'no_runs' | 'too_many_runs' | 'too_large' | NoProvenRuns>;
 }
 
 // ---------------------------------------------------------------------------
@@ -280,27 +288,25 @@ function firstAt(events: readonly BundleAuditEvent[], seq: number): number {
 }
 
 /**
- * Each run's own events and chain window, read page by page (src/audit/eventReads.ts).
- * Only verified events decide what is said about a run, and its window (up to
- * UNVERIFIED_REACH past them); events naming a run that don't verify are counted
- * (UnverifiedEvents) and marked. Every event inside a window
- * is in the bundle (its links are checked offline), unverified ones with their metadata
- * up to UNVERIFIED_META_BUDGET_BYTES per bundle.
+ * Each run's own events, and with them where its chain window is, read page by page
+ * (src/audit/eventReads.ts). Only verified events decide what is said about a run, and its
+ * window (up to UNVERIFIED_REACH past them); events naming a run that don't verify are
+ * counted (UnverifiedEvents). The window's events are loaded apart (loadWindows).
+ * `alerts`: the export's, so the first few unverified events are reported one by one and
+ * the rest as one count; the caller finishes it.
  */
-async function fetchAuditEvents(
+async function locateWindows(
   pool: Pool,
   runIds: string[],
   auditKeys: KeyRing<string>,
+  alerts: UnverifiedAlerts,
 ): Promise<Map<string, RunWindow>> {
   const result = new Map<string, RunWindow>(runIds.map(id => [id, { range: null, window: [], ownSeqNos: [], own: [], unverified: null }]));
   if (runIds.length === 0) return result;
-  // Reported per export: the first few one by one, the rest as one count.
-  const alerts = new UnverifiedAlerts('evidence_export');
-
-  // Step 1: the runs' own events (ascending), and with them each window [max(1, first−1) .. last].
+  // The runs' own events (ascending), and with them each window [max(1, first−1) .. last].
   const proofTypes = new Set(PROOF_EVENT_TYPES);
   const lastVerified = new Map<string, number>();
-  await forEachEvent<AuditEventDbRow>(pool, 'action_run_id = ANY($1::uuid[])', [runIds], page => {
+  await forEachEventOfRuns<AuditEventDbRow>(pool, runIds, page => {
     for (const r of page) {
       const w = result.get(r.action_run_id);
       if (!w) continue;
@@ -321,9 +327,30 @@ async function fetchAuditEvents(
       if (w.range && last !== undefined && e.seqNo - last <= UNVERIFIED_REACH) w.range.max = e.seqNo;
     }
   });
+  return result;
+}
 
-  // Step 2: overlapping windows merged.
-  const ranges = [...result.values()].flatMap(w => (w.range ? [w.range] : [])).sort((a, b) => a.min - b.min);
+/** Events the windows of these runs hold together, each counted once per window it is in. */
+function windowCopies(windows: readonly RunWindow[]): number {
+  return windows.reduce((n, w) => n + (w.range ? w.range.max - w.range.min + 1 : 0), 0);
+}
+
+/**
+ * Loads the windows of the runs `ids` (locateWindows found them): every event inside one is
+ * in the bundle (its links are checked offline), unverified ones marked, with their metadata
+ * up to UNVERIFIED_META_BUDGET_BYTES per bundle.
+ */
+async function loadWindows(
+  pool: Pool,
+  result: ReadonlyMap<string, RunWindow>,
+  ids: readonly string[],
+  auditKeys: KeyRing<string>,
+  alerts: UnverifiedAlerts,
+): Promise<void> {
+  const wanted = ids.map(id => result.get(id)!);
+
+  // Step 1: overlapping windows merged.
+  const ranges = wanted.flatMap(w => (w.range ? [w.range] : [])).sort((a, b) => a.min - b.min);
   const merged: Array<{ min: number; max: number }> = [];
   for (const r of ranges) {
     const last = merged[merged.length - 1];
@@ -331,7 +358,7 @@ async function fetchAuditEvents(
     else merged.push({ ...r });
   }
 
-  // Step 3: the window events, once each.
+  // Step 2: the window events, once each.
   let metaLeft = UNVERIFIED_META_BUDGET_BYTES;
   const events: BundleAuditEvent[] = [];
   for (const m of merged) {
@@ -354,13 +381,11 @@ async function fetchAuditEvents(
       }
     });
   }
-  alerts.finish();
 
-  // Step 4: each run's slice.
-  for (const w of result.values()) {
+  // Step 3: each run's slice.
+  for (const w of wanted) {
     if (w.range) w.window = events.slice(firstAt(events, w.range.min), firstAt(events, w.range.max + 1));
   }
-  return result;
 }
 
 /**
@@ -502,7 +527,7 @@ async function appendEvidenceExportedEvents(
 export function createEvidenceService(pool: Pool, config: GatewayConfig): EvidenceService {
   const embeddedKeys = buildEmbeddedKeys(config);
 
-  /** The run from events already verified (fetchAuditEvents). */
+  /** The run from events already verified (locateWindows). */
   function viewVerified(run: ViewRow, own: ChainedEvent[], cutoff: number): RunView {
     const chain = new ChainProof(pool, config.auditHmacKeys, { step: 'evidence_export', runId: run.id });
     chain.markVerified(own);
@@ -554,7 +579,10 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       const run = rows[0];
       if (!run) return null;
 
-      const auditMap = await fetchAuditEvents(pool, [run.id], config.auditHmacKeys);
+      const alerts = new UnverifiedAlerts('evidence_export');
+      const auditMap = await locateWindows(pool, [run.id], config.auditHmacKeys, alerts);
+      await loadWindows(pool, auditMap, [run.id], config.auditHmacKeys, alerts); // one run: whatever its size
+      alerts.finish();
       const { proven: [proven] } = await views([run], auditMap);
       if (!proven) return 'unverified';
       if (!(TERMINAL_STATES as ReadonlySet<string>).has(proven.view.state)) return 'not_terminal';
@@ -583,6 +611,7 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
       const ids: string[] = [];
       let after: { at: string; id: string } | undefined;
       for (;;) {
+        throwIfAbandoned();
         const { rows: page }: { rows: Array<{ id: string; correlation_id: string; at: string }> } = await pool.query(
           `SELECT id, correlation_id, created_at::text AS at FROM action_runs
             WHERE actor_id = $1 AND created_at >= $2 AND created_at < $3
@@ -606,16 +635,27 @@ export function createEvidenceService(pool: Pool, config: GatewayConfig): Eviden
 
       const { rows } = ids.length === 0 ? { rows: [] as ViewRow[] } : await pool.query<ViewRow>(
         `SELECT ${VIEW_ROW_COLUMNS} FROM action_runs WHERE id = ANY($1::uuid[]) ORDER BY created_at ASC, id ASC`, [ids]);
-      const viewed = await views(rows, await fetchAuditEvents(pool, rows.map(r => r.id), config.auditHmacKeys));
+      const alerts = new UnverifiedAlerts('evidence_export');
+      const windows = await locateWindows(pool, rows.map(r => r.id), config.auditHmacKeys, alerts);
+      const viewed = await views(rows, windows);
       // Runs the audit log doesn't prove (or proves to be another agent's) are left out,
       // reported (run_unproven) and counted in the bundle: they would otherwise block the export for good.
       const proven = viewed.proven.filter(p => p.view.proposal.actorId === actorId);
       excluded.unproven = rows.length - proven.length;
       excluded.count += excluded.unproven;
+      if (proven.length > 1 && windowCopies(proven.map(p => p.w)) > MAX_AGENT_WINDOW_COPIES) {
+        alerts.finish();
+        return 'too_large'; // before any window event is loaded; nothing was exported, so nothing is recorded
+      }
+      await loadWindows(pool, windows, proven.map(p => p.run.id), config.auditHmacKeys, alerts);
+      alerts.finish();
       if (proven.length === 0) return excluded.count > 0 ? { excluded_runs: excluded } : 'no_runs';
 
       const runs: EvidenceRun[] = [];
-      for (const p of proven) runs.push(await buildEvidenceRun(pool, config, p.run, p.view, p.w));
+      for (const p of proven) {
+        throwIfAbandoned();
+        runs.push(await buildEvidenceRun(pool, config, p.run, p.view, p.w));
+      }
       const bundle: EvidenceBundle = {
         v: 1,
         bundle_kind: 'agent_range',

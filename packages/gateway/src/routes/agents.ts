@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireRole } from '../auth/middleware';
-import type { EvidenceService } from '../services/EvidenceService';
+import { MAX_AGENT_WINDOW_COPIES, type EvidenceService } from '../services/EvidenceService';
 
 const MAX_RANGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
@@ -56,6 +56,14 @@ export function agentsRouter(evidenceService: EvidenceService): express.Router {
       }
       if (result === 'too_many_runs') {
         res.status(400).json({ error: 'RANGE_TOO_MANY_RUNS', message: 'more than 500 runs in range; narrow the time window' });
+        return;
+      }
+
+      if (result === 'too_large') {
+        res.status(400).json({
+          error: 'EXPORT_TOO_LARGE',
+          message: `the runs in range span more than ${MAX_AGENT_WINDOW_COPIES} audit events together; narrow the time window or export single runs`,
+        });
         return;
       }
 

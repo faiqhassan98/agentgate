@@ -14,7 +14,7 @@ import { serializeError } from './serializeError';
  *
  * The request line is an allowlist: method, path without its query string,
  * content length and type, status, duration, and the authenticated actor and
- * role. No headers, no body, no query string.
+ * role; aborted: true if the client hung up first. No headers, no body, no query string.
  */
 
 export const REQUEST_ID_HEADER = 'X-Request-Id';
@@ -79,9 +79,11 @@ export function serializeResponse(res: ServerResponse): Record<string, unknown> 
 
 /** Bound when the response has finished, so the actor is known. */
 function finishProps(req: IncomingMessage, res: ServerResponse): Record<string, unknown> {
-  if (!res.headersSent) return {}; // request start: nothing yet
+  // The client closed the request before it was answered in full (status is then not one it received).
+  const aborted = res.destroyed && !res.writableFinished && !res.err;
+  if (!res.headersSent && !aborted) return {}; // request start: nothing yet
   const r = req as Request;
-  const props: Record<string, unknown> = {};
+  const props: Record<string, unknown> = aborted ? { aborted: true } : {};
   if (r.identity) { props['actor_id'] = r.identity.actorId; props['role'] = r.identity.role; }
   const locals = (res as ServerResponse & { locals?: Record<string, unknown> }).locals;
   if (typeof locals?.['clientRequestId'] === 'string') props['client_request_id'] = locals['clientRequestId'];

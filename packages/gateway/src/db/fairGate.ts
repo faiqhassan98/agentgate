@@ -3,7 +3,8 @@
  * order within two classes. Urgent ones go first, but after URGENT_STREAK urgent
  * grants in a row an ordinary waiter gets its turn, so neither class can starve
  * the other. The next waiter in line is never overtaken by a smaller one behind
- * it, so a large request can't starve either.
+ * it, so a large request can't starve either. A waiter can leave (its signal aborts):
+ * the others keep their order, and the next one is served if it was the one in the way.
  */
 export const URGENT_STREAK = 4;
 
@@ -22,24 +23,38 @@ export class FairGate {
   get held(): number { return this.used; }
   get waiting(): number { return this.urgent.length + this.ordinary.length; }
 
-  /** Resolves with the release function (call it exactly once; more calls do nothing). A weight over the capacity takes all of it. */
-  acquire(weight: number, urgent = false): Promise<() => void> {
+  /**
+   * Resolves with the release function (call it exactly once; more calls do nothing). A weight
+   * over the capacity takes all of it. With a signal: null once it has aborted, and then
+   * nothing is held, whether the caller was still waiting or had just been served.
+   */
+  acquire(weight: number, urgent?: boolean): Promise<() => void>;
+  acquire(weight: number, urgent: boolean, signal: AbortSignal | undefined): Promise<(() => void) | null>;
+  async acquire(weight: number, urgent = false, signal?: AbortSignal): Promise<(() => void) | null> {
+    if (signal?.aborted) return null;
     const w = Math.min(Math.max(1, weight), this.capacity);
-    return new Promise(resolve => {
-      (urgent ? this.urgent : this.ordinary).push({
-        weight: w,
-        grant: () => {
-          let done = false;
-          resolve(() => {
-            if (done) return;
-            done = true;
-            this.used -= w;
-            this.next();
-          });
-        },
-      });
+    const queue = urgent ? this.urgent : this.ordinary;
+    const served = await new Promise<boolean>(resolve => {
+      const waiter: Waiter = { weight: w, grant: () => { signal?.removeEventListener('abort', leave); resolve(true); } };
+      const leave = (): void => {
+        queue.splice(queue.indexOf(waiter), 1); // still there: being served removes this listener
+        resolve(false);
+        this.next();
+      };
+      signal?.addEventListener('abort', leave, { once: true });
+      queue.push(waiter);
       this.next();
     });
+    if (!served) return null;
+    let done = false;
+    const release = (): void => {
+      if (done) return;
+      done = true;
+      this.used -= w;
+      this.next();
+    };
+    if (signal?.aborted) { release(); return null; } // served, then aborted before this ran
+    return release;
   }
 
   private next(): void {

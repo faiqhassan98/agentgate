@@ -9,6 +9,8 @@ import { authenticate } from './auth/middleware';
 import { EnvTokenIdentityProvider } from './auth/identity';
 import type { IdentityProvider } from './auth/identity';
 import { isUnavailableError } from './db/pool';
+import { ReadAbandonedError } from './db/readAbort';
+import { abandonedReads } from './middleware/abandonedReads';
 import { actionsRouter } from './routes/actions';
 import { approvalRouter } from './routes/approval';
 import { runsRouter, type RunsRouterOptions } from './routes/runs';
@@ -38,6 +40,8 @@ function asError(err: unknown): Error {
 
 /** Last-resort error handler, exported for tests. */
 export function errorMiddleware(err: unknown, _req: Request, res: Response, _next: NextFunction): void {
+  // The client has gone and its read was given up: nobody to answer, and no failure to report.
+  if (err instanceof ReadAbandonedError) { res.destroy(); return; }
   // Never hand the error back to Express: its default handler prints the stack,
   // message included, to stderr. Log it on the request line and close.
   if (res.headersSent) {
@@ -166,6 +170,9 @@ export function createApp(
   app.use(throttle.handler);
 
   app.use(express.json({ limit: '300kb' }));
+
+  // A GET whose client hangs up stops reading (last, so that nothing above loses the request's context).
+  app.use(abandonedReads());
 
   app.use('/actions',           actionsRouter(actionService, evidenceService, approvalService));
   app.use('/approval',          approvalRouter(approvalService));

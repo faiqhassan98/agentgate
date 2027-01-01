@@ -928,11 +928,11 @@ others within one refresh (or sooner, when their follower reaches it).
 statistics, and a flood leaves the old ones behind until autovacuum gets to the table. It helps every
 query, but the gateway must not depend on it. The queries that page, count or look up runs
 (`action_runs`), and those that read audit events (`audit_events`) for the hidden count, the
-follower, the proposal checks, the run views and exports, don't, except for two lookups of many
-runs (below):
+follower, the proposal checks, the run views and exports, don't, except for one check of the run
+index while the log is small (below):
 
 - Queries that page or count runs by state or time (index build and reconcile, the walks, the run
-  lists and their hidden counts, `recover-runs`' pass, the expired-output purge) go through
+  lists and their hidden counts, `recover-runs`' pass, the expired-output and retention purges) go through
   `src/db/orderedScan.ts`: a transaction with `enable_seqscan`, `enable_bitmapscan`, `enable_sort`
   and `jit` off (`SET LOCAL`), so only an index that already gives the order is used. Without
   this, PostgreSQL expected 375 rows where there were 1,010,000, and read and sorted every
@@ -946,28 +946,24 @@ runs (below):
   (`(event_type || '') = 'proposed'`). With the plain condition and no column statistics (a restore,
   or never analyzed) PostgreSQL used `audit_events_proposed_idem`, where `seq_no` comes last, and
   read every `proposed` event there is, at every count.
+- An evidence export finds its runs' events with one lookup per run, kept apart (`OFFSET 0`) and with
+  `jit` off. Merged into a join, or as one list of runs, PostgreSQL read the whole log for 100 runs
+  when it had no column statistics: 317 ms at 1.2M events, where the separate lookups take 1 ms.
 - `test/scanPlans.integration.test.ts` runs each of these paths and checks the plan of every
   `action_runs` and `audit_events` query it sends, with no statistics, none for the columns (a
   restore), stale ones (from before a flood) and fresh ones. A new query over either table belongs
-  in it. It exports one run and checks 100 entries for finished runs, so it doesn't cover the two
-  lookups below.
+  in it. It exports 1, 100 and 500 runs, and checks 100 entries for finished runs, so it doesn't
+  cover the check below.
 
-**Two lookups of many runs still depend on them (open).** Measured without column statistics, with
-the log in memory:
+**One check still depends on them, and only while the log is small (open).** The run index's check
+for finished runs (1,000 entries a second) reads the whole log without column statistics: at most
+50 ms, up to about 200,000 events. Above that it uses the index by run, so a flood doesn't make it
+slower.
 
-- An evidence export of many of an agent's runs (from somewhere between 50 and 100) reads the whole
-  audit log to find their events: 0.3 s at 1.2M events (700 MB without its indexes), where it takes 3 ms with statistics,
-  and more as the log grows. Looking each run up by itself, with `jit` off, takes 2–4 ms whatever the
-  statistics.
-- The run index's check for finished runs (1,000 entries a second) reads the whole log while the log
-  is small: at most 50 ms, up to about 200,000 events. Above that it uses the index by run, so a
-  flood doesn't make it slower.
-
-**Follow-up: an index on `retention_delete_at`.** The retention purge (`purgeTerminalRuns`) looks
-for finished runs by `retention_delete_at`, which no index covers, so every sweep (5 s by default)
-reads all finished runs when few are due, whatever the statistics. It needs a migration of its own,
-for example a partial index on `(retention_delete_at) WHERE retention_delete_at IS NOT NULL`, and
-the purge in that order.
+**The retention purge** (every sweep, 5 s by default) reads only the finished runs whose deletion date
+has passed, through an index of its own (`action_runs_retention_due`, migration 033). Runs that are
+due but still inside the database's minimum retention are passed over in the index and don't hold up
+the others. With 1M finished runs and none due, the lookup went from 199 ms to 0.1 ms.
 
 ### Run index load test
 
@@ -1101,6 +1097,12 @@ the executor's go first; the others still get turns. At most three loads from th
 connection in hand. Requests over large junk therefore queue behind each other and get slower;
 they don't run out of memory.
 
+A `GET` whose client has gone (it closed the connection, or a proxy in between timed out) gives up
+its place: it leaves the queue, loads nothing more, and the next request moves up. Everything that
+writes or is shared goes on without its client: every `POST`, the detail view (it records
+`detail_viewed`), the executor, the sweeper, the run index, and a hidden count that other requests
+wait for too. A query already sent to the database is not cancelled.
+
 16 MiB of text can take 20 times that once parsed: an array of 4 million empty objects needs
 about 320 MB of heap for the moment it is checked. **Give the gateway and the command-line tools
 at least 384 MB of JavaScript heap** (`node --max-old-space-size=384`; Node's default is usually
@@ -1177,6 +1179,18 @@ bundle, so verify with the current version.
 The bundle itself is still built in memory and holds every event of each run's window and every
 verified result, so its size grows with them (see E2 below).
 
+**Size limit of an agent export.** Each run carries every event between its first and last one, so
+events inside several runs' windows are repeated. An export of more than one run whose windows hold
+more than 100,000 events together is refused with `400 EXPORT_TOO_LARGE`, before any of them is
+loaded, and no `evidence_exported` event is written. Narrow the time window or export the runs one by
+one (`GET /actions/<correlation id>/evidence`): a single run is never refused for its size.
+
+An export is itself recorded, as an `evidence_exported` event on every run in it, and that event is
+then the run's last one. So **exporting the same many runs again makes a much larger bundle**: their
+windows now all reach to the first export. Measured: 270 blocked runs held 809 events the first time
+and would have held 110,024 the second, which is refused. Keep the first bundle, and export again in
+smaller time windows. The same happens to runs that were open during a flood of junk events.
+
 ### Open before any pilot
 
 These are known and not fixed yet. All of them must be closed before any pilot, each as its own
@@ -1187,7 +1201,8 @@ round.
   document signed as a whole. An attacker who appends events while a run is open makes that run's
   bundle larger for good (about 0.5 kB per junk event), and the gateway holds it all while it
   signs. v2 has to be written and verified as a stream, with a bounded amount in memory. Until
-  then an export of a run with millions of junk events in its window can fail for lack of memory.
+  then an export of a run with millions of junk events in its window can fail for lack of memory, and
+  an agent export over 100,000 events is refused ([above](#evidence-exports-over-unverified-data)).
 
 - **Junk audit events on a genuine run.** Every read of the run loads and checks every junk event
   of a proof type that names it. Events can't be deleted, so this stays after the attacker is cut
@@ -1223,6 +1238,23 @@ row is only an index:
 
 `GET /audit` and the History list are an index of what the tables hold, not a proof: use
 `verify` and the evidence export for that.
+
+### Upgrading to migration 033
+
+Migration 033 adds an index on `action_runs` for the retention purge. It changes no data.
+
+**Write lock.** A plain `CREATE INDEX` (migrations run in a transaction, so it can't be
+`CONCURRENTLY`) blocks every write to `action_runs` until it commits: proposals, decisions,
+executions and sweeps wait; reads go on. Measured: 0.45 s for 1M finished runs (30 MB of index),
+with the table in memory on a database limited to 1.5 CPUs and 3 GB; on a disk that has to read the
+table first it takes longer.
+
+1. Back up the database. Stop every gateway instance.
+2. `npm run migrate`.
+3. Start the gateways.
+
+A gateway of this version also works without 033, but every sweep then reads the finished runs as
+before.
 
 ### Upgrading to migration 032
 
@@ -1490,6 +1522,7 @@ closes. `/health` and `/ready` are not logged. The line is an allowlist:
 | `res` | `status`, `content_length`, `content_type` |
 | `duration_ms` | Time to the response |
 | `actor_id`, `role` | The authenticated caller, when there is one |
+| `aborted` | `true` when the client closed the connection before the response was sent. The line is then at `info`, and its `status` was never received. |
 | `client_request_id` | The caller's own `X-Request-Id`, only if it is 1–128 letters, digits or `.` `_` `:` `-` |
 | `err` | For 5xx responses and errors after the response started (see below) |
 

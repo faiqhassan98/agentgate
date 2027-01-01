@@ -372,23 +372,23 @@ export async function purgeTerminalRuns(
   let total = 0;
   for (let batch = 0; batch < MAX_PURGE_BATCHES_PER_CYCLE; batch++) {
     if (isStopping()) break;
-    const { rows } = await pool.query<{ cnt: string }>(
-      `WITH deleted AS (
-         DELETE FROM action_runs
-         WHERE id IN (
-           SELECT id FROM action_runs
-           WHERE current_state IN ('executed', 'failed', 'blocked', 'rejected', 'expired')
-             AND retention_delete_at <= clock_timestamp()
-             -- The database's minimum retention (migration 026): the delete trigger refuses
-             -- younger runs, and one refused row would fail the whole batch.
-             AND terminal_at + make_interval(days => (SELECT min_days FROM retention_policy WHERE id = 1))
-                 <= clock_timestamp()
-           LIMIT $1
-         ) RETURNING 1
-       ) SELECT count(*) AS cnt FROM deleted`,
+    const { rowCount } = await orderedScan(pool,
+      // In the order of action_runs_retention_due (migration 033). Each time is a scalar subquery: a bare
+      // clock_timestamp() is volatile, so PostgreSQL couldn't use it to end the index scan, and would read the
+      // whole index whenever fewer than $1 runs are due.
+      // The second one is the database's minimum retention (migration 026): the delete trigger refuses younger
+      // runs, and one refused row would fail the whole batch. Such runs are passed over, whatever their number.
+      `DELETE FROM action_runs
+       WHERE id IN (
+         SELECT id FROM action_runs
+         WHERE current_state IN ('executed', 'failed', 'blocked', 'rejected', 'expired')
+           AND retention_delete_at <= (SELECT clock_timestamp())
+           AND terminal_at <= (SELECT clock_timestamp() - make_interval(days => min_days) FROM retention_policy WHERE id = 1)
+         ORDER BY retention_delete_at LIMIT $1
+       )`,
       [batchSize],
     );
-    const deleted = Number(rows[0]?.cnt ?? 0);
+    const deleted = rowCount ?? 0;
     total += deleted;
     if (deleted < batchSize) break;
   }

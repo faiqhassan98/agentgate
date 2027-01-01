@@ -103,6 +103,10 @@ describe('texts for the new reason codes', () => {
   it('evidence export refused for an unproven run', () => {
     expect(evidenceErrorText(new FetchError(409, 'AUDIT_PROOF_FAILED'))).toMatch(/can’t be verified against the audit log/);
   });
+
+  it('evidence export refused for its size', () => {
+    expect(evidenceErrorText(new FetchError(400, 'EXPORT_TOO_LARGE'))).toMatch(/Nothing was exported\. Narrow the time window or export single runs/);
+  });
 });
 
 describe('a run the gateway can\'t prove', () => {

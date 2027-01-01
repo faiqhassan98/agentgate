@@ -2,6 +2,7 @@ import { performance } from 'node:perf_hooks';
 import express from 'express';
 import type { Pool } from 'pg';
 import { orderedScan } from '../db/orderedScan';
+import { shielded, throwIfAbandoned } from '../db/readAbort';
 import { requireRole } from '../auth/middleware';
 import type { ToolCatalog } from '../tools/registry';
 import { resolveTarget } from '../tools/target';
@@ -108,7 +109,7 @@ export const HIDDEN_COUNT_TTL_MS = 10_000;
 interface Walked { id: string; correlation_id: string; k: string; us: string | null }
 interface HiddenCount { hidden: number; exact: boolean; /** Rows not yet told apart. */ unchecked: number; at: number }
 const hiddenCounts = new Map<string, HiddenCount>();
-/** Counts being computed, shared by concurrent requests for the same states. */
+/** Counts being computed, shared by concurrent requests for the same states (so not ended when one of their clients leaves). */
 const hiddenCountsInFlight = new Map<string, Promise<HiddenCount>>();
 /** Test-only. */
 export function resetHiddenCounts_TEST_ONLY(): void {
@@ -161,6 +162,7 @@ async function walkPage(pool: Pool, keys: KeyRing<string>, states: string[], sor
   let reachedEnd = false;
   let stoppedEarly = false;
   for (;;) {
+    throwIfAbandoned();
     const chunk = await walkChunk(pool, states, sort, at, size);
     if (chunk.length === 0) { reachedEnd = true; break; }
     const { verdict, checked } = await checkProposals(pool, keys, chunk, { site: 'runs_list', budget });
@@ -189,7 +191,7 @@ async function hiddenCount(pool: Pool, keys: KeyRing<string>, states: string[], 
   if (known && performance.now() - known.at < HIDDEN_COUNT_TTL_MS) return known;
   const running = hiddenCountsInFlight.get(key);
   if (running) return running;
-  const p = countHidden(pool, keys, states, budget, key).finally(() => hiddenCountsInFlight.delete(key));
+  const p = shielded(() => countHidden(pool, keys, states, budget, key)).finally(() => hiddenCountsInFlight.delete(key));
   hiddenCountsInFlight.set(key, p);
   return p;
 }

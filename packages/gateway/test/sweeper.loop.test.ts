@@ -4,6 +4,7 @@ import type { RepoConfig } from '../src/state-machine/repository';
 import { makeKeyRing } from '../src/config';
 import { PoolTimeoutError } from '../src/db/pool';
 import { clearLogs, logs } from './helpers/logCapture';
+import { countUnhandled } from './helpers/unhandled';
 
 jest.mock('../src/logger', () => ({
   ...jest.requireActual('../src/logger'),
@@ -50,8 +51,9 @@ function makeInstrumentedPool(opts: { failConnect?: boolean } = {}): Instrumente
 }
 
 afterEach(() => {
-  jest.useRealTimers();
+  // In this order: undoing a spy on a fake setTimeout puts the fake one back.
   jest.restoreAllMocks();
+  jest.useRealTimers();
 });
 
 // ---------------------------------------------------------------------------
@@ -355,25 +357,20 @@ test('database unavailable: the cycle stops at the first step, logs one warning,
   expect(logs().filter(l => Number(l['level']) >= 50)).toHaveLength(0);
 });
 
-test('failed cycle emits no unhandledRejection', async () => {
+test('failed cycle emits no unhandledRejection', () => countUnhandled(async unhandled => {
   jest.useFakeTimers();
   jest.spyOn(Math, 'random').mockReturnValue(0);
 
-  const unhandled: unknown[] = [];
-  const handler = (reason: unknown) => unhandled.push(reason);
-  process.on('unhandledRejection', handler);
-
-  const { pool } = makeInstrumentedPool({ failConnect: true });
+  const { pool, connectCount } = makeInstrumentedPool({ failConnect: true });
   const sweeper = createSweeper(pool, LOOP_CFG);
 
   sweeper.start();
   await jest.advanceTimersByTimeAsync(10);
+  expect(connectCount()).toBeGreaterThanOrEqual(1); // the cycle ran, and failed
   await sweeper.stop();
 
-  // Flush any remaining microtasks
-  await Promise.resolve();
-  await Promise.resolve();
-
-  process.removeListener('unhandledRejection', handler);
-  expect(unhandled).toHaveLength(0);
-});
+  // Node reports them once the event loop has turned.
+  jest.useRealTimers();
+  await new Promise(r => setTimeout(r, 50));
+  expect(unhandled()).toBe(0);
+}));

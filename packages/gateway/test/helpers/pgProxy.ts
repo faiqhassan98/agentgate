@@ -9,6 +9,8 @@
  *               get no bytes either. Only the client's own timeouts notice.
  *  - unstall(): new connections work again. Stalled ones stay stalled (dead
  *               to the client, which must time them out itself).
+ *  - noticed(): resolves once the gateway has closed the connections of the given
+ *               Postgres processes, for a test that ends them in Postgres (passServerClose).
  *  - faults:    one-shot faults that fire on a COMMIT (or on a marker), so a
  *               test can lose the connection exactly before or after COMMIT.
  *               With stall: true the connection is frozen instead of closed.
@@ -57,14 +59,26 @@ export class FaultSwitch {
 
 const COMMIT = Buffer.from('COMMIT\0');
 const ROLLBACK = Buffer.from('ROLLBACK\0');
+/** Postgres' BackendKeyData message: type, length 12, then the process id (4 bytes) and a secret. */
+const BACKEND_KEY = Buffer.from([0x4b, 0, 0, 0, 12]);
 
-interface Pair { client: Socket; upstream: Socket | null; sql: string; killOnReply: boolean; frozen: boolean }
+interface Pair {
+  client: Socket; upstream: Socket | null; sql: string; killOnReply: boolean; frozen: boolean;
+  /** Postgres' process id for the connection, once it has told the client (BackendKeyData), and the bytes read until then. */
+  pid: number | null; greeting: Buffer;
+}
 
 export class PgProxy {
   private server: Server | null = null;
   private readonly pairs = new Set<Pair>();
   private down = false;
   private stalled = false;
+  /**
+   * When Postgres ends a connection, close the client's side as Postgres would and wait for the
+   * client to close its own, instead of dropping both at once. noticed() needs it.
+   */
+  passServerClose = false;
+  private readonly watchers = new Set<() => void>();
   port = 0;
   /** Connections accepted so far (a reconnect shows up as a new one). */
   accepted = 0;
@@ -105,6 +119,17 @@ export class PgProxy {
 
   unstall(): void { this.stalled = false; }
 
+  /**
+   * Resolves once the client has closed the connections of these Postgres processes (what
+   * pg_terminate_backend was given; it returns before they end). A client closes its side only
+   * after reading that the connection ended, so its pool can't hand one of them out any more.
+   */
+  async noticed(pids: readonly number[]): Promise<void> {
+    if (!this.passServerClose) throw new Error('noticed() needs passServerClose');
+    const open = () => [...this.pairs].some(p => p.pid !== null && pids.includes(p.pid));
+    while (open()) await new Promise<void>(r => { this.watchers.add(r); });
+  }
+
   /** Connections frozen by stall() or a stall fault that the client has not closed yet. */
   get frozen(): number { return [...this.pairs].filter(p => p.frozen).length; }
 
@@ -119,6 +144,8 @@ export class PgProxy {
     this.pairs.delete(p);
     p.client.destroy();
     p.upstream?.destroy();
+    for (const w of this.watchers) w();
+    this.watchers.clear();
   }
 
   private onConnection(client: Socket): void {
@@ -127,14 +154,14 @@ export class PgProxy {
     this.accepted++;
     if (this.stalled) {
       // Accepted, then silence: the startup packet is never answered.
-      const p: Pair = { client, upstream: null, sql: '', killOnReply: false, frozen: true };
+      const p: Pair = { client, upstream: null, sql: '', killOnReply: false, frozen: true, pid: null, greeting: Buffer.alloc(0) };
       this.pairs.add(p);
       client.on('close', () => { if (this.pairs.has(p)) this.drop(p); });
       return;
     }
     const upstream = connect(this.target.port, this.target.host);
     upstream.on('error', () => { /* Postgres side went away */ });
-    const p: Pair = { client, upstream, sql: '', killOnReply: false, frozen: false };
+    const p: Pair = { client, upstream, sql: '', killOnReply: false, frozen: false, pid: null, greeting: Buffer.alloc(0) };
     this.pairs.add(p);
 
     client.on('data', (chunk: Buffer) => {
@@ -167,10 +194,18 @@ export class PgProxy {
       if (!this.pairs.has(p) || p.frozen) return;
       // Postgres answered the COMMIT: it has committed. The client never sees the answer.
       if (p.killOnReply) { this.drop(p); return; }
+      if (p.pid === null) {
+        p.greeting = Buffer.concat([p.greeting, chunk]);
+        const at = p.greeting.indexOf(BACKEND_KEY);
+        if (at !== -1 && p.greeting.length >= at + BACKEND_KEY.length + 4) {
+          p.pid = p.greeting.readInt32BE(at + BACKEND_KEY.length);
+          p.greeting = Buffer.alloc(0);
+        }
+      }
       client.write(chunk);
     });
     const end = () => { if (this.pairs.has(p)) this.drop(p); };
     client.on('close', end);
-    upstream.on('close', end);
+    upstream.on('close', () => { if (this.passServerClose && !client.destroyed) client.end(); else end(); });
   }
 }

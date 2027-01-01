@@ -165,54 +165,58 @@ export async function checkProposals(
   const junk: string[] = [];
   let bytesLeft = opts.maxBytes ?? Infinity;
   let checked = 0;
-  for (let i = 0; i < todo.length && bytesLeft > 0; i += CHECK_CHUNK) {
-    const part = todo.slice(i, i + CHECK_CHUNK);
-    // Locate each run's first proposed event (unless it was looked up ahead), then load them in
-    // bounded queries (src/audit/eventReads.ts).
-    const ahead = part.flatMap(r => { const l = opts.located?.get(r.id); return l ? [{ ...l, id: r.id }] : []; });
-    const rest = part.filter(r => opts.located?.get(r.id) === undefined);
-    const found = rest.length > 0 ? [...ahead, ...await firstProposed(db, rest, t)] : ahead;
-    // Within maxBytes: the events that fit; runs whose event doesn't stay unknown.
-    const skipped = new Set<string>();
-    const locs = found.filter(l => {
-      if (bytesLeft <= 0) { skipped.add(l.id); return false; }
-      bytesLeft -= readCost(l.size);
-      return true;
-    });
-    const ok = new Set<string>();
-    const why = new Map<string, { keyId: string; problem: string }>();
-    const byId = new Map(part.map(r => [r.id, r]));
-    let verifyMs = 0;
-    const t0 = performance.now();
-    await forEachEventAt<EventRow>(db, locs, rows => {
-      const v0 = performance.now();
-      t.loaded += rows.length;
-      for (const row of rows) {
-        const e = chainedEventFromRow(row);
-        const run = byId.get(e.actionRunId ?? '');
-        if (!run) continue;
-        const problem = eventHashProblem(e, keys);
-        if (problem === null) ok.add(run.id);
-        else if (opts.onJunk) why.set(run.id, { keyId: typeof e.hmacKeyId === 'string' ? e.hmacKeyId.slice(0, KEY_ID_KEPT) : '', problem });
+  try {
+    for (let i = 0; i < todo.length && bytesLeft > 0; i += CHECK_CHUNK) {
+      const part = todo.slice(i, i + CHECK_CHUNK);
+      // Locate each run's first proposed event (unless it was looked up ahead), then load them in
+      // bounded queries (src/audit/eventReads.ts).
+      const ahead = part.flatMap(r => { const l = opts.located?.get(r.id); return l ? [{ ...l, id: r.id }] : []; });
+      const rest = part.filter(r => opts.located?.get(r.id) === undefined);
+      const found = rest.length > 0 ? [...ahead, ...await firstProposed(db, rest, t)] : ahead;
+      // Within maxBytes: the events that fit; runs whose event doesn't stay unknown.
+      const skipped = new Set<string>();
+      const locs = found.filter(l => {
+        if (bytesLeft <= 0) { skipped.add(l.id); return false; }
+        bytesLeft -= readCost(l.size);
+        return true;
+      });
+      const ok = new Set<string>();
+      const why = new Map<string, { keyId: string; problem: string }>();
+      const byId = new Map(part.map(r => [r.id, r]));
+      let verifyMs = 0;
+      const t0 = performance.now();
+      await forEachEventAt<EventRow>(db, locs, rows => {
+        const v0 = performance.now();
+        t.loaded += rows.length;
+        for (const row of rows) {
+          const e = chainedEventFromRow(row);
+          const run = byId.get(e.actionRunId ?? '');
+          if (!run) continue;
+          const problem = eventHashProblem(e, keys);
+          if (problem === null) ok.add(run.id);
+          else if (opts.onJunk) why.set(run.id, { keyId: typeof e.hmacKeyId === 'string' ? e.hmacKeyId.slice(0, KEY_ID_KEPT) : '', problem });
+        }
+        verifyMs += performance.now() - v0;
+      });
+      t.loadMs += performance.now() - t0 - verifyMs;
+      t.verifyMs += verifyMs;
+      for (const r of part) {
+        if (skipped.has(r.id)) continue;
+        checked++;
+        const v = ok.has(r.id);
+        verdicts.set(r, v);
+        verdict.set(r.id, v);
+        if (!v) { junk.push(r.id); opts.onJunk?.(r.id, why.get(r.id) ?? null); }
       }
-      verifyMs += performance.now() - v0;
-    });
-    t.loadMs += performance.now() - t0 - verifyMs;
-    t.verifyMs += verifyMs;
-    for (const r of part) {
-      if (skipped.has(r.id)) continue;
-      checked++;
-      const v = ok.has(r.id);
-      verdicts.set(r, v);
-      verdict.set(r.id, v);
-      if (!v) { junk.push(r.id); opts.onJunk?.(r.id, why.get(r.id) ?? null); }
     }
-  }
-  t.checked += checked;
-  if (junk.length > 0) {
-    alertOnce(`junkruns:${opts.site}:${junk[0]}:${junk.length}`, {
-      step: 'run_unverified_skipped', site: opts.site, count: junk.length, runIds: junk.slice(0, JUNK_IDS_REPORTED),
-    }, 'runs with no verified proposed event were skipped: the gateway did not write them (remove them with recover-runs)');
+  } finally {
+    // Also when a later part fails or is given up: the verdicts are remembered, so this junk is not found again.
+    t.checked += checked;
+    if (junk.length > 0) {
+      alertOnce(`junkruns:${opts.site}:${junk[0]}:${junk.length}`, {
+        step: 'run_unverified_skipped', site: opts.site, count: junk.length, runIds: junk.slice(0, JUNK_IDS_REPORTED),
+      }, 'runs with no verified proposed event were skipped: the gateway did not write them (remove them with recover-runs)');
+    }
   }
   return { verdict, checked };
 }

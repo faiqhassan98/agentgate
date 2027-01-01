@@ -5,13 +5,13 @@
  * one batch ahead at most, no event and none of the byte budget early, nothing left running
  * or unhandled when the index stops, fails or is rebuilt, and no genuine run skipped.
  */
-import nativeModule from 'node:module';
 import { Pool, type PoolConfig } from 'pg';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
 import { seedRun, type SeededRun } from './helpers/seedRuns';
 import { junkEvents, junkProposal, junkRuns } from './helpers/junk';
 import { hookedPool, type HookedPool } from './helpers/hookedPool';
+import { countUnhandled } from './helpers/unhandled';
 import { loadConfig, type GatewayConfig } from '../src/config';
 import { logger } from '../src/logger';
 import { byteBudget_TEST_ONLY } from '../src/db/byteBudget';
@@ -69,27 +69,6 @@ function gate() {
   };
   gates.push(g);
   return g;
-}
-
-/**
- * Counts what Node reports as unhandled rejections (in the gateway they end the process).
- * Jest gives tests a copy of `process` whose listeners never hear of them, so this listens
- * on the real one.
- */
-async function countUnhandled(fn: (reported: () => number) => Promise<void>): Promise<void> {
-  const real = (nativeModule as unknown as { _load(name: string): NodeJS.Process })._load('node:process');
-  let n = 0;
-  const count = () => { n++; };
-  real.on('unhandledRejection', count);
-  try {
-    // It does hear of one: a rejection handled only a moment later.
-    const late = Promise.reject(new Error('handled late'));
-    await sleep(50);
-    late.catch(() => undefined);
-    expect(n).toBe(1);
-    n = 0;
-    await fn(() => n);
-  } finally { real.removeListener('unhandledRejection', count); }
 }
 
 function appConfig(): PoolConfig {

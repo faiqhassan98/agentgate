@@ -16,7 +16,7 @@ import { Pool } from 'pg';
 import request from 'supertest';
 import { resetAndMigrate } from './helpers/migrate';
 import { testDatabaseUrl } from './helpers/testDb';
-import { seedRun, type SeededRun } from './helpers/seedRuns';
+import { insertRawRun, seedRun, seedRunTx, type SeededRun } from './helpers/seedRuns';
 import { junkEvents, junkRuns } from './helpers/junk';
 import { explainingPool, readsTable, type Explained, type ScannedTable } from './helpers/explain';
 import { loadConfig, type GatewayConfig } from '../src/config';
@@ -54,11 +54,14 @@ const EVENT_FLOOD = 100_000;
 const BEHIND = 2_000;
 
 const { pool: admin, plans: adminPlans } = explainingPool({ connectionString: DB_URL, max: 4 });
+const seeder = new Pool({ connectionString: DB_URL, max: 1 });
 let app: Pool;
 let plans: Explained[] = [];
 let config: GatewayConfig;
 let catalog: ToolCatalog;
 let genuine: SeededRun[] = [];
+/** Due for deletion, but inside the database's minimum retention: more than a purge's batch. */
+let young: string[] = [];
 
 /** Junk events, each naming a run that doesn't exist. */
 const someEvents = (n: number, type: string) => Array.from({ length: n }, () => ({
@@ -108,6 +111,8 @@ beforeAll(async () => {
   await admin.query('ALTER TABLE action_runs SET (autovacuum_enabled = false)');
   await admin.query('ALTER TABLE audit_events SET (autovacuum_enabled = false)');
   await junkRuns(app, 5000, { state: 'blocked', retention: 'none' });
+  await junkRuns(app, 5000, { state: 'blocked', retention: 'year9999' });
+  young = await rawFinished(20, '5 days', '20 days');
   for (const state of ['pending_approval', 'pending_approval', 'approved', 'outcome_unknown'] as const) {
     genuine.push(await seedRun(admin, config, { state, actorId: 'plans-agent', approvedBy: 'plans-approver', ttlSeconds: 86_400 }));
   }
@@ -119,9 +124,32 @@ beforeAll(async () => {
   // One the History list finds on its first page.
   genuine.push(await seedRun(admin, config, { state: 'approved', actorId: 'plans-agent', approvedBy: 'plans-approver', ttlSeconds: 86_400 }));
 });
-afterAll(async () => { setLocalEventSink(null); await app?.end(); await admin.end(); });
+afterAll(async () => { setLocalEventSink(null); await app?.end(); await seeder.end(); await admin.end(); });
 
 // ── The paths ─────────────────────────────────────────────────────────────────
+
+/** Finished rows past their deletion date for `due`, finished `finished` ago (past the triggers: no genuine path gives these times). */
+async function rawFinished(n: number, due: string, finished: string): Promise<string[]> {
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push((await insertRawRun(seeder,
+      `INSERT INTO action_runs (idempotency_key, correlation_id, tool_name, action_class, actor_id, payload_hash, current_state, risk_tier, retention_delete_at, terminal_at)
+       VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'test_write', 'write', 'plans-purged', repeat('a', 64), 'blocked', 2,
+               clock_timestamp() - $1::interval, clock_timestamp() - $2::interval)
+       RETURNING id, correlation_id`, [due, finished])).id);
+  }
+  return out;
+}
+
+/** `n` executed runs of `agent`, one after the other: 3 events each. On a pool of its own, so seeding isn't explained. */
+async function seedExported(agent: string, n: number): Promise<void> {
+  const c = await seeder.connect();
+  try {
+    await c.query('BEGIN');
+    for (let i = 0; i < n; i++) genuine.push(await seedRunTx(c, config, { state: 'executed', actorId: agent }));
+    await c.query('COMMIT');
+  } finally { c.release(); }
+}
 
 const execConfig = (runIndex?: RunIndex): ExecutorConfig => ({
   payloadKeys: config.payloadKeys, auditHmacKeys: config.auditHmacKeys, redactionHmacKey: config.redactionHmacKey,
@@ -207,7 +235,8 @@ const EVENT_QUERIES = {
   ofRuns: { sql: /WHERE action_run_id = ANY\(\$1::uuid\[\]\) AND event_type = ANY\(\$2::text\[\]\) AND seq_no > \$3::bigint OFFSET 0/, scans: [byRun] },
   neighbours: { sql: /^SELECT h\.seq_no AS head_seq, h\.event_hash AS head_hash/, scans: [bySeqList] },
   // Exports, and the audit writer.
-  exportRuns: { sql: /WHERE action_run_id = ANY\(\$1::uuid\[\]\) AND seq_no > \$2::bigint OFFSET 0/, scans: [byRun] },
+  // (Either form: with all runs in one condition, PostgreSQL reads the whole log for 100 runs when it has no column statistics.)
+  exportRuns: { sql: /WHERE action_run_id = (ANY\(\$1::uuid\[\]\)|r\.id) AND seq_no > \$2::bigint/, scans: [byRun] },
   exportWindow: { sql: /WHERE seq_no BETWEEN \$1::bigint AND \$2::bigint AND seq_no > \$3::bigint OFFSET 0/, scans: [bySeqRange] },
   exportKeyIds: { sql: /AS kid FROM unnest\(\$1::uuid\[\]\).* WHERE action_run_id = r\.id AND event_type = 'proposed' ORDER BY seq_no LIMIT 1\)/, scans: [byRun] },
   writerHead: { sql: /^SELECT clock_timestamp\(\) AS db_now, .* LEFT JOIN audit_events e ON e\.seq_no = \$1::bigint$/, scans: [bySeqList] },
@@ -220,7 +249,7 @@ interface Path {
   /** The audit_events queries it must send (whatever it sends must be in EVENT_QUERIES). */
   events?: EventQuery[];
   /** The index for each kind of query the path sends (by its text). Every action_runs query must match one, every one must occur. */
-  expect: Array<{ sql: RegExp; index: RegExp; /** A lookup of a bounded list of ids (the index condition names them): a bitmap scan of them, and sorting them, are fine. */ byIds?: true; /** The index gives the time order; equal times are ordered by id in an Incremental Sort. */ incremental?: true; wholeTable?: true }>;
+  expect: Array<{ sql: RegExp; index: RegExp; /** A lookup of a bounded list of ids (the index condition names them): a bitmap scan of them, and sorting them, are fine. */ byIds?: true; /** The index gives the time order; equal times are ordered by id in an Incremental Sort. */ incremental?: true; wholeTable?: true; /** Exactly these scans. */ scans?: Array<{ index: RegExp; cond: RegExp }> }>;
   /** Sent on the admin pool (recover-runs). */
   admin?: true;
 }
@@ -367,23 +396,22 @@ const PATHS: Path[] = [
     expect: [{ sql: /WHERE actor_id = \$1 AND created_at >= \$2/, index: /^idx_action_runs_actor_created$/, incremental: true }],
     events: ['exportKeyIds'],
   },
-  {
-    name: 'evidence export: a genuine run',
+  ...[1, 100, 500].map((n): Path => ({
+    name: `evidence export: ${n} genuine run${n === 1 ? '' : 's'}`,
     run: async () => {
-      // A new agent each time: the export appends an event to its run, which would put the whole flood in the next one's window.
-      // One run: an export of many (from 50 to 100 on) still depends on the statistics (docs/operations.md, "Planner statistics").
+      // A new agent each time: the export appends an event to its runs, which would put the whole flood in the next one's window.
       const agent = `plans-exported-${randomUUID()}`;
-      genuine.push(await seedRun(admin, config, { state: 'executed', actorId: agent }));
+      await seedExported(agent, n);
       const now = Date.now();
       const bundle = await createEvidenceService(app, config).getAgentEvidence(agent, new Date(now - 86_400_000), new Date(now + 86_400_000), 'plans-approver');
-      expect(bundle).toMatchObject({ runs: [{}] });
+      expect(typeof bundle === 'object' && 'runs' in bundle && bundle.runs.map(r => r.audit_events.length)).toEqual(Array(n).fill(4));
     },
     expect: [
       { sql: /WHERE actor_id = \$1 AND created_at >= \$2/, index: /^idx_action_runs_actor_created$/, incremental: true }, rowsById,
       { sql: /^SELECT octet_length\(execution_result::text\) AS size FROM action_runs WHERE id = \$1$/, index: BY_ID, byIds: true },
     ],
     events: ['firstProposed', 'exportRuns', 'exportWindow', 'load', 'writerHead'],
-  },
+  })),
   {
     name: 'executor: the walk',
     run: () => eligibleRuns(app, execConfig(), 6),
@@ -410,12 +438,20 @@ const PATHS: Path[] = [
   },
   {
     name: 'sweeper: the purges',
-    run: async () => { await purgeExpiredOutputs(app, 100); await purgeTerminalRuns(app, 30, 100); },
+    run: async () => {
+      await purgeExpiredOutputs(app, 100);
+      // Due for longer than these, but inside the minimum retention (beforeAll): passed over, not in the way.
+      const due = await rawFinished(5, '1 day', '40 days');
+      expect(await purgeTerminalRuns(app, 30, 2)).toBe(5); // three batches
+      const { rows } = await admin.query<{ id: string }>('SELECT id FROM action_runs WHERE id = ANY($1::uuid[])', [[...due, ...young]]);
+      expect(rows.map(r => r.id).sort()).toEqual([...young].sort());
+    },
     expect: [
       { sql: /^UPDATE action_runs SET result_encrypted/, index: /^action_runs_(result_expiry_idx|pkey)$/ },
-      // No index serves retention_delete_at: whatever the statistics, this reads every finished
-      // run until it finds a batch (docs/operations.md, "Planner statistics").
-      { sql: /^WITH deleted AS \( DELETE FROM action_runs/, index: /^/, wholeTable: true },
+      // The due runs, both conditions in the index (migration 033), then each by its id.
+      { sql: /^DELETE FROM action_runs WHERE id IN/, index: /^action_runs_(retention_due|pkey)$/, scans: [
+        { index: /^action_runs_retention_due$/, cond: /retention_delete_at <= .*terminal_at <= / }, { index: /^action_runs_pkey$/, cond: /\bid = / },
+      ] },
     ],
   },
   {
@@ -482,7 +518,9 @@ describe.each(STATISTICS)('statistics: %s', (_statistics, set) => {
       const ok = scans.length > 0 && scans.every(i => i.index !== null && want.index.test(i.index) && (want.byIds
         ? ID_COND.test(i.cond)
         : ['Index Scan', 'Index Only Scan'].includes(i.node) && !i.sorted && (!i.incremental || want.incremental === true)));
-      if (!ok) wrong.add(`${describePlan(p, 'action_runs')}   for: ${p.sql.slice(0, 160)}`);
+      const exact = want.scans === undefined || (scans.length === want.scans.length
+        && want.scans.every(w => scans.some(i => i.index !== null && w.index.test(i.index) && w.cond.test(i.cond))));
+      if (!ok || !exact) wrong.add(`${describePlan(p, 'action_runs')}   for: ${p.sql.slice(0, 160)}`);
     }
     const seenEvents = new Set<string>();
     for (const p of got.filter(q => readsTable(q.sql, 'audit_events'))) {

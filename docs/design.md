@@ -75,7 +75,7 @@ GitHub Actions, Jest + fast-check. Connector: GitHub only (Jira is out of v0.1).
     the breaker and rate tables): docs/operations.md, "If the gateway's database login is
     compromised".
 
-## 3. Data model (`migrations/`, 001–032)
+## 3. Data model (`migrations/`, 001–033)
 
 - `action_runs` — mutable run state, idempotency key, payload hash, encrypted payload, TTL, retention date.
   The idempotency key is unique per (actor, key, `idem_tag`): the tag is an HMAC the gateway
